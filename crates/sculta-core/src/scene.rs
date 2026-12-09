@@ -988,6 +988,7 @@ impl Scene {
         kind_label: &str,
         mesh: &PolyMesh,
         inv: &MeshInvariants,
+        si_certified: bool,
     ) -> Result<(Option<OverlapCheck>, Option<OverlapCheck>), SceneError> {
         if mesh.faces.is_empty() {
             let reason = if kind_label == "result" {
@@ -1056,6 +1057,9 @@ impl Scene {
                 ),
             });
         }
+        if si_certified {
+            return Ok((Some(overlap), Some(OverlapCheck::Clear)));
+        }
         match crate::boolean::check_self_intersections_with_witness(
             mesh,
             crate::boolean::SELF_INTERSECTION_BUDGET,
@@ -1094,13 +1098,25 @@ impl Scene {
                 self.max_faces_per_part
             )));
         }
-        let mut inv = MeshInvariants::compute(&mesh);
+        // One fingerprint pass answers both certificates for the invariants and the checks below.
+        let (mut si_ok, mut manifold_ok) = mesh.certificates();
+        let mut inv = MeshInvariants::compute_known(&mesh, manifold_ok);
         if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
             mesh.flip_winding();
-            inv = MeshInvariants::compute(&mesh);
+            (si_ok, manifold_ok) = mesh.certificates();
+            inv = MeshInvariants::compute_known(&mesh, manifold_ok);
         }
         let (cached_overlap, cached_self_ix) = if self.strict_manifold {
-            Self::validate_strict_solid(&name, "result", &mesh, &inv)?
+            let checks = Self::validate_strict_solid(&name, "result", &mesh, &inv, si_ok)?;
+            // Later booleans on this part then only re-check the faces they create, and later
+            // invariant passes skip the edge and vertex-fan checks just made.
+            let manifold = !manifold_ok
+                && inv.watertight
+                && inv.boundary_edges == 0
+                && inv.non_manifold_edges == 0
+                && mesh.faces_have_distinct_verts(0);
+            mesh.add_certificates(checks.1 == Some(OverlapCheck::Clear) && !si_ok, manifold);
+            checks
         } else {
             let ov = if inv.components <= 1 {
                 Some(OverlapCheck::Clear)
@@ -1235,7 +1251,7 @@ impl Scene {
             inv = MeshInvariants::compute(&proto);
         }
         if self.strict_manifold {
-            let _ = Self::validate_strict_solid(&name, "instance prototype", &proto, &inv)?;
+            let _ = Self::validate_strict_solid(&name, "instance prototype", &proto, &inv, false)?;
         }
         let clean_group = group.and_then(|g| {
             let s: String = g
