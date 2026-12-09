@@ -2,7 +2,7 @@
 //! localizes demotes only the faces involved to planar facets; any other failure writes the whole
 //! solid faceted with a reason. The outcome is stamped into the file header (`sculta-check`).
 //! Fixtures from sculta#358: a threaded hex nut (must lift), a 45° bent flange whose sliver face
-//! is demoted, and a bent flange from the seeded STEP corpus (`p00027`) that must fall back.
+//! is demoted, and a bent flange from the seeded STEP corpus (`p01627`) that must fall back.
 use sculta_core::{Scene, StepMode, StepStamp};
 use sculta_lang::{eval_script, Dialect};
 
@@ -31,11 +31,11 @@ part = cyl(8.725, 7.191, segs=6, z0=0) | cut(_cutter)
 "#,
 ];
 
-/// `bench/step_corpus.py --show 27`: an untagged facet is degenerate, which no face demotion can
-/// repair, so the whole solid falls back.
+/// `bench/step_corpus.py --count 3000 --show 1627`: an untagged facet is degenerate, which no face
+/// demotion can repair, so the whole solid falls back.
 const BEND_FALLBACK: &str = r#"units("mm")
-_base = box(34.35, 38.33, 1.144, z0=0) | move(17.18, 20.8701, 0)
-_front = extrude2d([(-0.0200, 0.0000), (0.0000, 0.0000), (0.1968, 0.0107), (0.3913, 0.0427), (0.5812, 0.0956), (0.7642, 0.1688), (0.9382, 0.2614), (17.7673, 10.4277), (17.1758, 11.4068), (0.3468, 1.2405), (0.2825, 1.2062), (0.2148, 1.1792), (0.1446, 1.1596), (0.0728, 1.1478), (0.0000, 1.1438), (-0.0200, 1.1438)], -34.35, 0) | rot(90, 0, 0) | rot(0, 0, 270) | move(0, 1.707, 0)
+_base = box(62.87, 33.65, 2.034, z0=0) | move(31.44, 18.7881, 0)
+_front = extrude2d([(-0.0200, 0.0000), (0.0000, 0.0000), (0.6331, 0.0356), (1.2583, 0.1418), (1.8676, 0.3173), (2.4534, 0.5600), (3.0084, 0.8667), (3.5256, 1.2336), (3.9984, 1.6562), (9.3005, 6.9583), (7.8623, 8.3965), (2.5602, 3.0944), (2.2574, 2.8238), (1.9263, 2.5889), (1.5709, 2.3925), (1.1958, 2.2371), (0.8057, 2.1247), (0.4054, 2.0567), (0.0000, 2.0339), (-0.0200, 2.0339)], -62.87, 0) | rot(90, 0, 0) | rot(0, 0, 270) | move(0, 1.962, 0)
 part = _base | add(_front)
 "#;
 
