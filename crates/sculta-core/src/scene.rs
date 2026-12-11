@@ -189,6 +189,10 @@ pub struct Scene {
     pub max_faces_per_part: usize,
     /// Size and face caps for `load(...)` imports. See [`Scene::set_max_faces`].
     pub import_limits: crate::import::ImportLimits,
+    /// Whether `observe` runs the shell-overlap and self-intersection checks that feed its
+    /// warnings (default `true`). They cost seconds on large imported parts, so loads that never
+    /// read the observation (such as the print checker's) switch them off.
+    pub observe_intersection_checks: bool,
     pub max_statements: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
@@ -233,6 +237,7 @@ impl Scene {
             fs_import_roots: None,
             max_faces_per_part: 200_000,
             import_limits: crate::import::ImportLimits::default(),
+            observe_intersection_checks: true,
             max_statements: 4_096,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
@@ -687,6 +692,7 @@ impl Scene {
         out.fs_import_roots = self.fs_import_roots.clone();
         out.max_statements = self.max_statements;
         out.import_limits = self.import_limits;
+        out.observe_intersection_checks = self.observe_intersection_checks;
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();
         out.eval_warnings = self.eval_warnings.clone();
@@ -1645,7 +1651,7 @@ impl Scene {
                     inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges, inv.volume
                 ));
             }
-            let overlap = entry.overlap_check();
+            let overlap = if self.observe_intersection_checks { entry.overlap_check() } else { OverlapCheck::Clear };
             if overlap == OverlapCheck::Overlap {
                 all_manifold = false;
                 part_has_issue = true;
@@ -1661,7 +1667,7 @@ impl Scene {
                     inv.components
                 ));
             }
-            if overlap != OverlapCheck::Overlap {
+            if overlap != OverlapCheck::Overlap && self.observe_intersection_checks {
                 match entry.self_ix_check() {
                     OverlapCheck::Clear => {}
                     OverlapCheck::Overlap => {
@@ -2032,6 +2038,24 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observe_can_skip_the_intersection_checks() {
+        // Two boxes in one part that pass through each other: a shell-overlap warning.
+        let mut m = crate::primitives::make_box(10.0, 10.0, 10.0, 1);
+        let mut b = crate::primitives::make_box(10.0, 10.0, 10.0, 2);
+        b.translate(Vec3::new(4.0, 0.0, 0.0));
+        m.append_mesh(&b);
+        let mut scene = Scene::new();
+        scene.strict_manifold = false;
+        scene.set_part("p", m).unwrap();
+        let warned = |scene: &Scene| scene.observe(0.0, None).warnings.iter().any(|w| w.contains("overlapping/self-intersecting shells"));
+        assert!(warned(&scene), "default observe reports the overlap");
+        scene.observe_intersection_checks = false;
+        assert!(!warned(&scene), "checks switched off: no overlap warning, no scan");
+        assert!(!scene.map_world_vertices(|p| p).observe_intersection_checks, "setting survives map_world_vertices");
+    }
+
 
     #[test]
     fn cached_part_persists_across_snapshots_and_unverified_still_checks_self_ix() {

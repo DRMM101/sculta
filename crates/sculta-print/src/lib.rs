@@ -378,6 +378,9 @@ pub fn load_sculta_script_with_limits(
 ) -> Result<LoadedInput> {
     let mut scene = Scene::new();
     scene.strict_manifold = false;
+    // The observation (and its overlap warnings) is discarded here; the print audit runs its own
+    // checks, and the extra scan costs seconds on large imported parts.
+    scene.observe_intersection_checks = false;
     scene.set_fs_import_roots(roots.to_vec());
     if let Some(n) = max_faces {
         scene.set_max_faces(n);
