@@ -1667,3 +1667,72 @@ fn test_mcp_root_limits_reads_writes_and_load() {
     assert_eq!(typo.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&typo.stderr).contains("--root"));
 }
+
+#[test]
+fn test_check_clearance_exemptions_cli_and_mcp() {
+    let tmp = TempDirGuard::new("print_clearance_exempt");
+    std::fs::create_dir_all(&tmp.path).unwrap();
+    // Two 10 mm cubes 0.4 mm apart: inside a 0.30-0.60 mm glue band, under a 0.75 mm rule.
+    let script = tmp.join("pad.sculta");
+    std::fs::write(
+        &script,
+        "pad = box(0.010, 0.010, 0.010, at=(-0.0052, 0, 0), z0=0)\n\
+         bone = box(0.010, 0.010, 0.010, at=(0.0052, 0, 0), z0=0)",
+    )
+    .unwrap();
+    let ex_ok = tmp.join("ex_ok.json");
+    std::fs::write(
+        &ex_ok,
+        r#"[{"part_a":"bone","part_b":"pad","min_mm":0.30,"max_mm":0.60}]"#,
+    )
+    .unwrap();
+    let ex_bad = tmp.join("ex_bad.json");
+    std::fs::write(
+        &ex_bad,
+        r#"[{"part_a":"bone","part_b":"pad","min_mm":0.60,"max_mm":0.30}]"#,
+    )
+    .unwrap();
+    let s = script.to_str().unwrap();
+
+    let plain = run_cli(&["check", s, "--unit", "m", "--min-clearance", "0.75", "--json"], None);
+    let v: Value = serde_json::from_slice(&plain.stdout).expect("check --json output");
+    assert_ne!(v["checks"]["clearance"], "pass", "{v}");
+
+    let exempt = run_cli(
+        &["check", s, "--unit", "m", "--min-clearance", "0.75", "--clearance-exemptions", ex_ok.to_str().unwrap(), "--json"],
+        None,
+    );
+    let v: Value = serde_json::from_slice(&exempt.stdout).expect("check --json output");
+    assert_eq!(v["checks"]["clearance"], "pass", "{v}");
+    let pairs = v["stats"]["exempt_clearance_pairs"].as_array().expect("exempt pairs listed");
+    assert_eq!(pairs.len(), 1);
+    assert!((pairs[0]["distance_mm"].as_f64().unwrap() - 0.4).abs() < 1e-3);
+
+    let bad = run_cli(
+        &["check", s, "--unit", "m", "--clearance-exemptions", ex_bad.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(bad.status.code(), Some(2), "{}", String::from_utf8_lossy(&bad.stderr));
+
+    let root = tmp.path.to_str().unwrap();
+    let res = run_mcp_calls(
+        &["--root", root],
+        &[
+            (
+                "print_check",
+                json!({"input": s, "unit": "m", "min_clearance_mm": 0.75,
+                       "clearance_exemptions": [{"part_a": "pad", "part_b": "bone", "min_mm": 0.30, "max_mm": 0.60}]}),
+            ),
+            (
+                "print_check",
+                json!({"input": s, "unit": "m", "min_clearance_mm": 0.75,
+                       "clearance_exemptions": [{"part_a": "pad", "part_b": "bone", "min_mm": 0.60, "max_mm": 0.30}]}),
+            ),
+        ],
+    );
+    assert!(!res[0].0, "{}", res[0].1);
+    let v: Value = serde_json::from_str(&res[0].1).unwrap();
+    assert_eq!(v["checks"]["clearance"], "pass", "{v}");
+    assert_eq!(v["stats"]["exempt_clearance_pairs"].as_array().unwrap().len(), 1);
+    assert!(res[1].0, "inverted band must be rejected: {}", res[1].1);
+}

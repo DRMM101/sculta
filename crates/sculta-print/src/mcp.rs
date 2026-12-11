@@ -1,6 +1,8 @@
 //! Opt-in JSON-RPC 2.0 stdio MCP server for `sculta-print` (`391` `o200k` tokens).
 
-use crate::dfm::{CompactDfmIssue, DfmCheckStatus, DfmOptions, DfmReport, PrintStats};
+use crate::dfm::{
+    ClearanceExemption, CompactDfmIssue, DfmCheckStatus, DfmOptions, DfmReport, PrintStats,
+};
 use crate::export_3mf::Export3mfOptions;
 use crate::orient::OrientCandidate;
 use crate::profiles::{
@@ -30,7 +32,25 @@ pub fn tools_list_json() -> Value {
                     "material": { "type": "string" },
                     "unit": { "type": "string", "enum": ["auto", "m", "mm"] },
                     "scale": { "type": "number" },
-                    "heatmap_out": { "type": "string" }
+                    "heatmap_out": { "type": "string" },
+                    "min_clearance_mm": {
+                        "type": "number",
+                        "description": "Minimum gap between parts in a multi-part scene; overrides the printer/material default."
+                    },
+                    "clearance_exemptions": {
+                        "type": "array",
+                        "description": "Part pairs allowed to sit inside [min_mm, max_mm] (e.g. glue pads). Intersections and gaps below min_mm still fail.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "part_a": { "type": "string" },
+                                "part_b": { "type": "string" },
+                                "min_mm": { "type": "number" },
+                                "max_mm": { "type": "number" }
+                            },
+                            "required": ["part_a", "part_b", "min_mm", "max_mm"]
+                        }
+                    }
                 },
                 "required": ["input"]
             }
@@ -257,9 +277,22 @@ fn handle_print_check(args: &Value, roots: &[PathBuf]) -> std::result::Result<St
     check_out_paths(roots, &[heatmap_out.as_ref()])?;
     let resolved = resolve_common(args, roots)?;
 
+    let clearance_exemptions: Vec<ClearanceExemption> = match args.get("clearance_exemptions") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| format!("'clearance_exemptions' is invalid: {e}"))?,
+    };
+    for ex in &clearance_exemptions {
+        ex.validate()?;
+    }
+    let opts = DfmOptions {
+        min_clearance_mm: opt_f64_arg(args, "min_clearance_mm")?,
+        clearance_exemptions,
+        ..Default::default()
+    };
     let report = resolved
         .loaded_mm
-        .audit(resolved.printer, resolved.material, &DfmOptions::default());
+        .audit(resolved.printer, resolved.material, &opts);
 
     if let Some(ref hm_path) = heatmap_out {
         let png = resolved

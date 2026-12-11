@@ -3,7 +3,7 @@
 
 use sculta_print::{
     default_material_for_printer, get_material, get_printer, list_heat_inserts, list_materials,
-    list_printers, load_input_path, mcp, parse_tech, DfmCheckStatus, DfmOptions,
+    list_printers, load_input_path, mcp, parse_tech, ClearanceExemption, DfmCheckStatus, DfmOptions,
     Export3mfOptions, MaterialProfile, OrientCandidate, PrintError, PrinterProfile, Tech,
     UnitMode, UnitScale, DEFAULT_PRINTER_ID,
 };
@@ -62,7 +62,7 @@ fn print_help() {
         "sculta-print {} — pure-Rust 3D printing DFM audit, orientation & .3mf/.step export\n\
          \n\
          USAGE:\n\
-           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--layer-height <f64>] [--nozzle <f64>] [--json] [--detail summary|compact|full] [--include-faces]\n\
+           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
            sculta-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
@@ -289,6 +289,8 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut heatmap_path: Option<String> = None;
     let mut skip_wall_thickness = false;
+    let mut min_clearance: Option<f64> = None;
+    let mut clearance_exemptions: Vec<ClearanceExemption> = Vec::new();
     let mut detail = JsonDetail::Compact;
 
     let mut i = 0;
@@ -301,6 +303,22 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
         match flag {
             "--heatmap" => {
                 heatmap_path = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--min-clearance" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                min_clearance = Some(parse_pos_f64(v, flag)?);
+            }
+            "--clearance-exemptions" => {
+                let path = next_value(args, &mut i, inline, flag)?;
+                let raw = std::fs::read_to_string(path)
+                    .map_err(|e| CliErr::usage(format!("{flag}: cannot read '{path}': {e}")))?;
+                let list: Vec<ClearanceExemption> = serde_json::from_str(&raw).map_err(|e| {
+                    CliErr::usage(format!("{flag}: '{path}' is not a JSON list of exemptions: {e}"))
+                })?;
+                for ex in &list {
+                    ex.validate().map_err(|e| CliErr::usage(format!("{flag}: {e}")))?;
+                }
+                clearance_exemptions.extend(list);
             }
             "--skip-wall-thickness" => {
                 if inline.is_some() {
@@ -350,6 +368,8 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
         layer_height_mm: common.layer_height,
         nozzle_mm: common.nozzle,
         skip_wall_thickness,
+        min_clearance_mm: min_clearance,
+        clearance_exemptions,
         ..Default::default()
     };
     let report = mm_input.audit(printer, material, &opts);
