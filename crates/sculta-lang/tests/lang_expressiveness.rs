@@ -745,3 +745,23 @@ fn test_low_poly_torus_revolve_pipe() {
     // The core spec advertises the facet controls on torus.
     assert!(sculta_lang::SPEC_PIPE.contains("torus(R,r,segs=32,rings=)"));
 }
+
+#[test]
+fn test_ring_sections_loft_to_valid_solid_past_128_points() {
+    // Uneven, slightly lumpy control points at three heights, like a muscle cross-section.
+    let (s, _) = eval_strict(
+        r#"
+a = [((10 + 1.5 * sin(3 * 2 * pi * i / 11)) * cos(2 * pi * i / 11), 7 * sin(2 * pi * i / 11)) for i in range(11)]
+b = [(9 * cos(2 * pi * i / 13), (8 + cos(2 * 2 * pi * i / 13)) * sin(2 * pi * i / 13)) for i in range(13)]
+c = [(6 * cos(2 * pi * i / 9), 5 * sin(2 * pi * i / 9)) for i in range(9)]
+m = loft([ring(a, 0), ring(b, 20, per_span=16), ring(c, 45)], segs=400)
+"#,
+    );
+    let mesh = s.get_part("m").unwrap();
+    let inv = MeshInvariants::compute(mesh);
+    assert!(inv.is_valid_solid(), "{inv:?}");
+    assert!(!has_self_intersections(mesh));
+    // 400 points per ring survive (the old cap would have resampled to 128).
+    let at_z0 = mesh.verts.iter().filter(|v| v.z.abs() < 1e-9).count();
+    assert!(at_z0 >= 400, "only {at_z0} vertices on the first ring");
+}

@@ -486,6 +486,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "pow" | "rand" => 2,
         "clamp" => 3,
         "bezier" => 2,
+        "ring" => 3,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
         "features" | "facts" => 1,
@@ -568,7 +569,7 @@ fn check_positional_slots(n: usize, slots: &[&str], kw: &HashMap<String, Val>, c
 
 const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
-    "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "load_scene", "load_solid", "bezier", "nurbs",
+    "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "load_scene", "load_solid", "bezier", "ring", "nurbs",
     "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
     "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad", "floor", "ceil", "round", "min", "max", "clamp", "pow", "rand",
 ];
@@ -652,6 +653,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "pow" => &["base", "exp"],
         "rand" => &["i", "seed"],
         "bezier" => &["points", "pts", "segs", "segments"],
+        "ring" => &["points", "pts", "z", "per_span", "segs"],
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
         "section" => &["part", "p", "z"],
@@ -1748,6 +1750,19 @@ impl<'a> Parser<'a> {
                 let pts = sculta_core::curves::eval_bezier_3d(&ctrl, segs).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::List(pts.into_iter().map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])).collect()));
             }
+            "ring" => {
+                // A loft section `(z, [(x, y), ...])`: closed C2 spline through every point.
+                let pts = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing ring points [(x, y), ...]"))?.as_vec2_list(&ctx)?;
+                let z = get_num(1, "z", Some(0.0))?;
+                let per_span = whole_count(get_num_any(2, &["per_span", "segs"], Some(8.0))?, &ctx)?;
+                warn_if_clamped(self.scene, "ring", "per_span", per_span, 1, 64);
+                let ring = sculta_core::curves::closed_spline_2d(&pts, per_span).map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::List(vec![
+                    Val::Num(z),
+                    Val::List(ring.into_iter().map(|(x, y)| Val::List(vec![Val::Num(x), Val::Num(y)])).collect()),
+                ]));
+            }
             "nurbs" | "bspline" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
@@ -2233,7 +2248,7 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(true);
-                warn_if_clamped(self.scene, "loft", "segs", segs, 8, 128);
+                warn_if_clamped(self.scene, "loft", "segs", segs, 8, sculta_core::primitives::LOFT_MAX_SEGS);
                 sculta_core::primitives::make_loft_ext(&sections, segs, thickness, align, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }

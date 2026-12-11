@@ -872,6 +872,9 @@ pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -
 /// Extended watertight loft supporting concave-safe cyclic ring alignment (`align`) and
 /// open-ended thin-walled hollow shells (`thickness > 0`, ideal for draped mantles, skirts,
 /// sleeves, collars, and curved architectural drums without booleans).
+/// Most points per ring a loft resamples each section to.
+pub const LOFT_MAX_SEGS: usize = 2048;
+
 pub fn make_loft_ext(
     sections: &[(f64, Vec<(f64, f64)>)],
     segs: usize,
@@ -890,7 +893,8 @@ pub fn make_loft_ext(
             return Err("loft section z elevation must be finite".into());
         }
     }
-    let segs = segs.clamp(8, 128);
+    // Rings from scanned or anatomical sections need far more than 128 points around.
+    let segs = segs.clamp(8, LOFT_MAX_SEGS);
     let mut ordered = sections.to_vec();
     ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
     if let Some(pair) = ordered.windows(2).find(|pair| pair[0].0 == pair[1].0) {

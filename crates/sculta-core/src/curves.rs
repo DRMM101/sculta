@@ -102,6 +102,112 @@ pub fn eval_nurbs_3d(ctrl: &[Vec3], weights: Option<&[f64]>, degree: usize, segs
     Ok(out)
 }
 
+/// Most points accepted by [`closed_spline_2d`]; well above any hand-made or scanned section.
+pub const CLOSED_SPLINE_MAX_POINTS: usize = 4096;
+
+/// Closed (periodic) cubic spline through every point of a planar ring, sampled `per_span`
+/// times per span. C2 everywhere including the seam; spans are spaced by the square root of
+/// chord length (centripetal), which keeps uneven point spacing from forming loops or cusps.
+///
+/// Output point `i * per_span` is input point `i` exactly. A repeated closing point (last ==
+/// first) is dropped; any other zero-length span is an error.
+pub fn closed_spline_2d(pts: &[(f64, f64)], per_span: usize) -> Result<Vec<(f64, f64)>, String> {
+    let mut p: Vec<(f64, f64)> = pts.to_vec();
+    if p.len() > 1 && p.first() == p.last() {
+        p.pop();
+    }
+    let n = p.len();
+    if n < 3 {
+        return Err("ring needs at least 3 distinct points".into());
+    }
+    if n > CLOSED_SPLINE_MAX_POINTS {
+        return Err(format!("ring exceeds {CLOSED_SPLINE_MAX_POINTS} points (got {n})"));
+    }
+    if p.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        return Err("ring contains non-finite coordinates".into());
+    }
+    let per_span = per_span.clamp(1, 64);
+    // Centripetal parameter intervals.
+    let mut h = vec![0.0f64; n];
+    for i in 0..n {
+        let (a, b) = (p[i], p[(i + 1) % n]);
+        let d = (b.0 - a.0).hypot(b.1 - a.1);
+        if d <= 0.0 {
+            return Err(format!("ring points {i} and {} coincide", (i + 1) % n));
+        }
+        h[i] = d.sqrt();
+    }
+    // Second derivatives M: h[i-1] M[i-1] + 2 (h[i-1] + h[i]) M[i] + h[i] M[i+1] = rhs[i], cyclic.
+    let mut sub = vec![0.0; n];
+    let mut diag = vec![0.0; n];
+    let mut sup = vec![0.0; n];
+    let mut rhs = vec![(0.0, 0.0); n];
+    for i in 0..n {
+        let im = (i + n - 1) % n;
+        let ip = (i + 1) % n;
+        sub[i] = h[im];
+        diag[i] = 2.0 * (h[im] + h[i]);
+        sup[i] = h[i];
+        let fwd = ((p[ip].0 - p[i].0) / h[i], (p[ip].1 - p[i].1) / h[i]);
+        let back = ((p[i].0 - p[im].0) / h[im], (p[i].1 - p[im].1) / h[im]);
+        rhs[i] = (6.0 * (fwd.0 - back.0), 6.0 * (fwd.1 - back.1));
+    }
+    let m = solve_cyclic_tridiagonal(&sub, &diag, &sup, &rhs);
+    let mut out = Vec::with_capacity(n * per_span);
+    for i in 0..n {
+        let ip = (i + 1) % n;
+        let hi = h[i];
+        for k in 0..per_span {
+            let t = hi * k as f64 / per_span as f64;
+            let (u, w) = (hi - t, t);
+            let eval = |pi: f64, pj: f64, mi: f64, mj: f64| {
+                mi * u * u * u / (6.0 * hi) + mj * w * w * w / (6.0 * hi) + (pi / hi - mi * hi / 6.0) * u + (pj / hi - mj * hi / 6.0) * w
+            };
+            out.push(if k == 0 {
+                p[i]
+            } else {
+                (eval(p[i].0, p[ip].0, m[i].0, m[ip].0), eval(p[i].1, p[ip].1, m[i].1, m[ip].1))
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Solves a cyclic tridiagonal system (strictly diagonally dominant here) for two right-hand
+/// sides at once, via Sherman-Morrison on the Thomas algorithm. `sub[0]` and `sup[n-1]` are the
+/// corner terms.
+fn solve_cyclic_tridiagonal(sub: &[f64], diag: &[f64], sup: &[f64], rhs: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let n = diag.len();
+    let gamma = -diag[0];
+    let mut b = diag.to_vec();
+    b[0] -= gamma;
+    b[n - 1] -= sup[n - 1] * sub[0] / gamma;
+    let thomas = |d: &[(f64, f64)]| {
+        let mut c = vec![0.0; n];
+        let mut x = vec![(0.0, 0.0); n];
+        c[0] = sup[0] / b[0];
+        x[0] = (d[0].0 / b[0], d[0].1 / b[0]);
+        for i in 1..n {
+            let den = b[i] - sub[i] * c[i - 1];
+            c[i] = if i + 1 < n { sup[i] / den } else { 0.0 };
+            x[i] = ((d[i].0 - sub[i] * x[i - 1].0) / den, (d[i].1 - sub[i] * x[i - 1].1) / den);
+        }
+        for i in (0..n - 1).rev() {
+            x[i] = (x[i].0 - c[i] * x[i + 1].0, x[i].1 - c[i] * x[i + 1].1);
+        }
+        x
+    };
+    let y = thomas(rhs);
+    let mut uvec = vec![(0.0, 0.0); n];
+    uvec[0] = (gamma, gamma);
+    uvec[n - 1] = (sup[n - 1], sup[n - 1]);
+    let z = thomas(&uvec);
+    let k = sub[0] / gamma;
+    let fx = (y[0].0 + k * y[n - 1].0) / (1.0 + z[0].0 + k * z[n - 1].0);
+    let fy = (y[0].1 + k * y[n - 1].1) / (1.0 + z[0].1 + k * z[n - 1].1);
+    (0..n).map(|i| (y[i].0 - fx * z[i].0, y[i].1 - fy * z[i].1)).collect()
+}
+
 pub(crate) fn poly_area_2d(pts: &[(f64, f64)]) -> f64 {
     let n = pts.len();
     let mut a = 0.0;
@@ -590,4 +696,87 @@ pub fn make_sweep_advanced(
     }
     m.ensure_outward_winding();
     Ok(m)
+}
+
+#[cfg(test)]
+mod closed_spline_tests {
+    use super::*;
+
+    fn second_derivs_at_seam(pts: &[(f64, f64)]) -> ((f64, f64), (f64, f64)) {
+        // Fine sampling; estimate the curvature vector just before and just after point 0.
+        let k = 64;
+        let s = closed_spline_2d(pts, k).unwrap();
+        let n = s.len();
+        // Spans have different parameter lengths (sqrt of chord), so divide by each step squared.
+        let span = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1).sqrt() / k as f64;
+        let (h_last, h_first) = (span(pts[pts.len() - 1], pts[0]), span(pts[0], pts[1]));
+        let d2 = |a: (f64, f64), b: (f64, f64), c: (f64, f64), h: f64| {
+            ((a.0 - 2.0 * b.0 + c.0) / (h * h), (a.1 - 2.0 * b.1 + c.1) / (h * h))
+        };
+        (d2(s[n - 2], s[n - 1], s[0], h_last), d2(s[0], s[1], s[2], h_first))
+    }
+
+    #[test]
+    fn passes_through_every_point_and_closes() {
+        let pts = [(10.0, 0.0), (6.0, 7.0), (-3.0, 9.0), (-9.0, 2.0), (-7.0, -6.0), (1.0, -9.0), (8.0, -5.0)];
+        let s = closed_spline_2d(&pts, 8).unwrap();
+        assert_eq!(s.len(), pts.len() * 8);
+        for (i, &q) in pts.iter().enumerate() {
+            assert_eq!(s[i * 8], q, "point {i}");
+        }
+        // Closed: the last sample leads smoothly back to the first point.
+        let (a, b) = (s[s.len() - 1], s[0]);
+        assert!((a.0 - b.0).hypot(a.1 - b.1) < 3.0);
+        // A repeated closing point is accepted and ignored.
+        let mut closed = pts.to_vec();
+        closed.push(pts[0]);
+        assert_eq!(closed_spline_2d(&closed, 8).unwrap(), s);
+    }
+
+    #[test]
+    fn c2_at_seam_and_on_a_circle() {
+        // Points on a circle: the spline should stay within a small distance of it.
+        let n = 12;
+        let pts: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                (10.0 * a.cos(), 10.0 * a.sin())
+            })
+            .collect();
+        let s = closed_spline_2d(&pts, 16).unwrap();
+        let worst = s.iter().map(|&(x, y)| (x.hypot(y) - 10.0).abs()).fold(0.0, f64::max);
+        assert!(worst < 0.01, "circle deviation {worst}");
+        // Seam curvature matches across point 0 (same check as any interior knot).
+        let uneven = [(10.0, 0.0), (3.0, 8.0), (-2.0, 9.5), (-9.0, 1.0), (-4.0, -8.0), (6.0, -7.0)];
+        let (before, after) = second_derivs_at_seam(&uneven);
+        let scale = before.0.hypot(before.1).max(1e-12);
+        assert!((before.0 - after.0).hypot(before.1 - after.1) / scale < 0.1, "{before:?} vs {after:?}");
+    }
+
+    #[test]
+    fn uneven_spacing_does_not_self_cross() {
+        // Clustered points next to a long gap: the classic case where uniform spacing loops.
+        let pts = [(0.0, 0.0), (0.3, 0.05), (0.6, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let s = closed_spline_2d(&pts, 16).unwrap();
+        let n = s.len();
+        let cross = |p1: (f64, f64), p2: (f64, f64), q1: (f64, f64), q2: (f64, f64)| {
+            let o = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+            o(p1, p2, q1) * o(p1, p2, q2) < 0.0 && o(q1, q2, p1) * o(q1, q2, p2) < 0.0
+        };
+        for i in 0..n {
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                assert!(!cross(s[i], s[(i + 1) % n], s[j], s[(j + 1) % n]), "segments {i} and {j} cross");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(closed_spline_2d(&[(0.0, 0.0), (1.0, 0.0)], 4).is_err());
+        assert!(closed_spline_2d(&[(0.0, 0.0), (1.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 4).is_err());
+        assert!(closed_spline_2d(&[(0.0, 0.0), (f64::NAN, 0.0), (0.0, 1.0)], 4).is_err());
+    }
 }

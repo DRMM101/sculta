@@ -274,12 +274,12 @@ mod tests {
         let obs = eval_script(
             &mut s,
             Dialect::Pipe,
-            "p = loft([(0, [(-1,-1),(1,-1),(1,1),(-1,1)]), (2, [(-0.5,-0.5),(0.5,-0.5),(0.5,0.5),(-0.5,0.5)])], segs=200)",
+            "p = loft([(0, [(-1,-1),(1,-1),(1,1),(-1,1)]), (2, [(-0.5,-0.5),(0.5,-0.5),(0.5,0.5),(-0.5,0.5)])], segs=5000)",
         )
         .unwrap();
         assert!(obs.ok);
         assert!(
-            obs.warnings.iter().any(|w| w.contains("loft: segs=200 clamped to 128")),
+            obs.warnings.iter().any(|w| w.contains("loft: segs=5000 clamped to 2048")),
             "expected clamp warning, got {:?}",
             obs.warnings
         );
