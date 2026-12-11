@@ -5,7 +5,7 @@ use crate::bvh::TriBvh;
 use crate::profiles::{MaterialProfile, PrinterProfile, Tech};
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::mesh::{edge_key, EdgeAdjacency};
-use sculta_core::spatial::clearance;
+use sculta_core::spatial::{clearance, region_split_distance};
 use sculta_core::{MeshInvariants, PolyMesh, Scene};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -45,21 +45,37 @@ pub struct DfmOptions {
     /// Part pairs allowed to sit closer than `min_clearance_mm` (e.g. a glue pad on bone).
     #[serde(default)]
     pub clearance_exemptions: Vec<ClearanceExemption>,
+    /// Any gap under the clearance limit fails. By default only gaps under half the limit fail
+    /// and the rest warn (and leave the part printable).
+    #[serde(default)]
+    pub strict_clearance: bool,
 }
 
 /// Lets one named part pair sit inside a distance band instead of meeting the clearance limit.
 ///
 /// Names match `Scene` node names, in either order. The exemption only applies while the
 /// measured gap stays inside `[min_mm, max_mm]`: an intersection or a gap below `min_mm` still
-/// fails, and a gap above `max_mm` is judged against the normal limit. The check measures one
-/// closest distance per pair, so a near miss elsewhere on an exempt pair is hidden while the
-/// closest point is inside the band.
+/// fails, and a gap above `max_mm` is judged against the normal limit.
+///
+/// Without a `region` the check measures one closest distance per pair, so a near miss elsewhere
+/// on an exempt pair is hidden while the closest point is inside the band. With a `region` the
+/// band applies only to faces of `part_a` inside it; the rest of `part_a` must meet the normal limit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClearanceExemption {
     pub part_a: String,
     pub part_b: String,
     pub min_mm: f64,
     pub max_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<ExemptRegion>,
+}
+
+/// Where on `part_a` an exemption applies: a face is inside when its centroid lies within
+/// `radius_mm` of any point. Points are in scene coordinates (mm), e.g. a glue pad's patch points.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExemptRegion {
+    pub points: Vec<[f64; 3]>,
+    pub radius_mm: f64,
 }
 
 impl ClearanceExemption {
@@ -78,6 +94,16 @@ impl ClearanceExemption {
                 self.part_a, self.part_b, self.min_mm, self.max_mm
             ));
         }
+        if let Some(region) = &self.region {
+            let points_ok = !region.points.is_empty()
+                && region.points.iter().all(|p| p.iter().all(|c| c.is_finite()));
+            if !(points_ok && region.radius_mm.is_finite() && region.radius_mm > 0.0) {
+                return Err(format!(
+                    "clearance exemption '{}'/'{}' region needs finite points and radius_mm > 0",
+                    self.part_a, self.part_b
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -91,7 +117,11 @@ impl ClearanceExemption {
 pub struct ExemptClearancePair {
     pub part_a: String,
     pub part_b: String,
+    /// Gap inside the band (inside the region, when the exemption has one).
     pub distance_mm: f64,
+    /// For a region exemption: the closest gap from `part_a` faces outside the region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_region_mm: Option<f64>,
 }
 
 impl Default for DfmOptions {
@@ -109,6 +139,7 @@ impl Default for DfmOptions {
             plate_center_xy: true,
             slice_step_mm: None,
             clearance_exemptions: Vec::new(),
+            strict_clearance: false,
         }
     }
 }
@@ -1998,12 +2029,86 @@ pub fn audit_scene(
                 .clearance_exemptions
                 .iter()
                 .find(|ex| ex.matches(name_a, name_b));
-            if let (Some(ex), false) = (exemption, rep.intersecting) {
+            // Distance and location judged against the normal limit below; a region exemption
+            // swaps in the gap from outside its region.
+            let mut judged = rep.min_distance;
+            let mut judged_at = rep.closest_a;
+            let mut judged_note = String::new();
+            if let (Some(ex), Some(region), false) =
+                (exemption, exemption.and_then(|ex| ex.region.as_ref()), rep.intersecting)
+            {
+                let (carrier, other) = if ex.part_a == *name_a { (part_a, part_b) } else { (part_b, part_a) };
+                let points: Vec<Vec3> = region.points.iter().map(|&p| Vec3::from_array(p)).collect();
+                let split = region_split_distance(carrier, other, &points, region.radius_mm);
+                let Some(inside) = split.inside else {
+                    // A region that matches no faces would silently turn the exemption off.
+                    clearance_status = DfmCheckStatus::Fail;
+                    report.issues.push(DfmIssue {
+                        check: "clearance".into(),
+                        severity: FaceSeverity::Critical,
+                        message: format!(
+                            "exempt region for '{}'/'{}' selects no faces of '{}' (check its coordinates)",
+                            ex.part_a, ex.part_b, ex.part_a
+                        ),
+                        count: 1,
+                        affected_faces: Vec::new(),
+                        location_mm: region.points.first().copied(),
+                        measured_value: None,
+                        threshold_value: None,
+                    });
+                    continue;
+                };
+                if inside.distance < ex.min_mm {
+                    clearance_status = DfmCheckStatus::Fail;
+                    report.issues.push(DfmIssue {
+                        check: "clearance".into(),
+                        severity: FaceSeverity::Critical,
+                        message: format!(
+                            "clearance between '{}' and '{}' is {:.3} mm inside its exempt region, below its band ({:.2}-{:.2} mm)",
+                            ex.part_a, ex.part_b, inside.distance, ex.min_mm, ex.max_mm
+                        ),
+                        count: 1,
+                        affected_faces: Vec::new(),
+                        location_mm: Some(inside.closest_a),
+                        measured_value: Some(inside.distance),
+                        threshold_value: Some(ex.min_mm),
+                    });
+                    continue;
+                }
+                // Outside the region the normal limit applies; inside it, only gaps above the band do.
+                judged = f64::INFINITY;
+                if let Some(out) = &split.outside {
+                    judged = out.distance;
+                    judged_at = out.closest_a;
+                    judged_note = format!(
+                        " outside its exempt region (region gap {:.3} mm)",
+                        inside.distance
+                    );
+                }
+                if inside.distance > ex.max_mm && inside.distance < judged {
+                    judged = inside.distance;
+                    judged_at = inside.closest_a;
+                    judged_note = format!(" inside its exempt region, above its band ({:.2}-{:.2} mm)", ex.min_mm, ex.max_mm);
+                }
+                if judged >= min_clearance {
+                    // Only list the pair when the band was actually needed.
+                    if inside.distance <= ex.max_mm {
+                        report.stats.exempt_clearance_pairs.push(ExemptClearancePair {
+                            part_a: ex.part_a.clone(),
+                            part_b: ex.part_b.clone(),
+                            distance_mm: inside.distance,
+                            outside_region_mm: split.outside.as_ref().map(|o| o.distance),
+                        });
+                    }
+                    continue;
+                }
+            } else if let (Some(ex), false) = (exemption, rep.intersecting) {
                 if rep.min_distance >= ex.min_mm && rep.min_distance <= ex.max_mm {
                     report.stats.exempt_clearance_pairs.push(ExemptClearancePair {
                         part_a: (*name_a).to_owned(),
                         part_b: (*name_b).to_owned(),
                         distance_mm: rep.min_distance,
+                        outside_region_mm: None,
                     });
                     continue;
                 }
@@ -2055,8 +2160,8 @@ pub fn audit_scene(
                     measured_value: Some(0.0),
                     threshold_value: Some(min_clearance),
                 });
-            } else if rep.min_distance < min_clearance {
-                let sev = if rep.min_distance < 0.5 * min_clearance {
+            } else if judged < min_clearance {
+                let sev = if options.strict_clearance || judged < 0.5 * min_clearance {
                     clearance_status = DfmCheckStatus::Fail;
                     FaceSeverity::Critical
                 } else {
@@ -2076,13 +2181,13 @@ pub fn audit_scene(
                     check: "clearance".into(),
                     severity: sev,
                     message: format!(
-                        "clearance between '{}' and '{}' is {:.3} mm (< {:.2} mm limit)",
-                        name_a, name_b, rep.min_distance, min_clearance
+                        "clearance between '{}' and '{}' is {:.3} mm{} (< {:.2} mm limit)",
+                        name_a, name_b, judged, judged_note, min_clearance
                     ),
                     count: affected.len().max(1),
                     affected_faces: affected,
-                    location_mm: Some(rep.closest_a),
-                    measured_value: Some(rep.min_distance),
+                    location_mm: Some(judged_at),
+                    measured_value: Some(judged),
                     threshold_value: Some(min_clearance),
                 });
             }
@@ -4531,6 +4636,7 @@ mod tests {
                 part_b: part_b.into(),
                 min_mm: 0.30,
                 max_mm: 0.60,
+                region: None,
             }],
             ..Default::default()
         };
@@ -4564,6 +4670,15 @@ mod tests {
         assert_eq!(rep.checks["clearance"], DfmCheckStatus::Warn);
         assert!(rep.stats.exempt_clearance_pairs.is_empty());
 
+        // Strict mode: the same 0.65 mm gap fails and the scene is not printable.
+        let strict = DfmOptions { strict_clearance: true, ..opts("pad", "bone") };
+        let rep = audit_scene(&scene_with_gap(0.65), p1s, pla, &strict);
+        assert_eq!(rep.checks["clearance"], DfmCheckStatus::Fail);
+        assert!(!rep.printable);
+        // ...and a gap inside the exempt band still passes.
+        let rep = audit_scene(&scene_with_gap(0.36), p1s, pla, &strict);
+        assert_eq!(rep.checks["clearance"], DfmCheckStatus::Pass, "{:?}", rep.issues);
+
         // Intersecting: never exempt.
         let rep = audit_scene(&scene_with_gap(-5.0), p1s, pla, &opts("pad", "bone"));
         assert_eq!(rep.checks["clearance"], DfmCheckStatus::Fail);
@@ -4580,7 +4695,83 @@ mod tests {
             part_b: "bone".into(),
             min_mm: 0.6,
             max_mm: 0.3,
+            region: None,
         };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn test_audit_scene_clearance_exemption_region() {
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        // "bone": 20 mm box with its -x face at x = 0. "muscle": one part made of a small pad box
+        // (y 2..6) `pad_gap` from the bone and a body box (y -10..-2) `body_gap` from it.
+        let scene = |pad_gap: f64, body_gap: f64| {
+            let mut s = Scene::new();
+            let mut bone = make_box(20.0, 20.0, 20.0, 1);
+            bone.translate(Vec3::new(10.0, 0.0, 10.0));
+            let mut muscle = make_box(10.0, 8.0, 20.0, 2);
+            muscle.translate(Vec3::new(-(5.0 + body_gap), -6.0, 10.0));
+            let mut pad = make_box(4.0, 4.0, 4.0, 3);
+            pad.translate(Vec3::new(-(2.0 + pad_gap), 4.0, 10.0));
+            muscle.append_mesh(&pad);
+            s.set_part("bone", bone).unwrap();
+            s.set_part("muscle", muscle).unwrap();
+            s
+        };
+        let opts = |center: [f64; 3], with_region: bool| DfmOptions {
+            min_clearance_mm: Some(0.75),
+            clearance_exemptions: vec![ClearanceExemption {
+                part_a: "muscle".into(),
+                part_b: "bone".into(),
+                min_mm: 0.30,
+                max_mm: 0.60,
+                region: with_region.then(|| ExemptRegion { points: vec![center], radius_mm: 5.0 }),
+            }],
+            ..Default::default()
+        };
+        let pad_center = [-0.36, 4.0, 10.0];
+
+        // Pair-wide exemption hides the 0.65 mm near miss on the body.
+        let rep = audit_scene(&scene(0.36, 0.65), p1s, pla, &opts(pad_center, false));
+        assert_eq!(rep.checks["clearance"], DfmCheckStatus::Pass, "{:?}", rep.issues);
+
+        // With a region on the pad, the body is judged by the normal 0.75 mm rule.
+        let rep = audit_scene(&scene(0.36, 0.65), p1s, pla, &opts(pad_center, true));
+        assert_eq!(rep.checks["clearance"], DfmCheckStatus::Warn, "{:?}", rep.issues);
+        assert!(rep.stats.exempt_clearance_pairs.is_empty());
+        let issue = rep.issues.iter().find(|i| i.check == "clearance").unwrap();
+        assert!(issue.message.contains("outside its exempt region"), "{}", issue.message);
+        assert!((issue.measured_value.unwrap() - 0.65).abs() < 1e-3);
+
+        // Body clear of the limit: the pair passes and reports both gaps.
+        let rep = audit_scene(&scene(0.36, 1.0), p1s, pla, &opts(pad_center, true));
+        assert_eq!(rep.checks["clearance"], DfmCheckStatus::Pass, "{:?}", rep.issues);
+        let pair = &rep.stats.exempt_clearance_pairs[0];
+        assert!((pair.distance_mm - 0.36).abs() < 1e-3);
+        assert!((pair.outside_region_mm.unwrap() - 1.0).abs() < 1e-3);
+
+        // Pad and body both clear of the limit: passes without being listed as exempt.
+        let rep = audit_scene(&scene(0.9, 1.0), p1s, pla, &opts([-0.9, 4.0, 10.0], true));
+        assert_eq!(rep.checks["clearance"], DfmCheckStatus::Pass, "{:?}", rep.issues);
+        assert!(rep.stats.exempt_clearance_pairs.is_empty());
+
+        // Pad below its band inside the region: critical.
+        let rep = audit_scene(&scene(0.20, 1.0), p1s, pla, &opts([-0.2, 4.0, 10.0], true));
+        assert_eq!(rep.checks["clearance"], DfmCheckStatus::Fail);
+        assert!(rep.issues.iter().any(|i| i.severity == FaceSeverity::Critical
+            && i.message.contains("inside its exempt region, below its band")));
+
+        // A region that misses the part (e.g. wrong units) fails loudly instead of doing nothing.
+        let rep = audit_scene(&scene(0.36, 1.0), p1s, pla, &opts([500.0, 0.0, 0.0], true));
+        assert_eq!(rep.checks["clearance"], DfmCheckStatus::Fail);
+        assert!(rep.issues.iter().any(|i| i.message.contains("selects no faces")));
+
+        // Bad regions are rejected.
+        let mut bad = opts(pad_center, true).clearance_exemptions.remove(0);
+        bad.region = Some(ExemptRegion { points: vec![], radius_mm: 5.0 });
+        assert!(bad.validate().is_err());
+        bad.region = Some(ExemptRegion { points: vec![pad_center], radius_mm: 0.0 });
         assert!(bad.validate().is_err());
     }
 

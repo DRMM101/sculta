@@ -1676,8 +1676,8 @@ fn test_check_clearance_exemptions_cli_and_mcp() {
     let script = tmp.join("pad.sculta");
     std::fs::write(
         &script,
-        "pad = box(0.010, 0.010, 0.010, at=(-0.0052, 0, 0), z0=0)\n\
-         bone = box(0.010, 0.010, 0.010, at=(0.0052, 0, 0), z0=0)",
+        "pad = box(0.010, 0.010, 0.010, at=(-0.0052, 0.05, 0), z0=0)\n\
+         bone = box(0.010, 0.010, 0.010, at=(0.0052, 0.05, 0), z0=0)",
     )
     .unwrap();
     let ex_ok = tmp.join("ex_ok.json");
@@ -1696,7 +1696,12 @@ fn test_check_clearance_exemptions_cli_and_mcp() {
 
     let plain = run_cli(&["check", s, "--unit", "m", "--min-clearance", "0.75", "--json"], None);
     let v: Value = serde_json::from_slice(&plain.stdout).expect("check --json output");
-    assert_ne!(v["checks"]["clearance"], "pass", "{v}");
+    assert_eq!(v["checks"]["clearance"], "warn", "{v}");
+
+    // 0.4 mm is over half of 0.75, so it only warns; --strict-clearance makes it fail.
+    let strict = run_cli(&["check", s, "--unit", "m", "--min-clearance", "0.75", "--strict-clearance", "--json"], None);
+    let v: Value = serde_json::from_slice(&strict.stdout).expect("check --json output");
+    assert_eq!(v["checks"]["clearance"], "fail", "{v}");
 
     let exempt = run_cli(
         &["check", s, "--unit", "m", "--min-clearance", "0.75", "--clearance-exemptions", ex_ok.to_str().unwrap(), "--json"],
@@ -1735,4 +1740,27 @@ fn test_check_clearance_exemptions_cli_and_mcp() {
     assert_eq!(v["checks"]["clearance"], "pass", "{v}");
     assert_eq!(v["stats"]["exempt_clearance_pairs"].as_array().unwrap().len(), 1);
     assert!(res[1].0, "inverted band must be rejected: {}", res[1].1);
+
+    // Region points are in scene mm even when the input is in metres: the pad's facing side is
+    // centred at (-0.2, 50, 5) mm; a 12 mm radius covers every triangle of this coarse cube. The same
+    // point written in metres selects no faces and must fail.
+    let region_call = |point: [f64; 3]| {
+        json!({"input": s, "unit": "m", "min_clearance_mm": 0.75,
+               "clearance_exemptions": [{"part_a": "pad", "part_b": "bone", "min_mm": 0.30, "max_mm": 0.60,
+                                         "region": {"points": [point], "radius_mm": 12.0}}]})
+    };
+    let res = run_mcp_calls(
+        &["--root", root],
+        &[
+            ("print_check", region_call([-0.2, 50.0, 5.0])),
+            ("print_check", region_call([-0.0002, 0.05, 0.005])),
+        ],
+    );
+    assert!(!res[0].0, "{}", res[0].1);
+    let v: Value = serde_json::from_str(&res[0].1).unwrap();
+    assert_eq!(v["checks"]["clearance"], "pass", "{v}");
+    assert!((v["stats"]["exempt_clearance_pairs"][0]["distance_mm"].as_f64().unwrap() - 0.4).abs() < 1e-3);
+    let v: Value = serde_json::from_str(&res[1].1).unwrap();
+    assert_eq!(v["checks"]["clearance"], "fail", "{v}");
+    assert!(v.to_string().contains("selects no faces"), "{v}");
 }

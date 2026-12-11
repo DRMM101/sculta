@@ -475,6 +475,89 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     }
 }
 
+/// Closest surface pair found by `region_split_distance` on one side of the region.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitDistance {
+    pub distance: f64,
+    pub closest_a: [f64; 3],
+    pub closest_b: [f64; 3],
+}
+
+/// Distances from `a` to `b`, split by whether each triangle of `a` lies in a region.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegionSplitReport {
+    pub inside_tris: usize,
+    pub outside_tris: usize,
+    /// `None` when no triangle of `a` is inside the region (or `b` is empty).
+    pub inside: Option<SplitDistance>,
+    /// `None` when every triangle of `a` is inside the region (or `b` is empty).
+    pub outside: Option<SplitDistance>,
+}
+
+/// Minimum surface distance from `a` to `b`, split by region. A triangle of `a` is inside when its
+/// centroid lies within `radius` of any of `points`; `b` is never split, so a coarse triangle of `b`
+/// running under the region still counts against the inside set.
+///
+/// Distance only: the halves of `a` are open surfaces, so this does no containment or penetration
+/// test. Take the intersecting verdict from `clearance` on the whole pair.
+pub fn region_split_distance(a: &PolyMesh, b: &PolyMesh, points: &[Vec3], radius: f64) -> RegionSplitReport {
+    let tris_a = mesh_tris(a);
+    let tris_b = mesh_tris(b);
+    // Hash grid with cell = radius: a point within `radius` sits in one of the 27 neighbouring cells.
+    let cell = radius.max(1e-12);
+    let key = |p: Vec3| {
+        (
+            (p.x / cell).floor() as i64,
+            (p.y / cell).floor() as i64,
+            (p.z / cell).floor() as i64,
+        )
+    };
+    let mut grid: std::collections::HashMap<(i64, i64, i64), Vec<Vec3>> = std::collections::HashMap::new();
+    for &p in points {
+        grid.entry(key(p)).or_default().push(p);
+    }
+    let r2 = radius * radius;
+    let in_region = |c: Vec3| {
+        let (kx, ky, kz) = key(c);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(ps) = grid.get(&(kx + dx, ky + dy, kz + dz)) {
+                        if ps.iter().any(|&p| (p - c).len_sq() <= r2) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    };
+    let (inside, outside): (Vec<FastTri>, Vec<FastTri>) = tris_a.into_iter().partition(|t| {
+        let c = (t.v[0] + t.v[1] + t.v[2]) * (1.0 / 3.0);
+        in_region(c)
+    });
+    let bbb = b.aabb();
+    let bvh_b = if tris_b.len() > 24 {
+        Some(SpatialBvh::build(&tris_b))
+    } else {
+        None
+    };
+    let measure = |set: &[FastTri]| {
+        let (d2, pa, pb) = closest_surfaces_with_bvh(set, &tris_b, bvh_b.as_ref(), &bbb);
+        d2.is_finite().then(|| SplitDistance {
+            distance: d2.sqrt(),
+            closest_a: pa.to_array(),
+            closest_b: pb.to_array(),
+        })
+    };
+    RegionSplitReport {
+        inside_tris: inside.len(),
+        outside_tris: outside.len(),
+        inside: measure(&inside),
+        outside: measure(&outside),
+    }
+}
+
 /// Pairwise assembly contact classification for Layer A deterministic critique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContactKind {

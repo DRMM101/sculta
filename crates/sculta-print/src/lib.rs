@@ -13,7 +13,7 @@ pub mod units;
 pub use bvh::{BvhTri, ClosestPointHit, RayHit, TriBvh};
 pub use dfm::{
     audit_mesh, audit_scene, ClearanceExemption, CompactDfmIssue, CompactDfmReport,
-    DfmCheckStatus, DfmIssue, DfmOptions, DfmReport, ExemptClearancePair, FaceSeverity,
+    DfmCheckStatus, DfmIssue, DfmOptions, DfmReport, ExemptClearancePair, ExemptRegion, FaceSeverity,
     PrintStats, SummaryDfmReport,
 };
 pub use export_3mf::{

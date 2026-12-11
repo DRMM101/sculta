@@ -37,6 +37,10 @@ pub fn tools_list_json() -> Value {
                         "type": "number",
                         "description": "Minimum gap between parts in a multi-part scene; overrides the printer/material default."
                     },
+                    "strict_clearance": {
+                        "type": "boolean",
+                        "description": "Fail any gap under the clearance limit (default: only gaps under half the limit fail; the rest warn)."
+                    },
                     "clearance_exemptions": {
                         "type": "array",
                         "description": "Part pairs allowed to sit inside [min_mm, max_mm] (e.g. glue pads). Intersections and gaps below min_mm still fail.",
@@ -46,7 +50,16 @@ pub fn tools_list_json() -> Value {
                                 "part_a": { "type": "string" },
                                 "part_b": { "type": "string" },
                                 "min_mm": { "type": "number" },
-                                "max_mm": { "type": "number" }
+                                "max_mm": { "type": "number" },
+                                "region": {
+                                    "type": "object",
+                                    "description": "Optional: apply the band only to faces of part_a whose centroid is within radius_mm of a point (scene mm). The rest of part_a must meet the normal limit.",
+                                    "properties": {
+                                        "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } },
+                                        "radius_mm": { "type": "number" }
+                                    },
+                                    "required": ["points", "radius_mm"]
+                                }
                             },
                             "required": ["part_a", "part_b", "min_mm", "max_mm"]
                         }
@@ -287,6 +300,7 @@ fn handle_print_check(args: &Value, roots: &[PathBuf]) -> std::result::Result<St
     }
     let opts = DfmOptions {
         min_clearance_mm: opt_f64_arg(args, "min_clearance_mm")?,
+        strict_clearance: opt_bool_arg(args, "strict_clearance", false)?,
         clearance_exemptions,
         ..Default::default()
     };
