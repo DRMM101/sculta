@@ -1698,6 +1698,13 @@ fn test_check_clearance_exemptions_cli_and_mcp() {
     let v: Value = serde_json::from_slice(&plain.stdout).expect("check --json output");
     assert_eq!(v["checks"]["clearance"], "warn", "{v}");
 
+    // --clearance-only judges the same gap but reports every other check as skipped.
+    let only = run_cli(&["check", s, "--unit", "m", "--min-clearance", "0.75", "--clearance-only", "--json"], None);
+    let v: Value = serde_json::from_slice(&only.stdout).expect("check --json output");
+    assert_eq!(v["checks"]["clearance"], "warn", "{v}");
+    assert_eq!(v["checks"]["watertight"], "skipped", "{v}");
+    assert_eq!(v["checks"]["bed_adhesion"], "skipped", "{v}");
+
     // 0.4 mm is over half of 0.75, so it only warns; --strict-clearance makes it fail.
     let strict = run_cli(&["check", s, "--unit", "m", "--min-clearance", "0.75", "--strict-clearance", "--json"], None);
     let v: Value = serde_json::from_slice(&strict.stdout).expect("check --json output");

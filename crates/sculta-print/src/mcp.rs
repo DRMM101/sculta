@@ -37,6 +37,10 @@ pub fn tools_list_json() -> Value {
                         "type": "number",
                         "description": "Minimum gap between parts in a multi-part scene; overrides the printer/material default."
                     },
+                    "clearance_only": {
+                        "type": "boolean",
+                        "description": "Run only the part-to-part clearance check; skip the per-part print audit (much faster on big multi-part scenes). All other checks are reported as skipped, so a pass says nothing about printability."
+                    },
                     "strict_clearance": {
                         "type": "boolean",
                         "description": "Fail any gap under the clearance limit (default: only gaps under half the limit fail; the rest warn)."
@@ -311,6 +315,7 @@ fn handle_print_check(args: &Value, opts: McpOptions<'_>) -> std::result::Result
     let opts = DfmOptions {
         min_clearance_mm: opt_f64_arg(args, "min_clearance_mm")?,
         strict_clearance: opt_bool_arg(args, "strict_clearance", false)?,
+        clearance_only: opt_bool_arg(args, "clearance_only", false)?,
         clearance_exemptions,
         ..Default::default()
     };

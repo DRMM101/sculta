@@ -49,6 +49,12 @@ pub struct DfmOptions {
     /// and the rest warn (and leave the part printable).
     #[serde(default)]
     pub strict_clearance: bool,
+    /// Run only the part-to-part clearance check (and the input-validity checks): skip the
+    /// per-part print audit (watertight, overhang, islands, bridges, wall, bed adhesion), which on
+    /// a large multi-part scene costs several times the clearance check itself. Every other check
+    /// is reported as `skipped`, so a pass here says nothing about printability.
+    #[serde(default)]
+    pub clearance_only: bool,
 }
 
 /// Lets one named part pair sit inside a distance band instead of meeting the clearance limit.
@@ -140,6 +146,7 @@ impl Default for DfmOptions {
             slice_step_mm: None,
             clearance_exemptions: Vec::new(),
             strict_clearance: false,
+            clearance_only: false,
         }
     }
 }
@@ -396,6 +403,11 @@ pub fn audit_mesh(
             stats,
             face_severities,
         };
+    }
+
+    if options.clearance_only {
+        // A single mesh has no part pairs: nothing to check.
+        return clearance_only_report(printer, material, mesh.faces.len());
     }
 
     let layer_h = options
@@ -1900,6 +1912,33 @@ pub fn audit_mesh(
     }
 }
 
+/// The report of a `clearance_only` run before any clearance is judged: nothing checked yet.
+fn clearance_only_report(printer: &PrinterProfile, material: &MaterialProfile, n_faces: usize) -> DfmReport {
+    let checks = [
+        "watertight",
+        "build_volume",
+        "overhangs",
+        "floating_islands",
+        "bridges",
+        "wall_thickness",
+        "bed_adhesion",
+        "clearance",
+        "material_and_swaps",
+    ]
+    .into_iter()
+    .map(|k| (k.to_string(), DfmCheckStatus::Skipped))
+    .collect();
+    DfmReport {
+        printable: true,
+        printer_id: printer.id.into(),
+        material_id: material.id.into(),
+        checks,
+        issues: Vec::new(),
+        stats: PrintStats::default(),
+        face_severities: vec![FaceSeverity::Ok; n_faces],
+    }
+}
+
 /// Splits the pad carrier's faces by an exemption's region: the carrier is the exemption's
 /// `part_a`, whichever order the pair is visited in.
 fn exempt_region_split(
@@ -2048,6 +2087,7 @@ fn audit_scene_with(
 
     let mut empty_part_names: Vec<String> = Vec::new();
     let mut merged = PolyMesh::new();
+    let mut merged_faces = 0usize;
     let mut parts: Vec<(&str, &PolyMesh, std::ops::Range<usize>, Aabb)> =
         Vec::with_capacity(raw_parts.len());
     for &(name, ref part) in &raw_parts {
@@ -2055,13 +2095,23 @@ fn audit_scene_with(
             empty_part_names.push(name.to_owned());
             continue;
         }
-        let start = merged.faces.len();
-        merged.append_mesh(part);
-        let end = merged.faces.len();
+        let (start, end) = if options.clearance_only {
+            // Face numbering of the (unbuilt) merged scene, for the severity map.
+            (merged_faces, merged_faces + part.faces.len())
+        } else {
+            let start = merged.faces.len();
+            merged.append_mesh(part);
+            (start, merged.faces.len())
+        };
+        merged_faces = end;
         parts.push((name, part, start..end, part.aabb()));
     }
 
-    let mut report = audit_mesh(&merged, printer, material, options);
+    let mut report = if options.clearance_only {
+        clearance_only_report(printer, material, merged_faces)
+    } else {
+        audit_mesh(&merged, printer, material, options)
+    };
     if !empty_part_names.is_empty() {
         report.checks.insert("watertight".into(), DfmCheckStatus::Fail);
         report.issues.push(DfmIssue {
@@ -2352,7 +2402,7 @@ fn audit_scene_with(
     report.checks.insert("clearance".into(), clearance_status);
 
     // Per-part FDM bed adhesion & CoM stability check so one wide part cannot mask another tipping part
-    if printer.tech == Tech::Fdm {
+    if printer.tech == Tech::Fdm && !options.clearance_only {
         let layer_h = options
             .layer_height_mm
             .unwrap_or(printer.default_layer_height_mm)
@@ -4923,6 +4973,59 @@ mod tests {
         assert!(bad.validate().is_err());
         bad.region = Some(ExemptRegion { points: vec![pad_center], radius_mm: 0.0 });
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn test_audit_scene_clearance_only_matches_full_clearance_and_skips_the_rest() {
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        let mut scene = Scene::new();
+        let mut x = 0.0;
+        for (k, gap) in [0.0, 0.36, 0.65, 4.0].iter().enumerate() {
+            x += 20.0 + gap;
+            let mut b = make_box(20.0, 20.0, 20.0, k as u32 + 1);
+            b.translate(Vec3::new(x, 0.0, 10.0));
+            scene.set_part(format!("p{k}"), b).unwrap();
+        }
+        let base = DfmOptions {
+            min_clearance_mm: Some(0.75),
+            strict_clearance: true,
+            clearance_exemptions: vec![ClearanceExemption {
+                part_a: "p0".into(),
+                part_b: "p1".into(),
+                min_mm: 0.30,
+                max_mm: 0.60,
+                region: None,
+            }],
+            ..Default::default()
+        };
+        let full = audit_scene(&scene, p1s, pla, &base);
+        let only = audit_scene(&scene, p1s, pla, &DfmOptions { clearance_only: true, ..base });
+
+        let clearance_issues = |r: &DfmReport| {
+            serde_json::to_value(r.issues.iter().filter(|i| i.check == "clearance").collect::<Vec<_>>()).unwrap()
+        };
+        assert_eq!(clearance_issues(&only), clearance_issues(&full));
+        assert!(!clearance_issues(&only).as_array().unwrap().is_empty());
+        assert_eq!(only.checks["clearance"], full.checks["clearance"]);
+        assert_eq!(only.checks["clearance"], DfmCheckStatus::Fail);
+        assert_eq!(only.stats.min_part_clearance_mm, full.stats.min_part_clearance_mm);
+        assert_eq!(only.stats.exempt_clearance_pairs, full.stats.exempt_clearance_pairs);
+        assert_eq!(only.face_severities.len(), full.face_severities.len());
+        assert!(!only.printable, "a failed clearance still makes the scene not printable");
+        for (check, status) in &only.checks {
+            if check != "clearance" {
+                assert_eq!(*status, DfmCheckStatus::Skipped, "{check}");
+            }
+        }
+        assert_eq!(only.issues.len(), clearance_issues(&only).as_array().unwrap().len(), "only clearance issues");
+
+        // A scene that passes clearance is printable; a lone mesh has nothing to check.
+        let ok = audit_scene(&scene, p1s, pla, &DfmOptions { clearance_only: true, min_clearance_mm: Some(0.05), ..Default::default() });
+        assert_eq!(ok.checks["clearance"], DfmCheckStatus::Pass);
+        assert!(ok.printable);
+        let lone = audit_mesh(&make_box(10.0, 10.0, 10.0, 1), p1s, pla, &DfmOptions { clearance_only: true, ..Default::default() });
+        assert!(lone.checks.values().all(|s| *s == DfmCheckStatus::Skipped));
     }
 
     #[test]

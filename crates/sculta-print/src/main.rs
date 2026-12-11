@@ -62,7 +62,7 @@ fn print_help() {
         "sculta-print {} — pure-Rust 3D printing DFM audit, orientation & .3mf/.step export\n\
          \n\
          USAGE:\n\
-           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--json] [--detail summary|compact|full] [--include-faces]\n\
+           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--clearance-only] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
            sculta-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
@@ -324,6 +324,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut heatmap_path: Option<String> = None;
     let mut skip_wall_thickness = false;
     let mut strict_clearance = false;
+    let mut clearance_only = false;
     let mut min_clearance: Option<f64> = None;
     let mut clearance_exemptions: Vec<ClearanceExemption> = Vec::new();
     let mut detail = JsonDetail::Compact;
@@ -354,6 +355,13 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
                     ex.validate().map_err(|e| CliErr::usage(format!("{flag}: {e}")))?;
                 }
                 clearance_exemptions.extend(list);
+            }
+            "--clearance-only" => {
+                if inline.is_some() {
+                    return Err(CliErr::usage("--clearance-only does not take a value"));
+                }
+                clearance_only = true;
+                i += 1;
             }
             "--strict-clearance" => {
                 if inline.is_some() {
@@ -413,6 +421,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
         min_clearance_mm: min_clearance,
         clearance_exemptions,
         strict_clearance,
+        clearance_only,
         ..Default::default()
     };
     let report = mm_input.audit(printer, material, &opts);
