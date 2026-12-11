@@ -872,6 +872,60 @@ pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -
 /// Extended watertight loft supporting concave-safe cyclic ring alignment (`align`) and
 /// open-ended thin-walled hollow shells (`thickness > 0`, ideal for draped mantles, skirts,
 /// sleeves, collars, and curved architectural drums without booleans).
+/// Fritsch-Carlson PCHIP tangents for values `v` at strictly increasing knots `z`.
+fn pchip_tangents(z: &[f64], v: &[f64]) -> Vec<f64> {
+    let n = z.len();
+    let h: Vec<f64> = (0..n - 1).map(|k| z[k + 1] - z[k]).collect();
+    let d: Vec<f64> = (0..n - 1).map(|k| (v[k + 1] - v[k]) / h[k]).collect();
+    let mut m = vec![0.0; n];
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for k in 1..n - 1 {
+        if d[k - 1] * d[k] > 0.0 {
+            let (w1, w2) = (2.0 * h[k] + h[k - 1], h[k] + 2.0 * h[k - 1]);
+            m[k] = (w1 + w2) / (w1 / d[k - 1] + w2 / d[k]);
+        }
+    }
+    m
+}
+
+/// Inserts `between` rings in each gap, interpolating every point column with PCHIP in z.
+fn smooth_rings_between(rings: &[(f64, Vec<(f64, f64)>)], segs: usize, between: usize) -> Vec<(f64, Vec<(f64, f64)>)> {
+    let z: Vec<f64> = rings.iter().map(|r| r.0).collect();
+    let n = z.len();
+    // Tangents per column and coordinate: tx[i][k], ty[i][k].
+    let mut tx = Vec::with_capacity(segs);
+    let mut ty = Vec::with_capacity(segs);
+    for i in 0..segs {
+        let xs: Vec<f64> = rings.iter().map(|r| r.1[i].0).collect();
+        let ys: Vec<f64> = rings.iter().map(|r| r.1[i].1).collect();
+        tx.push(pchip_tangents(&z, &xs));
+        ty.push(pchip_tangents(&z, &ys));
+    }
+    let mut out = Vec::with_capacity((n - 1) * (between + 1) + 1);
+    for k in 0..n - 1 {
+        out.push(rings[k].clone());
+        let h = z[k + 1] - z[k];
+        for b in 1..=between {
+            let t = b as f64 / (between + 1) as f64;
+            let (t2, t3) = (t * t, t * t * t);
+            let (h00, h10, h01, h11) = (2.0 * t3 - 3.0 * t2 + 1.0, t3 - 2.0 * t2 + t, -2.0 * t3 + 3.0 * t2, t3 - t2);
+            let ring = (0..segs)
+                .map(|i| {
+                    let (a, c) = (rings[k].1[i], rings[k + 1].1[i]);
+                    (
+                        h00 * a.0 + h10 * h * tx[i][k] + h01 * c.0 + h11 * h * tx[i][k + 1],
+                        h00 * a.1 + h10 * h * ty[i][k] + h01 * c.1 + h11 * h * ty[i][k + 1],
+                    )
+                })
+                .collect();
+            out.push((z[k] + t * h, ring));
+        }
+    }
+    out.push(rings[n - 1].clone());
+    out
+}
+
 /// Most points per ring a loft resamples each section to.
 pub const LOFT_MAX_SEGS: usize = 2048;
 
@@ -880,6 +934,27 @@ pub fn make_loft_ext(
     segs: usize,
     thickness: f64,
     align: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    make_loft_smooth(sections, segs, thickness, align, 0, op_id)
+}
+
+/// Most extra rings [`make_loft_smooth`] inserts between two sections.
+pub const LOFT_MAX_BETWEEN: usize = 16;
+
+/// Like [`make_loft_ext`], but inserts `between` extra rings in every gap so the surface curves
+/// smoothly from section to section instead of joining them with straight segments.
+///
+/// Each matched point is followed up the height with a shape-preserving cubic (PCHIP, per
+/// coordinate): it passes through every section, is C1 across them, and never overshoots the
+/// sections on either side, so abrupt steps between sections do not ring. `between = 0` is the
+/// straight loft.
+pub fn make_loft_smooth(
+    sections: &[(f64, Vec<(f64, f64)>)],
+    segs: usize,
+    thickness: f64,
+    align: bool,
+    between: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
     if sections.len() < 2 {
@@ -913,6 +988,10 @@ pub fn make_loft_ext(
             }
         }
         rings_2d.push((*z, resampled));
+    }
+    let between = between.min(LOFT_MAX_BETWEEN);
+    if between > 0 {
+        rings_2d = smooth_rings_between(&rings_2d, segs, between);
     }
 
     if thickness > 1e-9 {

@@ -673,7 +673,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
-        "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "rot", "rotate", "at", "center", "z0"],
+        "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "between", "rot", "rotate", "at", "center", "z0"],
         "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
@@ -2249,7 +2249,13 @@ impl<'a> Parser<'a> {
                     .transpose()?
                     .unwrap_or(true);
                 warn_if_clamped(self.scene, "loft", "segs", segs, 8, sculta_core::primitives::LOFT_MAX_SEGS);
-                sculta_core::primitives::make_loft_ext(&sections, segs, thickness, align, op_id)
+                // between=N: N extra rings per gap, smooth (PCHIP) along the height; 0 = straight.
+                let between = match kw.get("between") {
+                    Some(v) => whole_count(v.as_num(&ctx)?, &ctx)?,
+                    None => 0,
+                };
+                warn_if_clamped(self.scene, "loft", "between", between, 0, sculta_core::primitives::LOFT_MAX_BETWEEN);
+                sculta_core::primitives::make_loft_smooth(&sections, segs, thickness, align, between, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             "sheet" => {

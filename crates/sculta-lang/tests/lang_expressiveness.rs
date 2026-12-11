@@ -765,3 +765,50 @@ m = loft([ring(a, 0), ring(b, 20, per_span=16), ring(c, 45)], segs=400)
     let at_z0 = mesh.verts.iter().filter(|v| v.z.abs() < 1e-9).count();
     assert!(at_z0 >= 400, "only {at_z0} vertices on the first ring");
 }
+
+#[test]
+fn test_loft_between_is_smooth_through_rings_without_overshoot() {
+    // Circles of radius r at heights z; `between` rings are inserted along the height.
+    let circle = |r: f64, z: f64| {
+        let pts: Vec<String> = (0..48)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / 48.0;
+                format!("({:.6}, {:.6})", r * a.cos(), r * a.sin())
+            })
+            .collect();
+        format!("({z}, [{}])", pts.join(", "))
+    };
+    let radius_at = |mesh: &sculta_core::PolyMesh, z: f64| {
+        let rs: Vec<f64> = mesh.verts.iter().filter(|v| (v.z - z).abs() < 1e-9).map(|v| v.x.hypot(v.y)).collect();
+        assert!(!rs.is_empty(), "no ring at z={z}");
+        (rs.iter().cloned().fold(f64::MAX, f64::min), rs.iter().cloned().fold(0.0, f64::max))
+    };
+
+    // A step (10, 10, 20, 20): flat stretches stay flat and the jump never overshoots.
+    let step = format!("m = loft([{}, {}, {}, {}], segs=48, between=4)", circle(10.0, 0.0), circle(10.0, 10.0), circle(20.0, 20.0), circle(20.0, 30.0));
+    let (s, _) = eval_strict(&step);
+    let m = s.get_part("m").unwrap();
+    assert!(MeshInvariants::compute(m).is_valid_solid());
+    assert!(!has_self_intersections(m));
+    for z in [0.0, 10.0, 20.0, 30.0] {
+        let (lo, hi) = radius_at(m, z);
+        let want = if z < 15.0 { 10.0 } else { 20.0 };
+        assert!((lo - want).abs() < 1e-6 && (hi - want).abs() < 1e-6, "ring at z={z} moved: {lo}..{hi}");
+    }
+    let (lo, hi) = radius_at(m, 6.0); // inside the flat stretch
+    assert!((lo - 10.0).abs() < 1e-6 && (hi - 10.0).abs() < 1e-6, "flat stretch bulged: {lo}..{hi}");
+    for v in &m.verts {
+        let r = v.x.hypot(v.y);
+        assert!((10.0 - 1e-6..=20.0 + 1e-6).contains(&r) || r < 1e-9, "overshoot: r={r} at z={}", v.z);
+    }
+    let faces_straight = {
+        let (s0, _) = eval_strict(&step.replace(", between=4", ""));
+        s0.get_part("m").unwrap().faces.len()
+    };
+    assert!(m.faces.len() > 4 * faces_straight, "between rings were not inserted");
+
+    // A curving profile (10, 14, 16, 17): the surface follows the curve, not the straight chord.
+    let (s, _) = eval_strict(&format!("m = loft([{}, {}, {}, {}], segs=48, between=4)", circle(10.0, 0.0), circle(14.0, 10.0), circle(16.0, 20.0), circle(17.0, 30.0)));
+    let (lo, _) = radius_at(s.get_part("m").unwrap(), 6.0);
+    assert!(lo > 10.0 + 0.6 * 4.0 + 0.05, "z=6 radius {lo} is not above the straight chord (12.4)");
+}

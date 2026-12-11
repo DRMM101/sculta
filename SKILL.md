@@ -91,6 +91,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 | `extrude2d([(x,y), ...], z0, z1, holes=)` | Extrude closed 2D polygon with optional inner holes |
 | `revolve([(r,z), ...], segs=32)` | Lathe profile around Z (auto-closes at `r=0`; `segs` 3..128, so `segs=5` is a five-sided solid) |
 | `loft([(z, [(x,y), ...]), ...], segs=24)` | Multi-section smooth loft (`segs` 8..2048; warns if clamped) |
+| `loft([...], segs=, between=N)` | `between` adds N extra rings per gap, smooth along the height (shape-preserving cubic: passes through every section, never overshoots a step); 0 = straight segments (default) |
 | `ring([(x,y), ...], z, per_span=8)` | Loft section `(z, points)` from a closed C2 spline through every point (centripetal spacing, no loops) |
 | `thread(r0, r1, pitch, turns)` | Watertight helical screw thread |
 | `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | Curved handle / arc sweep |
