@@ -6490,8 +6490,85 @@ pub(crate) fn certify_from_operand(prev: &PolyMesh, prev_certified: bool, res: &
     SiVerdict::Clear
 }
 
+/// Triangle count from which the self-intersection scan is spread over the available cores.
+const SI_PAR_MIN_TRIS: usize = 20_000;
+
 fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64) -> (OverlapCheck, Option<Vec3>) {
-    let mut work: u64 = 0;
+    self_intersection_pass_cfg(mesh, frame, budget, SI_PAR_MIN_TRIS)
+}
+
+/// Outcome of scanning one contiguous block of triangles for self-intersections.
+struct SiBlock {
+    /// Candidate-pair work spent in this block, up to and including the triangle that ended it.
+    work: u64,
+    /// World-space midpoint of the first intersecting pair found in the block.
+    hit: Option<Vec3>,
+    /// The block alone spent more than the whole budget.
+    over: bool,
+}
+
+/// Everything a scan of triangle blocks reads, shared by all threads.
+struct SiScan<'a> {
+    mesh: &'a PolyMesh,
+    tris: &'a [Tri],
+    tri_v: &'a [[usize; 3]],
+    bvh: &'a TriBvh,
+    aabb_eps: f64,
+    budget: u64,
+}
+
+impl SiScan<'_> {
+    /// Scans triangles `range` against the BVH exactly as the one-triangle-at-a-time loop does:
+    /// for each triangle the candidate count is charged to the budget first, then its pairs are
+    /// tested.
+    fn block(&self, range: std::ops::Range<usize>, hits: &mut Vec<u32>) -> SiBlock {
+        let mut work: u64 = 0;
+        for i in range {
+            let vi = self.tri_v[i];
+            let ti = &self.tris[i];
+            self.bvh.query_aabb(&ti.aabb, self.aabb_eps, hits);
+            work = work.saturating_add(hits.len() as u64 + 1);
+            if work > self.budget {
+                return SiBlock { work, hit: None, over: true };
+            }
+            for &j_u32 in hits.iter() {
+                let j = j_u32 as usize;
+                if j <= i {
+                    continue;
+                }
+                let vj = self.tri_v[j];
+                if si_pair_overlaps(vi, ti, vj, &self.tris[j]) {
+                    let v = &self.mesh.verts;
+                    let witness = (v[vi[0]] + v[vi[1]] + v[vi[2]] + v[vj[0]] + v[vj[1]] + v[vj[2]]) * (1.0 / 6.0);
+                    return SiBlock { work, hit: Some(witness), over: false };
+                }
+            }
+        }
+        SiBlock { work, hit: None, over: false }
+    }
+}
+
+/// Folds block results in triangle order into the verdict the serial scan gives: a running work
+/// total is checked against the budget before a block's hit counts, so the answer (and witness)
+/// is identical however the blocks were computed.
+fn si_combine_blocks<'a>(blocks: impl Iterator<Item = Option<&'a SiBlock>>, budget: u64) -> Option<(OverlapCheck, Option<Vec3>)> {
+    let mut cum: u64 = 0;
+    for blk in blocks {
+        let blk = blk?;
+        cum = cum.saturating_add(blk.work);
+        if blk.over || cum > budget {
+            return Some((OverlapCheck::Unverified, None));
+        }
+        if let Some(w) = blk.hit {
+            return Some((OverlapCheck::Overlap, Some(w)));
+        }
+    }
+    Some((OverlapCheck::Clear, None))
+}
+
+/// [`self_intersection_pass`] with an explicit triangle count (`par_min`) from which the scan
+/// uses several threads. The verdict does not depend on it.
+fn self_intersection_pass_cfg(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64, par_min: usize) -> (OverlapCheck, Option<Vec3>) {
     if mesh.faces.len() < 2 {
         return (OverlapCheck::Clear, None);
     }
@@ -6539,35 +6616,108 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
         return (OverlapCheck::Clear, None);
     }
     let bvh = TriBvh::build(&tris);
-    let mut hits: Vec<u32> = Vec::with_capacity(32);
+    let scan = SiScan { mesh, tris: &tris, tri_v: &tri_v, bvh: &bvh, aabb_eps, budget };
 
-    for i in 0..nt {
-        let vi = tri_v[i];
-        let ti = &tris[i];
-        bvh.query_aabb(&ti.aabb, aabb_eps, &mut hits);
-        work = work.saturating_add(hits.len() as u64 + 1);
-        if work > budget {
-            return (OverlapCheck::Unverified, None);
-        }
-        for &j_u32 in &hits {
-            let j = j_u32 as usize;
-            if j <= i {
-                continue;
+    // Spread large scans over the cores: contiguous blocks, claimed in order, each scanned like
+    // the serial loop. Blocks past the first hit are skipped; the fold above restores serial order.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+        if threads > 1 && nt >= par_min {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let block_len = (nt / (threads * 16)).max(512);
+            let n_blocks = nt.div_ceil(block_len);
+            let next = AtomicUsize::new(0);
+            let stop_at = AtomicUsize::new(usize::MAX);
+            let done: Vec<Vec<(usize, SiBlock)>> = std::thread::scope(|sc| {
+                let workers: Vec<_> = (0..threads.min(n_blocks))
+                    .map(|_| {
+                        sc.spawn(|| {
+                            let mut hits: Vec<u32> = Vec::with_capacity(64);
+                            let mut mine = Vec::new();
+                            loop {
+                                let b = next.fetch_add(1, Ordering::Relaxed);
+                                if b >= n_blocks || b > stop_at.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let range = b * block_len..((b + 1) * block_len).min(nt);
+                                let blk = scan.block(range, &mut hits);
+                                if blk.hit.is_some() || blk.over {
+                                    stop_at.fetch_min(b, Ordering::Relaxed);
+                                }
+                                mine.push((b, blk));
+                            }
+                            mine
+                        })
+                    })
+                    .collect();
+                // A panic on a worker must not turn into a silently missing block.
+                workers.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+            });
+            let mut by_block: Vec<Option<SiBlock>> = (0..n_blocks).map(|_| None).collect();
+            for (b, blk) in done.into_iter().flatten() {
+                by_block[b] = Some(blk);
             }
-            let vj = tri_v[j];
-            if si_pair_overlaps(vi, ti, vj, &tris[j]) {
-                let witness = (mesh.verts[vi[0]]
-                    + mesh.verts[vi[1]]
-                    + mesh.verts[vi[2]]
-                    + mesh.verts[vj[0]]
-                    + mesh.verts[vj[1]]
-                    + mesh.verts[vj[2]])
-                    * (1.0 / 6.0);
-                return (OverlapCheck::Overlap, Some(witness));
+            // Every block up to the first hit or overrun was claimed, so the fold is complete;
+            // `None` (unreachable) falls through to the serial scan below.
+            if let Some(verdict) = si_combine_blocks(by_block.iter().map(Option::as_ref), budget) {
+                return verdict;
             }
         }
     }
-    (OverlapCheck::Clear, None)
+
+    let mut hits: Vec<u32> = Vec::with_capacity(32);
+    let blk = scan.block(0..nt, &mut hits);
+    si_combine_blocks(std::iter::once(Some(&blk)), budget).unwrap_or((OverlapCheck::Clear, None))
+}
+
+#[cfg(test)]
+mod si_parallel_tests {
+    use super::*;
+
+    /// A clean sphere, optionally with a second sphere poking through it.
+    fn spheres(overlap: bool) -> PolyMesh {
+        let mut m = crate::primitives::make_sphere(10.0, 120, 60, 1);
+        if overlap {
+            let mut b = crate::primitives::make_sphere(6.0, 90, 45, 2);
+            b.translate(Vec3::new(9.0, 0.0, 0.0));
+            m.append_mesh(&b);
+        }
+        m
+    }
+
+    #[test]
+    fn parallel_scan_matches_serial_verdict_witness_and_budget() {
+        for overlap in [false, true] {
+            let m = spheres(overlap);
+            let serial = |budget| self_intersection_pass_cfg(&m, None, budget, usize::MAX);
+            let parallel = |budget| self_intersection_pass_cfg(&m, None, budget, 0);
+            let full = serial(u64::MAX);
+            assert_eq!(full.0, if overlap { OverlapCheck::Overlap } else { OverlapCheck::Clear });
+            assert_eq!(parallel(u64::MAX), full, "overlap={overlap}");
+            // Budgets around the work needed to finish (or to reach the hit): every one must
+            // give the same verdict and witness, including the Unverified/Overlap boundary.
+            let total = {
+                let mut w = 1u64;
+                while serial(w).0 == OverlapCheck::Unverified {
+                    w *= 2;
+                }
+                w
+            };
+            for budget in [1, 1000, total / 8, total / 4, total / 3, total / 2, total - 1, total, total + 1] {
+                assert_eq!(parallel(budget), serial(budget), "overlap={overlap} budget={budget}");
+            }
+            // Binary-search the exact boundary and check both sides of it.
+            let (mut lo, mut hi) = (0u64, total);
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if serial(mid).0 == OverlapCheck::Unverified { lo = mid } else { hi = mid }
+            }
+            for budget in [lo, hi] {
+                assert_eq!(parallel(budget), serial(budget), "overlap={overlap} boundary budget={budget}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

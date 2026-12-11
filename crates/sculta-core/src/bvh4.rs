@@ -16,6 +16,12 @@ pub const EMPTY_CHILD: u32 = u32::MAX;
 /// Maximum leaf size stored inline in a parent [`BvhNode4`] lane.
 const MAX_LEAF_SIZE: usize = 4;
 
+/// Primitive count from which [`Bvh4::build`] builds its upper levels on several threads.
+const PAR_BUILD_MIN_PRIMS: usize = 30_000;
+
+/// Levels of the tree built concurrently (up to 4^depth subtrees at once).
+const PAR_BUILD_DEPTH: u32 = 2;
+
 /// Safe coordinate magnitude for `f32` squared-distance and slab arithmetic (`(2e18)^2 * 3 < f32::MAX`).
 const F32_DIST_SAFE_LIMIT: f64 = 1.0e18;
 
@@ -158,16 +164,31 @@ impl Bvh4 {
     /// (which may be any positive scalar multiple of the centroid, e.g. `v0 + v1 + v2` or `min + max`).
     pub fn build(
         len: usize,
-        aabb_of: impl Fn(usize) -> Aabb,
-        center_key_of: impl Fn(usize) -> Vec3,
+        aabb_of: impl Fn(usize) -> Aabb + Sync,
+        center_key_of: impl Fn(usize) -> Vec3 + Sync,
+    ) -> Self {
+        Self::build_with_par_min(len, aabb_of, center_key_of, PAR_BUILD_MIN_PRIMS)
+    }
+
+    /// [`Bvh4::build`] with an explicit primitive count (`par_min`) from which the upper levels
+    /// are built on several threads. The tree is identical for every value.
+    pub fn build_with_par_min(
+        len: usize,
+        aabb_of: impl Fn(usize) -> Aabb + Sync,
+        center_key_of: impl Fn(usize) -> Vec3 + Sync,
+        par_min: usize,
     ) -> Self {
         if len == 0 {
             return Self::empty();
         }
         let mut indices: Vec<u32> = (0..len as u32).collect();
-        let mut nodes: Vec<BvhNode4> = Vec::with_capacity(len / 8 + 2);
-        let (_, root_aabb) =
-            Self::build_rec(&mut nodes, &mut indices, 0, len, &aabb_of, &center_key_of);
+        // Centre keys are read O(log n) times per primitive (every partition scan and every sort
+        // comparison); computing each once up front keeps the tree identical and the build fast.
+        let centers: Vec<Vec3> = (0..len).map(&center_key_of).collect();
+        let cached_center = |i: usize| centers[i];
+        let par_depth = if len >= par_min && Self::can_thread() { PAR_BUILD_DEPTH } else { 0 };
+        let (mut nodes, root_aabb) = Self::build_local(&mut indices, par_depth, &aabb_of, &cached_center);
+        nodes.shrink_to_fit();
         let f32_dist_safe = aabb_fits_f32(&root_aabb);
         Self {
             nodes,
@@ -222,17 +243,14 @@ impl Bvh4 {
         bb
     }
 
-    fn build_rec(
-        nodes: &mut Vec<BvhNode4>,
+    /// The (up to four) child ranges of a node over `indices[start..end]`, partitioning the
+    /// indices in place around the median of the widest centre axis (twice).
+    fn split_ranges(
         indices: &mut [u32],
         start: usize,
         end: usize,
-        aabb_of: &impl Fn(usize) -> Aabb,
         center_key_of: &impl Fn(usize) -> Vec3,
-    ) -> (u32, Aabb) {
-        let node_idx = nodes.len() as u32;
-        nodes.push(BvhNode4::EMPTY);
-
+    ) -> SmallVec<[(usize, usize); 4]> {
         let count = end - start;
         let mut ranges: SmallVec<[(usize, usize); 4]> = SmallVec::new();
         if count <= 4 {
@@ -256,6 +274,107 @@ impl Bvh4 {
                 ranges.push((mid, end));
             }
         }
+        ranges
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn can_thread() -> bool {
+        std::thread::available_parallelism().map_or(1, |n| n.get()) > 1
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn can_thread() -> bool {
+        false
+    }
+
+    /// Builds the subtree over the whole of `indices` into its own node vector (root first,
+    /// leaf offsets relative to `indices`, child links relative to the vector). With
+    /// `par_depth > 0` the child subtrees of this node are built on separate threads and
+    /// stitched back in lane order, which is exactly the depth-first layout of the serial build.
+    fn build_local(
+        indices: &mut [u32],
+        par_depth: u32,
+        aabb_of: &(impl Fn(usize) -> Aabb + Sync),
+        center_key_of: &(impl Fn(usize) -> Vec3 + Sync),
+    ) -> (Vec<BvhNode4>, Aabb) {
+        let len = indices.len();
+        if par_depth == 0 || len <= MAX_LEAF_SIZE * 4 {
+            let mut nodes: Vec<BvhNode4> = Vec::with_capacity(len / 8 + 2);
+            let (_, bb) = Self::build_rec(&mut nodes, indices, 0, len, aabb_of, center_key_of);
+            return (nodes, bb);
+        }
+        let ranges = Self::split_ranges(indices, 0, len, center_key_of);
+        let mut node = BvhNode4::EMPTY;
+        let mut union_bb = Aabb::empty();
+        let mut subtrees: Vec<Option<(Vec<BvhNode4>, Aabb)>> = (0..ranges.len()).map(|_| None).collect();
+        {
+            // Carve the disjoint child ranges out of `indices` and build the big ones concurrently.
+            let mut rest: &mut [u32] = indices;
+            let mut slices: Vec<&mut [u32]> = Vec::with_capacity(ranges.len());
+            for &(lo, hi) in &ranges {
+                let (head, tail) = rest.split_at_mut(hi - lo);
+                slices.push(head);
+                rest = tail;
+            }
+            std::thread::scope(|sc| {
+                let mut jobs = Vec::new();
+                for (lane, (slice, out)) in slices.into_iter().zip(subtrees.iter_mut()).enumerate() {
+                    let (lo, hi) = ranges[lane];
+                    if hi - lo <= MAX_LEAF_SIZE {
+                        let bb = Self::range_aabb(slice, 0, hi - lo, aabb_of);
+                        *out = Some((Vec::new(), bb));
+                    } else {
+                        jobs.push(sc.spawn(move || {
+                            *out = Some(Self::build_local(slice, par_depth - 1, aabb_of, center_key_of));
+                        }));
+                    }
+                }
+                for j in jobs {
+                    j.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+                }
+            });
+        }
+        let mut nodes: Vec<BvhNode4> = vec![BvhNode4::EMPTY];
+        for (lane, (&(lo, hi), sub)) in ranges.iter().zip(subtrees).enumerate() {
+            let (sub_nodes, child_bb) = sub.expect("every lane is built");
+            if hi - lo <= MAX_LEAF_SIZE {
+                node.child[lane] = lo as u32;
+                node.count[lane] = (hi - lo) as u32;
+            } else {
+                let off = nodes.len() as u32;
+                node.child[lane] = off;
+                node.count[lane] = 0;
+                for mut n in sub_nodes {
+                    for l in 0..4 {
+                        if n.count[l] > 0 {
+                            n.child[l] += lo as u32;
+                        } else if n.child[l] != EMPTY_CHILD {
+                            n.child[l] += off;
+                        }
+                    }
+                    nodes.push(n);
+                }
+            }
+            node.set_bounds(lane, &child_bb);
+            union_bb.min = union_bb.min.min(child_bb.min);
+            union_bb.max = union_bb.max.max(child_bb.max);
+        }
+        nodes[0] = node;
+        (nodes, union_bb)
+    }
+
+    fn build_rec(
+        nodes: &mut Vec<BvhNode4>,
+        indices: &mut [u32],
+        start: usize,
+        end: usize,
+        aabb_of: &impl Fn(usize) -> Aabb,
+        center_key_of: &impl Fn(usize) -> Vec3,
+    ) -> (u32, Aabb) {
+        let node_idx = nodes.len() as u32;
+        nodes.push(BvhNode4::EMPTY);
+
+        let ranges = Self::split_ranges(indices, start, end, center_key_of);
 
         let mut node = BvhNode4::EMPTY;
         let mut union_bb = Aabb::empty();
@@ -767,6 +886,49 @@ fn ray_aabb_tmin_f64(origin: Vec3, dir: Vec3, bb: &Aabb, best_t: f64, pad: f64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn same_tree(a: &Bvh4, b: &Bvh4) -> bool {
+        a.indices == b.indices
+            && a.nodes.len() == b.nodes.len()
+            && a.nodes.iter().zip(&b.nodes).all(|(x, y)| {
+                x.min_x == y.min_x && x.max_x == y.max_x && x.min_y == y.min_y && x.max_y == y.max_y
+                    && x.min_z == y.min_z && x.max_z == y.max_z && x.child == y.child && x.count == y.count
+            })
+            && a.root_aabb.min == b.root_aabb.min
+            && a.root_aabb.max == b.root_aabb.max
+    }
+
+    #[test]
+    fn threaded_build_gives_the_identical_tree() {
+        // Pseudo-random boxes with duplicated centres (ties) and a few lengths around the
+        // leaf/threading thresholds. On a single-core machine both builds are serial.
+        for n in [1usize, 5, 17, 33, 200, 4097, 40_000] {
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let boxes: Vec<Aabb> = (0..n)
+                .map(|i| {
+                    let (x, y, z) = if i % 7 == 0 { (1.0, 2.0, 3.0) } else { (next() * 50.0, next() * 20.0, next() * 90.0) };
+                    Aabb { min: Vec3::new(x, y, z), max: Vec3::new(x + next(), y + next(), z + next()) }
+                })
+                .collect();
+            let build = |par_min| Bvh4::build_with_par_min(n, |i| boxes[i], |i| boxes[i].min + boxes[i].max, par_min);
+            let serial = build(usize::MAX);
+            let threaded = build(0);
+            assert!(same_tree(&serial, &threaded), "trees differ for n={n}");
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            let q = Aabb { min: Vec3::new(10.0, 5.0, 20.0), max: Vec3::new(25.0, 12.0, 45.0) };
+            serial.query_aabb(&q, 1e-6, &mut a);
+            threaded.query_aabb(&q, 1e-6, &mut b);
+            assert_eq!(a, b);
+        }
+    }
+
 
     #[test]
     fn outward_f32_rounding_encloses_exact_f64_across_scales() {
