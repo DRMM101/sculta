@@ -5,7 +5,7 @@ use crate::bvh::TriBvh;
 use crate::profiles::{MaterialProfile, PrinterProfile, Tech};
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::mesh::{edge_key, EdgeAdjacency};
-use sculta_core::spatial::{clearance, region_split_distance};
+use sculta_core::spatial::{clearance, region_split_distance, ClearanceReport, RegionSplitReport};
 use sculta_core::{MeshInvariants, PolyMesh, Scene};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1900,11 +1900,100 @@ pub fn audit_mesh(
     }
 }
 
+/// Splits the pad carrier's faces by an exemption's region: the carrier is the exemption's
+/// `part_a`, whichever order the pair is visited in.
+fn exempt_region_split(
+    ex: &ClearanceExemption,
+    region: &ExemptRegion,
+    name_a: &str,
+    part_a: &PolyMesh,
+    part_b: &PolyMesh,
+) -> RegionSplitReport {
+    let (carrier, other) = if ex.part_a == name_a { (part_a, part_b) } else { (part_b, part_a) };
+    let points: Vec<Vec3> = region.points.iter().map(|&p| Vec3::from_array(p)).collect();
+    region_split_distance(carrier, other, &points, region.radius_mm)
+}
+
+/// The expensive, order-independent part of judging one pair of parts.
+struct PairMeasure {
+    rep: ClearanceReport,
+    /// Present when the pair has a region exemption and the parts do not intersect.
+    split: Option<RegionSplitReport>,
+}
+
+fn measure_pair(a: (&str, &PolyMesh), b: (&str, &PolyMesh), options: &DfmOptions) -> PairMeasure {
+    let rep = clearance(a.1, b.1);
+    let exemption = options.clearance_exemptions.iter().find(|ex| ex.matches(a.0, b.0));
+    let split = match (exemption, exemption.and_then(|ex| ex.region.as_ref()), rep.intersecting) {
+        (Some(ex), Some(region), false) => Some(exempt_region_split(ex, region, a.0, a.1, b.1)),
+        _ => None,
+    };
+    PairMeasure { rep, split }
+}
+
+/// Most threads measuring part pairs at once. Each one holds the triangles and a BVH of two
+/// parts, so this bounds peak memory as well as CPU use.
+const PAIR_THREADS_MAX: usize = 8;
+
+/// Measures `pairs` (indices into `parts`) on several threads. Results do not depend on the
+/// order or the thread count; biggest pairs are handed out first so the tail stays short.
+fn measure_pairs_parallel(
+    parts: &[(&str, &PolyMesh, std::ops::Range<usize>, Aabb)],
+    pairs: &[(usize, usize)],
+    options: &DfmOptions,
+) -> HashMap<(usize, usize), PairMeasure> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut order: Vec<(usize, usize)> = pairs.to_vec();
+    order.sort_by_key(|&(i, j)| std::cmp::Reverse(parts[i].1.faces.len() as u64 * parts[j].1.faces.len() as u64));
+    let threads = pair_threads().min(order.len());
+    let next = AtomicUsize::new(0);
+    let done: Vec<Vec<((usize, usize), PairMeasure)>> = std::thread::scope(|sc| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(i, j)) = order.get(k) else { break };
+                        mine.push(((i, j), measure_pair((parts[i].0, parts[i].1), (parts[j].0, parts[j].1), options)));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        // A panic on a worker must not turn into silently missing pairs.
+        workers.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+    });
+    done.into_iter().flatten().collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pair_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(PAIR_THREADS_MAX)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pair_threads() -> usize {
+    1
+}
+
 pub fn audit_scene(
     scene: &Scene,
     printer: &PrinterProfile,
     material: &MaterialProfile,
     options: &DfmOptions,
+) -> DfmReport {
+    audit_scene_with(scene, printer, material, options, true)
+}
+
+/// [`audit_scene`] with the part-pair measurements optionally forced onto the calling thread.
+/// The report does not depend on `parallel_pairs`.
+fn audit_scene_with(
+    scene: &Scene,
+    printer: &PrinterProfile,
+    material: &MaterialProfile,
+    options: &DfmOptions,
+    parallel_pairs: bool,
 ) -> DfmReport {
     let raw_parts: Vec<_> = scene
         .placed_nodes()
@@ -2004,6 +2093,60 @@ pub fn audit_scene(
     let mut min_dist_seen = f64::INFINITY;
     let mut clearance_status = DfmCheckStatus::Pass;
 
+    let aabb_gap = |bb_a: &Aabb, bb_b: &Aabb| {
+        let gx = (bb_a.min.x - bb_b.max.x).max(bb_b.min.x - bb_a.max.x).max(0.0);
+        let gy = (bb_a.min.y - bb_b.max.y).max(bb_b.min.y - bb_a.max.y).max(0.0);
+        let gz = (bb_a.min.z - bb_b.max.z).max(bb_b.min.z - bb_a.max.z).max(0.0);
+        (gx * gx + gy * gy + gz * gz).sqrt()
+    };
+
+    // The serial loop below skips a far pair (boxes more than `limit + 1` mm apart) once a closer
+    // pair has been seen, so which pairs it measures depends on visiting order. Pairs within
+    // `limit + 1` mm are always measured and are the costly ones: measure those in parallel up
+    // front. The pairs left over cannot raise an issue (they are farther than the limit), so
+    // they only matter for the reported minimum gap, which is the same however it is found.
+    // An exemption band wider than `limit + 1` mm could make such a pair observable, so that
+    // case (and single-threaded builds) keep the original serial order.
+    let near_limit = min_clearance + 1.0;
+    let wide_band = options.clearance_exemptions.iter().any(|ex| ex.max_mm > near_limit);
+    let measured: Option<HashMap<(usize, usize), PairMeasure>> = if wide_band || !parallel_pairs || pair_threads() < 2 {
+        None
+    } else {
+        let mut near: Vec<(usize, usize)> = Vec::new();
+        let mut far: Vec<(usize, usize, f64)> = Vec::new();
+        for i in 0..parts.len() {
+            for j in (i + 1)..parts.len() {
+                let (bb_a, bb_b) = (&parts[i].3, &parts[j].3);
+                if !bb_a.is_valid() || !bb_b.is_valid() {
+                    continue;
+                }
+                let gap = aabb_gap(bb_a, bb_b);
+                if gap <= near_limit {
+                    near.push((i, j));
+                } else {
+                    far.push((i, j, gap));
+                }
+            }
+        }
+        if near.len() < 2 {
+            None
+        } else {
+            let map = measure_pairs_parallel(&parts, &near, options);
+            let mut best = map.values().map(|m| m.rep.min_distance).fold(f64::INFINITY, f64::min);
+            // True minimum over all pairs: a far pair can only matter while its box gap is
+            // below the best distance found so far.
+            far.sort_by(|a, b| a.2.total_cmp(&b.2));
+            for &(i, j, gap) in &far {
+                if gap > best {
+                    break;
+                }
+                best = best.min(clearance(parts[i].1, parts[j].1).min_distance);
+            }
+            min_dist_seen = best;
+            Some(map)
+        }
+    };
+
     for i in 0..parts.len() {
         for j in (i + 1)..parts.len() {
             let (ref name_a, part_a, ref range_a, ref bb_a) = parts[i];
@@ -2011,18 +2154,24 @@ pub fn audit_scene(
             if !bb_a.is_valid() || !bb_b.is_valid() {
                 continue;
             }
-            let gx = (bb_a.min.x - bb_b.max.x).max(bb_b.min.x - bb_a.max.x).max(0.0);
-            let gy = (bb_a.min.y - bb_b.max.y).max(bb_b.min.y - bb_a.max.y).max(0.0);
-            let gz = (bb_a.min.z - bb_b.max.z).max(bb_b.min.z - bb_a.max.z).max(0.0);
-            let aabb_dist = (gx * gx + gy * gy + gz * gz).sqrt();
-            if aabb_dist > min_clearance + 1.0 && aabb_dist > min_dist_seen {
-                continue;
-            }
-
-            let rep = clearance(part_a, part_b);
-            if rep.min_distance < min_dist_seen {
-                min_dist_seen = rep.min_distance;
-            }
+            let (rep, pre_split) = match &measured {
+                // Pairs not measured up front are the far ones, which raise no issue.
+                Some(map) => match map.get(&(i, j)) {
+                    Some(m) => (m.rep.clone(), m.split.as_ref()),
+                    None => continue,
+                },
+                None => {
+                    let aabb_dist = aabb_gap(bb_a, bb_b);
+                    if aabb_dist > min_clearance + 1.0 && aabb_dist > min_dist_seen {
+                        continue;
+                    }
+                    let rep = clearance(part_a, part_b);
+                    if rep.min_distance < min_dist_seen {
+                        min_dist_seen = rep.min_distance;
+                    }
+                    (rep, None)
+                }
+            };
 
             // An exemption never excuses an intersection; it only moves the pass line for gaps.
             let exemption = options
@@ -2037,9 +2186,10 @@ pub fn audit_scene(
             if let (Some(ex), Some(region), false) =
                 (exemption, exemption.and_then(|ex| ex.region.as_ref()), rep.intersecting)
             {
-                let (carrier, other) = if ex.part_a == *name_a { (part_a, part_b) } else { (part_b, part_a) };
-                let points: Vec<Vec3> = region.points.iter().map(|&p| Vec3::from_array(p)).collect();
-                let split = region_split_distance(carrier, other, &points, region.radius_mm);
+                let split = match pre_split {
+                    Some(sp) => sp.clone(),
+                    None => exempt_region_split(ex, region, name_a, part_a, part_b),
+                };
                 let Some(inside) = split.inside else {
                     // A region that matches no faces would silently turn the exemption off.
                     clearance_status = DfmCheckStatus::Fail;
@@ -4773,6 +4923,59 @@ mod tests {
         assert!(bad.validate().is_err());
         bad.region = Some(ExemptRegion { points: vec![pad_center], radius_mm: 0.0 });
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn test_audit_scene_parallel_pairs_match_serial() {
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        // Boxes in a row; gap[k] is the gap between part k and k+1 (negative = overlap), plus a
+        // few parts far away in y so some pairs are skipped by the box-distance pre-filter.
+        let gaps = [0.36, 0.65, 3.0, 0.1, -5.0, 8.0, 0.5, 2.0, 0.9, 40.0];
+        let mut scene = Scene::new();
+        let mut x = 0.0;
+        for (k, gap) in std::iter::once(&0.0).chain(gaps.iter()).enumerate() {
+            x += 20.0 + gap;
+            let mut b = make_box(20.0, 20.0, 20.0, k as u32 + 1);
+            b.translate(Vec3::new(x, 0.0, 10.0));
+            scene.set_part(format!("part{k}"), b).unwrap();
+        }
+        for k in 0..4 {
+            let mut b = make_box(10.0, 10.0, 10.0, 50 + k);
+            b.translate(Vec3::new(20.0 * k as f64, 120.0 + 15.0 * k as f64, 5.0));
+            scene.set_part(format!("far{k}"), b).unwrap();
+        }
+        let ex = |a: &str, b: &str, region: Option<ExemptRegion>| ClearanceExemption {
+            part_a: a.into(),
+            part_b: b.into(),
+            min_mm: 0.30,
+            max_mm: 0.60,
+            region,
+        };
+        let pad = ExemptRegion { points: vec![[41.0, 0.0, 10.0]], radius_mm: 30.0 };
+        let variants = [
+            DfmOptions { min_clearance_mm: Some(0.75), ..Default::default() },
+            DfmOptions {
+                min_clearance_mm: Some(0.75),
+                clearance_exemptions: vec![ex("part1", "part2", Some(pad)), ex("part7", "part8", None)],
+                ..Default::default()
+            },
+            DfmOptions { min_clearance_mm: Some(0.75), strict_clearance: true, ..Default::default() },
+            // Band wider than limit + 1 mm: keeps the serial order for that case.
+            DfmOptions {
+                min_clearance_mm: Some(0.75),
+                clearance_exemptions: vec![ClearanceExemption { max_mm: 50.0, ..ex("part2", "part3", None) }],
+                ..Default::default()
+            },
+            // Everything far apart: only the minimum gap is reported.
+            DfmOptions { min_clearance_mm: Some(0.01), ..Default::default() },
+        ];
+        for (n, opts) in variants.iter().enumerate() {
+            let serial = serde_json::to_value(audit_scene_with(&scene, p1s, pla, opts, false)).unwrap();
+            let parallel = serde_json::to_value(audit_scene_with(&scene, p1s, pla, opts, true)).unwrap();
+            assert_eq!(serial, parallel, "variant {n}");
+            assert!(serial["stats"]["min_part_clearance_mm"].is_number(), "variant {n}");
+        }
     }
 
     #[test]
