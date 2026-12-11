@@ -11,7 +11,7 @@ use crate::profiles::{
 };
 use crate::units::{UnitMode, UnitScale};
 use crate::{
-    load_input_or_inline_with_roots, parse_tech, LoadedInput, PrintError, DEFAULT_PRINTER_ID,
+    load_input_or_inline_with_limits, parse_tech, LoadedInput, PrintError, DEFAULT_PRINTER_ID,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -244,7 +244,16 @@ struct CommonResolved {
     material: &'static MaterialProfile,
 }
 
-fn resolve_common(args: &Value, roots: &[PathBuf]) -> std::result::Result<CommonResolved, String> {
+/// Server-wide settings fixed at start-up (not per call: they protect the server from its caller).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct McpOptions<'a> {
+    /// File reads and writes must be under these folders (empty = unrestricted).
+    pub roots: &'a [PathBuf],
+    /// Import face cap and per-part face budget (`None` = defaults, `Some(0)` = unlimited).
+    pub max_faces: Option<usize>,
+}
+
+fn resolve_common(args: &Value, opts: McpOptions<'_>) -> std::result::Result<CommonResolved, String> {
     let input = opt_str_arg(args, &["input", "path", "file", "code", "script"])?
         .ok_or_else(|| "missing 'input' string".to_string())?;
     let printer_id = opt_str_arg(args, &["printer", "printer_id", "profile"])?.unwrap_or(DEFAULT_PRINTER_ID);
@@ -261,7 +270,7 @@ fn resolve_common(args: &Value, roots: &[PathBuf]) -> std::result::Result<Common
     };
     let scale_mult = opt_f64_arg(args, "scale")?;
 
-    let loaded = load_input_or_inline_with_roots(input, roots).map_err(|e| e.to_string())?;
+    let loaded = load_input_or_inline_with_limits(input, opts.roots, opts.max_faces).map_err(|e| e.to_string())?;
     let unit_scale = loaded
         .resolve_units_and_scale(unit_mode, scale_mult)
         .map_err(|e| e.to_string())?;
@@ -285,10 +294,11 @@ fn check_out_paths(roots: &[PathBuf], paths: &[Option<&String>]) -> std::result:
     Ok(())
 }
 
-fn handle_print_check(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
+fn handle_print_check(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let roots = opts.roots;
     let heatmap_out = opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out")?.map(str::to_string);
     check_out_paths(roots, &[heatmap_out.as_ref()])?;
-    let resolved = resolve_common(args, roots)?;
+    let resolved = resolve_common(args, opts)?;
 
     let clearance_exemptions: Vec<ClearanceExemption> = match args.get("clearance_exemptions") {
         None | Some(Value::Null) => Vec::new(),
@@ -326,11 +336,12 @@ fn handle_print_check(args: &Value, roots: &[PathBuf]) -> std::result::Result<St
     serde_json::to_string_pretty(&out).map_err(|e| format!("json serialization failed: {e}"))
 }
 
-fn handle_print_prep(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
+fn handle_print_prep(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let roots = opts.roots;
     let out_path = opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out")?.map(str::to_string);
     let heatmap_out = opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out")?.map(str::to_string);
     check_out_paths(roots, &[out_path.as_ref(), heatmap_out.as_ref()])?;
-    let resolved = resolve_common(args, roots)?;
+    let resolved = resolve_common(args, opts)?;
 
     let (oriented, mut orient_res) = resolved
         .loaded_mm
@@ -378,13 +389,14 @@ fn handle_print_prep(args: &Value, roots: &[PathBuf]) -> std::result::Result<Str
     serde_json::to_string_pretty(&out).map_err(|e| format!("json serialization failed: {e}"))
 }
 
-fn handle_print_export(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
+fn handle_print_export(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let roots = opts.roots;
     let out_path = opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out")?
         .ok_or_else(|| "missing 'out' path".to_string())?
         .to_string();
     check_out_paths(roots, &[Some(&out_path)])?;
     let orient = opt_bool_arg(args, "orient", false)?;
-    let resolved = resolve_common(args, roots)?;
+    let resolved = resolve_common(args, opts)?;
 
     let target = if orient {
         resolved
@@ -450,15 +462,15 @@ fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
 fn handle_tool_call(
     name: &str,
     args: &Value,
-    roots: &[PathBuf],
+    opts: McpOptions<'_>,
 ) -> std::result::Result<String, String> {
     if !args.is_object() {
         return Err("'arguments' must be an object".into());
     }
     match name {
-        "print_check" => handle_print_check(args, roots),
-        "print_prep" => handle_print_prep(args, roots),
-        "print_export" => handle_print_export(args, roots),
+        "print_check" => handle_print_check(args, opts),
+        "print_prep" => handle_print_prep(args, opts),
+        "print_export" => handle_print_export(args, opts),
         "print_profiles" => handle_print_profiles(args),
         other => Err(format!("unknown tool '{other}'")),
     }
@@ -471,6 +483,11 @@ pub fn handle_jsonrpc_value(req: &Value) -> Option<Value> {
 /// Like [`handle_jsonrpc_value`], but tool file reads and writes must be under `roots`
 /// (empty = unrestricted).
 pub fn handle_jsonrpc_value_with_roots(req: &Value, roots: &[PathBuf]) -> Option<Value> {
+    handle_jsonrpc_value_with_options(req, McpOptions { roots, max_faces: None })
+}
+
+/// Like [`handle_jsonrpc_value`], with explicit server options.
+pub fn handle_jsonrpc_value_with_options(req: &Value, opts: McpOptions<'_>) -> Option<Value> {
     let Some(obj) = req.as_object() else {
         return Some(json!({
             "jsonrpc": "2.0",
@@ -533,7 +550,7 @@ pub fn handle_jsonrpc_value_with_roots(req: &Value, roots: &[PathBuf]) -> Option
                 Some(v) => v.clone(),
             };
             let (is_err, text) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_tool_call(name, &args, roots)
+                handle_tool_call(name, &args, opts)
             })) {
                 Ok(Ok(text)) => (false, text),
                 Ok(Err(e)) => (true, format!("ERR: {e}")),
@@ -573,6 +590,11 @@ pub fn handle_jsonrpc_request(line: &str) -> Option<String> {
 
 /// Like [`handle_jsonrpc_request`], with file access limited to `roots` (empty = unrestricted).
 pub fn handle_jsonrpc_request_with_roots(line: &str, roots: &[PathBuf]) -> Option<String> {
+    handle_jsonrpc_request_with_options(line, McpOptions { roots, max_faces: None })
+}
+
+/// Like [`handle_jsonrpc_request`], with explicit server options.
+pub fn handle_jsonrpc_request_with_options(line: &str, opts: McpOptions<'_>) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -591,7 +613,7 @@ pub fn handle_jsonrpc_request_with_roots(line: &str, roots: &[PathBuf]) -> Optio
             return Some(err.to_string());
         }
     };
-    handle_jsonrpc_value_with_roots(&req, roots).map(|v| v.to_string())
+    handle_jsonrpc_value_with_options(&req, opts).map(|v| v.to_string())
 }
 
 pub fn run_mcp_stdio() -> crate::Result<()> {
@@ -600,6 +622,11 @@ pub fn run_mcp_stdio() -> crate::Result<()> {
 
 /// Run the stdio server with file access limited to `roots` (empty = unrestricted).
 pub fn run_mcp_stdio_with_roots(roots: &[PathBuf]) -> crate::Result<()> {
+    run_mcp_stdio_with_options(McpOptions { roots, max_faces: None })
+}
+
+/// Run the stdio server with explicit server options.
+pub fn run_mcp_stdio_with_options(opts: McpOptions<'_>) -> crate::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
 
@@ -609,7 +636,7 @@ pub fn run_mcp_stdio_with_roots(roots: &[PathBuf]) -> crate::Result<()> {
         if n == 0 {
             break;
         }
-        if let Some(resp) = handle_jsonrpc_request_with_roots(&line, roots) {
+        if let Some(resp) = handle_jsonrpc_request_with_options(&line, opts) {
             let mut out = io::BufWriter::new(stdout.lock());
             writeln!(out, "{resp}")?;
             out.flush()?;

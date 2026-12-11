@@ -3,7 +3,7 @@
 
 use sculta_print::{
     default_material_for_printer, get_material, get_printer, list_heat_inserts, list_materials,
-    list_printers, load_input_path, mcp, parse_tech, ClearanceExemption, DfmCheckStatus, DfmOptions,
+    list_printers, load_input_path_with_limits, mcp, parse_tech, ClearanceExemption, DfmCheckStatus, DfmOptions,
     Export3mfOptions, MaterialProfile, OrientCandidate, PrintError, PrinterProfile, Tech,
     UnitMode, UnitScale, DEFAULT_PRINTER_ID,
 };
@@ -62,11 +62,14 @@ fn print_help() {
         "sculta-print {} — pure-Rust 3D printing DFM audit, orientation & .3mf/.step export\n\
          \n\
          USAGE:\n\
-           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--json] [--detail summary|compact|full] [--include-faces]\n\
-           sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
-           sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
+           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--json] [--detail summary|compact|full] [--include-faces]\n\
+           sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
+           sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
            sculta-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
-           sculta-print --mcp [--root DIR]...   (or SCULTA_MCP_ROOT=DIR[:DIR]) limit MCP file access to DIR\n\
+           sculta-print --mcp [--root DIR]... [--max-faces <n>]   (or SCULTA_MCP_ROOT=DIR[:DIR]) limit MCP file access to DIR\n\
+           \n\
+           --max-faces <n>  import face cap and per-part face budget (default 200000; 0 = no limit).\n\
+                            The import size cap scales with it. Raise it for large trusted meshes.\n\
            sculta-print --version\n\
            sculta-print --help",
         env!("CARGO_PKG_VERSION")
@@ -151,6 +154,8 @@ struct CommonFlags {
     json: bool,
     layer_height: Option<f64>,
     nozzle: Option<f64>,
+    /// Import face cap and per-part face budget (`0` = unlimited); `None` keeps the defaults.
+    max_faces: Option<usize>,
 }
 
 impl Default for CommonFlags {
@@ -164,6 +169,7 @@ impl Default for CommonFlags {
             json: false,
             layer_height: None,
             nozzle: None,
+            max_faces: None,
         }
     }
 }
@@ -205,6 +211,29 @@ fn parse_pos_f64(raw: &str, flag: &str) -> Result<f64, CliErr> {
     Ok(val)
 }
 
+fn parse_max_faces(raw: &str, flag: &str) -> Result<usize, CliErr> {
+    raw.parse()
+        .map_err(|_| CliErr::usage(format!("{flag} requires a whole number of faces (0 = no limit), got '{raw}'")))
+}
+
+/// Pulls `--max-faces N` out of the `--mcp` arguments; the rest go to the shared `--root` parser.
+fn take_mcp_max_faces(args: &[String]) -> Result<(Option<usize>, Vec<String>), CliErr> {
+    let mut max_faces = None;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        if flag == "--max-faces" {
+            let v = next_value(args, &mut i, inline, flag)?;
+            max_faces = Some(parse_max_faces(v, flag)?);
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    Ok((max_faces, rest))
+}
+
 fn parse_bounded_f64(raw: &str, flag: &str, min: f64, max: f64) -> Result<f64, CliErr> {
     let val = parse_pos_f64(raw, flag)?;
     if val < min || val > max {
@@ -239,6 +268,11 @@ fn parse_common_flag(
         "--scale" => {
             let v = next_value(args, idx, inline, flag)?;
             common.scale = Some(parse_pos_f64(v, flag)?);
+            Ok(true)
+        }
+        "--max-faces" => {
+            let v = next_value(args, idx, inline, flag)?;
+            common.max_faces = Some(parse_max_faces(v, flag)?);
             Ok(true)
         }
         "--layer-height" => {
@@ -368,7 +402,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     let (printer, material) =
         resolve_printer_and_material(&common.printer, common.material.as_deref())?;
 
-    let loaded = load_input_path(input_arg)?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
 
@@ -502,7 +536,7 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     let (printer, material) =
         resolve_printer_and_material(&common.printer, common.material.as_deref())?;
 
-    let loaded = load_input_path(input_arg)?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
 
@@ -663,7 +697,7 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
     let (printer, material) =
         resolve_printer_and_material(&common.printer, common.material.as_deref())?;
 
-    let loaded = load_input_path(input_arg)?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
 
@@ -820,12 +854,13 @@ fn run() -> Result<ExitCode, CliErr> {
             Ok(ExitCode::Ok)
         }
         "--mcp" => {
+            let (max_faces, root_args) = take_mcp_max_faces(&args[1..])?;
             let roots = sculta_core::fs_roots::parse_mcp_root_args(
-                &args[1..],
+                &root_args,
                 std::env::var(sculta_core::fs_roots::ROOT_ENV).ok(),
             )
             .map_err(CliErr::usage)?;
-            mcp::run_mcp_stdio_with_roots(&roots)?;
+            mcp::run_mcp_stdio_with_options(mcp::McpOptions { roots: &roots, max_faces })?;
             Ok(ExitCode::Ok)
         }
         "check" => run_check(&args[1..]),

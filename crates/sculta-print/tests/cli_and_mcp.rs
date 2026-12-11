@@ -1764,3 +1764,33 @@ fn test_check_clearance_exemptions_cli_and_mcp() {
     assert_eq!(v["checks"]["clearance"], "fail", "{v}");
     assert!(v.to_string().contains("selects no faces"), "{v}");
 }
+
+#[test]
+fn test_max_faces_cli_script_and_mcp() {
+    let tmp = TempDirGuard::new("print_max_faces");
+    std::fs::create_dir_all(&tmp.path).unwrap();
+    let stl = tmp.join("cube.stl");
+    let mut cube = make_box(20.0, 20.0, 20.0, 1);
+    cube.translate(Vec3::new(0.0, 0.0, 10.0));
+    std::fs::write(&stl, export_mesh_bytes(&cube, "stl").unwrap()).unwrap();
+    let s = stl.to_str().unwrap();
+    let script = tmp.join("load.sculta");
+    std::fs::write(&script, format!("part = load(\"{s}\")")).unwrap();
+    let sc = script.to_str().unwrap();
+
+    // Default caps load the cube; a 10-face cap names the real count, the limit and the flag.
+    assert_eq!(run_cli(&["check", s, "--unit", "mm", "--json"], None).status.code(), Some(0));
+    let capped = run_cli(&["check", s, "--unit", "mm", "--max-faces", "10"], None);
+    assert_ne!(capped.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&capped.stderr);
+    assert!(err.contains("12 triangles") && err.contains("limit of 10") && err.contains("--max-faces"), "{err}");
+    // The same cap applies to load() inside a .sculta script; 0 lifts it.
+    assert_ne!(run_cli(&["check", sc, "--unit", "mm", "--max-faces", "10"], None).status.code(), Some(0));
+    assert_eq!(run_cli(&["check", sc, "--unit", "mm", "--max-faces", "0", "--json"], None).status.code(), Some(0));
+    assert_eq!(run_cli(&["check", s, "--max-faces", "lots"], None).status.code(), Some(2));
+
+    // MCP: the cap is a server start flag, not a per-call argument.
+    let call = || ("print_check", json!({"input": s, "unit": "mm"}));
+    assert!(run_mcp_calls(&["--max-faces", "10"], &[call()])[0].0, "capped server must refuse");
+    assert!(!run_mcp_calls(&["--max-faces", "0"], &[call()])[0].0, "uncapped server must load");
+}

@@ -11,6 +11,62 @@ use std::path::Path;
 const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMPORT_FACES: usize = 200_000;
 
+/// Size and face caps applied while importing meshes. They guard servers against oversized
+/// uploads; callers that trust their inputs (e.g. a local CLI run) can raise them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportLimits {
+    pub max_bytes: usize,
+    pub max_faces: usize,
+}
+
+impl Default for ImportLimits {
+    /// 32 MiB and 200,000 faces, the historical fixed caps.
+    fn default() -> Self {
+        Self { max_bytes: MAX_IMPORT_BYTES, max_faces: MAX_IMPORT_FACES }
+    }
+}
+
+impl ImportLimits {
+    /// No cap on bytes or faces.
+    pub const UNLIMITED: Self = Self { max_bytes: usize::MAX, max_faces: usize::MAX };
+
+    /// Limits for a face cap: `0` means unlimited; otherwise the byte cap scales with it
+    /// (never below the default), keeping the default ratio of bytes per face.
+    pub fn for_max_faces(max_faces: usize) -> Self {
+        if max_faces == 0 {
+            return Self::UNLIMITED;
+        }
+        let per_face = MAX_IMPORT_BYTES.div_ceil(MAX_IMPORT_FACES);
+        Self {
+            max_bytes: max_faces.saturating_mul(per_face).max(MAX_IMPORT_BYTES),
+            max_faces,
+        }
+    }
+
+    fn check_bytes(&self, what: &str, len: usize) -> Result<(), String> {
+        if len > self.max_bytes {
+            return Err(format!(
+                "{what} is {len} bytes, over the import size limit of {} bytes (raise the import limits, e.g. --max-faces)",
+                self.max_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    fn face_error(&self, what: &str, count: Option<usize>) -> String {
+        match count {
+            Some(n) => format!(
+                "{what} has {n} triangles, over the import face limit of {} (raise the import limits, e.g. --max-faces)",
+                self.max_faces
+            ),
+            None => format!(
+                "{what} has more than {} faces, over the import face limit (raise the import limits, e.g. --max-faces)",
+                self.max_faces
+            ),
+        }
+    }
+}
+
 fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     let inv = crate::invariants::MeshInvariants::compute(mesh);
     if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
@@ -42,9 +98,12 @@ fn weld_key_q(v: Vec3, quant: f64) -> (i64, i64, i64) {
 
 /// Import a Wavefront `.obj` mesh from bytes (supports `v`, `f`, `v/vt/vn`, negative indices, n-gons).
 pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
-    if bytes.len() > MAX_IMPORT_BYTES {
-        return Err(format!("OBJ exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
-    }
+    read_obj_bytes_with_limits(bytes, &ImportLimits::default())
+}
+
+/// Like [`read_obj_bytes`], with explicit import limits.
+pub fn read_obj_bytes_with_limits(bytes: &[u8], lim: &ImportLimits) -> Result<PolyMesh, String> {
+    lim.check_bytes("OBJ", bytes.len())?;
     let text = std::str::from_utf8(bytes).map_err(|e| format!("OBJ invalid UTF-8: {e}"))?;
     let mut raw_verts: Vec<Vec3> = Vec::new();
     let mut raw_bb = Aabb::empty();
@@ -68,8 +127,8 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             raw_bb.include(p);
             raw_verts.push(p);
         } else if tag == "f" {
-            if raw_faces.len() >= MAX_IMPORT_FACES {
-                return Err(format!("OBJ exceeds max face budget ({MAX_IMPORT_FACES})"));
+            if raw_faces.len() >= lim.max_faces {
+                return Err(lim.face_error("OBJ", None));
             }
             let mut face_verts: SmallVec<[usize; 4]> = SmallVec::new();
             for tok in parts {
@@ -127,13 +186,22 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
 
 /// Import a binary or ASCII `.stl` mesh from bytes with automatic vertex welding.
 pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
-    if bytes.len() > MAX_IMPORT_BYTES {
-        return Err(format!("STL exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
-    }
+    read_stl_bytes_with_limits(bytes, &ImportLimits::default())
+}
+
+/// Like [`read_stl_bytes`], with explicit import limits.
+pub fn read_stl_bytes_with_limits(bytes: &[u8], lim: &ImportLimits) -> Result<PolyMesh, String> {
+    lim.check_bytes("STL", bytes.len())?;
     // Check binary STL exact length match
     if bytes.len() >= 84 {
         let n_tris = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
-        if n_tris > 0 && n_tris <= MAX_IMPORT_FACES && 84 + n_tris * 50 == bytes.len() {
+        let is_binary = n_tris > 0 && n_tris.checked_mul(50).and_then(|n| n.checked_add(84)) == Some(bytes.len());
+        // A well-formed binary STL over the cap fails here with its real count, instead of
+        // falling through to the ASCII parser and reporting "not valid UTF-8".
+        if is_binary && n_tris > lim.max_faces {
+            return Err(lim.face_error("binary STL", Some(n_tris)));
+        }
+        if is_binary {
             let mut raw_pts: Vec<[Vec3; 3]> = Vec::with_capacity(n_tris);
             let mut bb = Aabb::empty();
             for i in 0..n_tris {
@@ -192,8 +260,8 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             bb.include(p);
             cur.push(p);
             if cur.len() == 3 {
-                if raw_tris.len() >= MAX_IMPORT_FACES {
-                    return Err(format!("STL exceeds max face budget ({MAX_IMPORT_FACES})"));
+                if raw_tris.len() >= lim.max_faces {
+                    return Err(lim.face_error("ASCII STL", None));
                 }
                 raw_tris.push([cur[0], cur[1], cur[2]]);
                 cur.clear();
@@ -418,7 +486,12 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
 
 /// Import a glTF 2.0 binary `.glb` mesh from bytes with an optional explicit `yup` axis override.
 pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Result<PolyMesh, String> {
-    read_glb_geometry(bytes, yup_override, false)?
+    read_glb_bytes_with_limits(bytes, yup_override, &ImportLimits::default())
+}
+
+/// Like [`read_glb_bytes_with_opts`], with explicit import limits.
+pub fn read_glb_bytes_with_limits(bytes: &[u8], yup_override: Option<bool>, lim: &ImportLimits) -> Result<PolyMesh, String> {
+    read_glb_geometry(bytes, yup_override, false, lim)?
         .pop()
         .map(|(_, mesh)| mesh)
         .ok_or_else(|| "GLB contained no triangle meshes".into())
@@ -427,7 +500,16 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
 /// Read the active glTF scene as named static geometry in world coordinates.
 /// Collision and lower-detail nodes are excluded from the CAD view.
 pub fn read_glb_parts(bytes: &[u8], yup_override: Option<bool>) -> Result<Vec<(String, PolyMesh)>, String> {
-    read_glb_geometry(bytes, yup_override, true)
+    read_glb_parts_with_limits(bytes, yup_override, &ImportLimits::default())
+}
+
+/// Like [`read_glb_parts`], with explicit import limits.
+pub fn read_glb_parts_with_limits(
+    bytes: &[u8],
+    yup_override: Option<bool>,
+    lim: &ImportLimits,
+) -> Result<Vec<(String, PolyMesh)>, String> {
+    read_glb_geometry(bytes, yup_override, true, lim)
 }
 
 fn is_helper_node(name: &str) -> bool {
@@ -441,13 +523,12 @@ fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,
     separate_parts: bool,
+    lim: &ImportLimits,
 ) -> Result<Vec<(String, PolyMesh)>, String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
     }
-    if bytes.len() > MAX_IMPORT_BYTES {
-        return Err(format!("GLB exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
-    }
+    lim.check_bytes("GLB", bytes.len())?;
     let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     if magic != 0x4654_6C67 {
         return Err("GLB invalid magic header (expected 'glTF')".into());
@@ -653,13 +734,13 @@ fn read_glb_geometry(
             if pos_stride < pos_elem || pos_count == 0 || pos_end.is_none_or(|end| end > bin.len()) {
                 return Err("GLB POSITION buffer slice out of bounds".into());
             }
-            if pos_count > MAX_IMPORT_FACES * 3 {
+            if pos_count > lim.max_faces.saturating_mul(3) {
                 return Err(format!("GLB POSITION vertex count ({pos_count}) exceeds budget"));
             }
 
             if separate_parts {
                 vertex_count += pos_count;
-                if vertex_count > MAX_IMPORT_FACES * 3 {
+                if vertex_count > lim.max_faces.saturating_mul(3) {
                     return Err("GLB scene exceeds total position budget".into());
                 }
             }
@@ -869,8 +950,8 @@ fn read_glb_geometry(
                 if iend.is_none_or(|end| end > bin.len()) {
                     return Err("GLB indices buffer out of bounds".into());
                 }
-                if count > MAX_IMPORT_FACES * 3 + 3 {
-                    return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
+                if count > lim.max_faces.saturating_mul(3).saturating_add(3) {
+                    return Err(lim.face_error("GLB", Some(count / 3)));
                 }
                 let mut v = Vec::with_capacity(count);
                 for i in 0..count {
@@ -892,8 +973,8 @@ fn read_glb_geometry(
             };
 
             for tri_local in local_indices.chunks_exact(3) {
-                if face_count >= MAX_IMPORT_FACES {
-                    return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
+                if face_count >= lim.max_faces {
+                    return Err(lim.face_error("GLB", None));
                 }
                 let tri = [local_v[tri_local[0]], local_v[tri_local[1]], local_v[tri_local[2]]];
                 if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
@@ -957,12 +1038,21 @@ fn drop_unused_default_slot(out: &mut PolyMesh) {
 }
 
 pub fn read_glb_parts_file(path: &Path, yup: Option<bool>) -> Result<Vec<(String, PolyMesh)>, String> {
+    read_glb_parts_file_with_limits(path, yup, &ImportLimits::default())
+}
+
+/// Like [`read_glb_parts_file`], with explicit import limits.
+pub fn read_glb_parts_file_with_limits(
+    path: &Path,
+    yup: Option<bool>,
+    lim: &ImportLimits,
+) -> Result<Vec<(String, PolyMesh)>, String> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
-    file.take(MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut bytes)
+    file.take((lim.max_bytes as u64).saturating_add(1)).read_to_end(&mut bytes)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-    read_glb_parts(&bytes, yup)
+    read_glb_parts_with_limits(&bytes, yup, lim)
 }
 
 /// Convert named static geometry into the explicit boolean union of its solids.
@@ -1018,10 +1108,20 @@ pub fn union_glb_parts(parts: Vec<(String, PolyMesh)>) -> Result<PolyMesh, Strin
 
 /// Import mesh bytes by format extension (`glb`, `obj`, `stl`) with optional `yup` override for `.glb`.
 pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
+    import_mesh_bytes_with_limits(bytes, ext, yup, &ImportLimits::default())
+}
+
+/// Like [`import_mesh_bytes_with_opts`], with explicit import limits.
+pub fn import_mesh_bytes_with_limits(
+    bytes: &[u8],
+    ext: &str,
+    yup: Option<bool>,
+    lim: &ImportLimits,
+) -> Result<PolyMesh, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
-        "glb" => read_glb_bytes_with_opts(bytes, yup),
-        "obj" => read_obj_bytes(bytes),
-        "stl" => read_stl_bytes(bytes),
+        "glb" => read_glb_bytes_with_limits(bytes, yup, lim),
+        "obj" => read_obj_bytes_with_limits(bytes, lim),
+        "stl" => read_stl_bytes_with_limits(bytes, lim),
         other => Err(format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)")),
     }
 }
@@ -1033,15 +1133,74 @@ pub fn import_mesh_bytes(bytes: &[u8], ext: &str) -> Result<PolyMesh, String> {
 
 /// Import mesh file from disk by extension (`.glb`, `.obj`, `.stl`) with optional `yup` override for `.glb`.
 pub fn import_mesh_with_opts(path: &Path, yup: Option<bool>) -> Result<PolyMesh, String> {
+    import_mesh_with_limits(path, yup, &ImportLimits::default())
+}
+
+/// Like [`import_mesh_with_opts`], with explicit import limits. Oversized files are rejected
+/// from their metadata before being read.
+pub fn import_mesh_with_limits(path: &Path, yup: Option<bool>, lim: &ImportLimits) -> Result<PolyMesh, String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("");
+    if let Ok(meta) = std::fs::metadata(path) {
+        lim.check_bytes(&path.display().to_string(), usize::try_from(meta.len()).unwrap_or(usize::MAX))?;
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    import_mesh_bytes_with_opts(&bytes, ext, yup)
+    import_mesh_bytes_with_limits(&bytes, ext, yup, lim)
 }
 
 /// Import mesh file from disk by extension (`.glb`, `.obj`, `.stl`).
 pub fn import_mesh(path: &Path) -> Result<PolyMesh, String> {
     import_mesh_with_opts(path, None)
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    fn cube_stl() -> Vec<u8> {
+        crate::export::export_mesh_bytes(&crate::primitives::make_box(10.0, 10.0, 10.0, 1), "stl").unwrap()
+    }
+
+    #[test]
+    fn binary_stl_over_face_cap_reports_count_and_limit() {
+        let stl = cube_stl();
+        let n = u32::from_le_bytes([stl[80], stl[81], stl[82], stl[83]]) as usize;
+        assert_eq!(84 + n * 50, stl.len(), "fixture must be binary STL");
+        let tight = ImportLimits { max_faces: n - 2, ..ImportLimits::default() };
+        let err = read_stl_bytes_with_limits(&stl, &tight).unwrap_err();
+        assert!(err.contains(&format!("{n} triangles")) && err.contains(&format!("limit of {}", n - 2)), "{err}");
+        assert!(read_stl_bytes(&stl).is_ok());
+        assert!(read_stl_bytes_with_limits(&stl, &ImportLimits::for_max_faces(0)).is_ok());
+    }
+
+    #[test]
+    fn byte_cap_and_for_max_faces_scaling() {
+        let stl = cube_stl();
+        let tiny = ImportLimits { max_bytes: 100, ..ImportLimits::default() };
+        let err = import_mesh_bytes_with_limits(&stl, "stl", None, &tiny).unwrap_err();
+        assert!(err.contains("import size limit of 100 bytes"), "{err}");
+        assert_eq!(ImportLimits::for_max_faces(0), ImportLimits::UNLIMITED);
+        assert_eq!(ImportLimits::for_max_faces(1_000), ImportLimits { max_faces: 1_000, ..ImportLimits::default() });
+        let big = ImportLimits::for_max_faces(5_000_000);
+        assert!(big.max_bytes >= 5_000_000 * 84, "binary STL needs 50 B/face; got {}", big.max_bytes);
+    }
+
+    #[test]
+    fn scene_load_uses_scene_limits() {
+        let dir = std::env::temp_dir().join(format!("sculta_import_limits_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("cube.stl");
+        std::fs::write(&p, cube_stl()).unwrap();
+        let mut scene = crate::Scene::new();
+        scene.set_max_faces(4);
+        let err = scene.load_asset_mesh_with_opts(p.to_str().unwrap(), None).unwrap_err();
+        assert!(err.contains("import face limit of 4"), "{err}");
+        assert_eq!(scene.max_faces_per_part, 4);
+        scene.set_max_faces(0);
+        assert!(scene.load_asset_mesh_with_opts(p.to_str().unwrap(), None).is_ok());
+        assert_eq!(scene.max_faces_per_part, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

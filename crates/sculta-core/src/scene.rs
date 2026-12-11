@@ -187,6 +187,8 @@ pub struct Scene {
     /// Boxed to keep `Scene` compact in enums (`LoadedGeometry` / `LoadedCadInput`).
     fs_import_roots: Option<Box<[std::path::PathBuf]>>,
     pub max_faces_per_part: usize,
+    /// Size and face caps for `load(...)` imports. See [`Scene::set_max_faces`].
+    pub import_limits: crate::import::ImportLimits,
     pub max_statements: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
@@ -230,6 +232,7 @@ impl Scene {
             fs_import_root: None,
             fs_import_roots: None,
             max_faces_per_part: 200_000,
+            import_limits: crate::import::ImportLimits::default(),
             max_statements: 4_096,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
@@ -282,6 +285,13 @@ impl Scene {
     }
 
     /// Configure multiple allowed root directories for filesystem imports (`load()`/`import()`).
+    /// One knob for large meshes: sets the import face cap (with a matching byte cap) and the
+    /// per-part face budget. `0` removes both limits.
+    pub fn set_max_faces(&mut self, max_faces: usize) {
+        self.import_limits = crate::import::ImportLimits::for_max_faces(max_faces);
+        self.max_faces_per_part = max_faces;
+    }
+
     pub fn set_fs_import_roots(&mut self, roots: Vec<std::path::PathBuf>) {
         self.fs_import_roots = if roots.is_empty() {
             None
@@ -352,9 +362,9 @@ impl Scene {
     pub fn load_asset_mesh_with_opts(&self, path_or_key: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
         let ext = Path::new(path_or_key).extension().and_then(|s| s.to_str());
         let mut mesh = if let Some(bytes) = self.assets.get(path_or_key) {
-            crate::import::import_mesh_bytes_with_opts(bytes, ext.unwrap_or("glb"), yup)?
+            crate::import::import_mesh_bytes_with_limits(bytes, ext.unwrap_or("glb"), yup, &self.import_limits)?
         } else {
-            crate::import::import_mesh_with_opts(&self.resolve_import_path(path_or_key)?, yup)?
+            crate::import::import_mesh_with_limits(&self.resolve_import_path(path_or_key)?, yup, &self.import_limits)?
         };
         // glTF positions are always metres (and `.glb` export scales to
         // metres), so convert them back to the scene unit. `.obj`/`.stl`
@@ -416,11 +426,11 @@ impl Scene {
     /// Read a GLB as named, static CAD parts. Positions use the current scene's unit.
     pub fn load_glb_parts(&self, path_or_key: &str, yup: Option<bool>) -> Result<Vec<(String, PolyMesh)>, String> {
         let mut parts = if let Some(bytes) = self.assets.get(path_or_key) {
-            crate::import::read_glb_parts(bytes, yup)?
+            crate::import::read_glb_parts_with_limits(bytes, yup, &self.import_limits)?
         } else {
             let path = self.resolve_import_path(path_or_key)?;
             // Use the same bounded file read as single-part imports.
-            crate::import::read_glb_parts_file(&path, yup)?
+            crate::import::read_glb_parts_file_with_limits(&path, yup, &self.import_limits)?
         };
         let scale = 1.0 / self.unit.meters_per_unit();
         if scale != 1.0 {
@@ -676,6 +686,7 @@ impl Scene {
         out.fs_import_root = self.fs_import_root.clone();
         out.fs_import_roots = self.fs_import_roots.clone();
         out.max_statements = self.max_statements;
+        out.import_limits = self.import_limits;
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();
         out.eval_warnings = self.eval_warnings.clone();

@@ -37,7 +37,7 @@ pub use units::{
 use sculta_core::export::{
     export_mesh_bytes, write_glb_bytes_with_unit, write_scene_glb_bytes_with_options,
 };
-use sculta_core::import::import_mesh_bytes_with_opts;
+use sculta_core::import::{import_mesh_bytes_with_limits, ImportLimits};
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::{PolyMesh, Scene, Unit};
 use sculta_lang::{eval_script, Dialect};
@@ -365,9 +365,23 @@ pub fn load_sculta_script_with_roots(
     label: &str,
     roots: &[PathBuf],
 ) -> Result<LoadedInput> {
+    load_sculta_script_with_limits(src, label, roots, None)
+}
+
+/// Like [`load_sculta_script_with_roots`]; `max_faces` (if set) replaces the import face cap and
+/// the per-part face budget (`0` = unlimited). See `Scene::set_max_faces`.
+pub fn load_sculta_script_with_limits(
+    src: &str,
+    label: &str,
+    roots: &[PathBuf],
+    max_faces: Option<usize>,
+) -> Result<LoadedInput> {
     let mut scene = Scene::new();
     scene.strict_manifold = false;
     scene.set_fs_import_roots(roots.to_vec());
+    if let Some(n) = max_faces {
+        scene.set_max_faces(n);
+    }
     eval_script(&mut scene, Dialect::Pipe, src).map_err(PrintError::Lang)?;
     if scene.placed_nodes().next().is_none() {
         return Err(PrintError::InvalidMesh(
@@ -397,14 +411,15 @@ fn glb_opt_u64_usize(obj: &serde_json::Value, key: &str, default: u64) -> Result
     }
 }
 
-fn validate_glb_bytes(bytes: &[u8]) -> Result<()> {
-    const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+fn validate_glb_bytes(bytes: &[u8], lim: &ImportLimits) -> Result<()> {
     if bytes.len() < 20 {
         return Err(PrintError::InvalidMesh("GLB too short".into()));
     }
-    if bytes.len() > MAX_IMPORT_BYTES {
+    if bytes.len() > lim.max_bytes {
         return Err(PrintError::InvalidMesh(format!(
-            "GLB exceeds max size ({MAX_IMPORT_BYTES} bytes)"
+            "GLB is {} bytes, over the import size limit of {} bytes (raise it with --max-faces)",
+            bytes.len(),
+            lim.max_bytes
         )));
     }
     let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -681,13 +696,24 @@ fn validate_obj_bytes(bytes: &[u8]) -> Result<()> {
 }
 
 pub fn load_mesh_bytes(bytes: &[u8], ext: &str, label: &str) -> Result<LoadedInput> {
+    load_mesh_bytes_with_limits(bytes, ext, label, None)
+}
+
+/// Like [`load_mesh_bytes`]; `max_faces` (if set) replaces the import caps (`0` = unlimited).
+pub fn load_mesh_bytes_with_limits(
+    bytes: &[u8],
+    ext: &str,
+    label: &str,
+    max_faces: Option<usize>,
+) -> Result<LoadedInput> {
+    let lim = max_faces.map(ImportLimits::for_max_faces).unwrap_or_default();
     let ext_low = ext.trim_start_matches('.').to_ascii_lowercase();
     if ext_low == "glb" {
-        validate_glb_bytes(bytes)?;
+        validate_glb_bytes(bytes, &lim)?;
     } else if ext_low == "obj" {
         validate_obj_bytes(bytes)?;
     }
-    let mesh = import_mesh_bytes_with_opts(bytes, ext, None).map_err(PrintError::InvalidMesh)?;
+    let mesh = import_mesh_bytes_with_limits(bytes, ext, None, &lim).map_err(PrintError::InvalidMesh)?;
     Ok(LoadedInput {
         source_label: label.into(),
         is_sculta_source: false,
@@ -804,6 +830,16 @@ fn check_root(roots: &[PathBuf], p: &str, what: &str) -> Result<()> {
 /// Like [`load_input_path`], but the file (and any `load()` in a `.sculta` script) must be
 /// under `roots` (empty = unrestricted). Stdin (`-`) is never limited.
 pub fn load_input_path_with_roots(path_or_stdin: &str, roots: &[PathBuf]) -> Result<LoadedInput> {
+    load_input_path_with_limits(path_or_stdin, roots, None)
+}
+
+/// Like [`load_input_path_with_roots`]; `max_faces` (if set) replaces the import caps and the
+/// per-part face budget for this load (`0` = unlimited).
+pub fn load_input_path_with_limits(
+    path_or_stdin: &str,
+    roots: &[PathBuf],
+    max_faces: Option<usize>,
+) -> Result<LoadedInput> {
     if path_or_stdin == "-" {
         let mut buf = Vec::new();
         std::io::stdin().read_to_end(&mut buf)?;
@@ -811,21 +847,21 @@ pub fn load_input_path_with_roots(path_or_stdin: &str, roots: &[PathBuf]) -> Res
             return Err(PrintError::InvalidMesh("stdin input is empty".into()));
         }
         if buf.starts_with(b"glTF") {
-            return load_mesh_bytes(&buf, "glb", "stdin");
+            return load_mesh_bytes_with_limits(&buf, "glb", "stdin", max_faces);
         }
         if buf.contains(&0) || looks_like_binary_stl(&buf) {
-            return load_mesh_bytes(&buf, "stl", "stdin");
+            return load_mesh_bytes_with_limits(&buf, "stl", "stdin", max_faces);
         }
         if let Ok(text) = std::str::from_utf8(&buf) {
             if looks_like_ascii_stl(text) {
-                return load_mesh_bytes(&buf, "stl", "stdin");
+                return load_mesh_bytes_with_limits(&buf, "stl", "stdin", max_faces);
             }
             if looks_like_obj(text) {
-                return load_mesh_bytes(&buf, "obj", "stdin");
+                return load_mesh_bytes_with_limits(&buf, "obj", "stdin", max_faces);
             }
-            return load_sculta_script_with_roots(text, "stdin", roots);
+            return load_sculta_script_with_limits(text, "stdin", roots, max_faces);
         }
-        return load_mesh_bytes(&buf, "stl", "stdin");
+        return load_mesh_bytes_with_limits(&buf, "stl", "stdin", max_faces);
     }
     check_root(roots, path_or_stdin, "input path")?;
 
@@ -844,11 +880,11 @@ pub fn load_input_path_with_roots(path_or_stdin: &str, roots: &[PathBuf]) -> Res
     match ext.as_str() {
         "sculta" => {
             let src = std::fs::read_to_string(path)?;
-            load_sculta_script_with_roots(&src, stem, roots)
+            load_sculta_script_with_limits(&src, stem, roots, max_faces)
         }
         "stl" | "obj" | "glb" => {
             let bytes = std::fs::read(path)?;
-            load_mesh_bytes(&bytes, &ext, stem)
+            load_mesh_bytes_with_limits(&bytes, &ext, stem, max_faces)
         }
         _ => {
             if !path.exists() {
@@ -868,6 +904,16 @@ pub fn load_input_or_inline(input: &str) -> Result<LoadedInput> {
 /// Like [`load_input_or_inline`], but file inputs and `load()` inside scripts must be under
 /// `roots` (empty = unrestricted).
 pub fn load_input_or_inline_with_roots(input: &str, roots: &[PathBuf]) -> Result<LoadedInput> {
+    load_input_or_inline_with_limits(input, roots, None)
+}
+
+/// Like [`load_input_or_inline_with_roots`]; `max_faces` (if set) replaces the import caps and
+/// the per-part face budget (`0` = unlimited).
+pub fn load_input_or_inline_with_limits(
+    input: &str,
+    roots: &[PathBuf],
+    max_faces: Option<usize>,
+) -> Result<LoadedInput> {
     if input == "-" {
         return Err(PrintError::InvalidMesh(
             "stdin '-' is not supported in MCP mode".into(),
@@ -878,16 +924,16 @@ pub fn load_input_or_inline_with_roots(input: &str, roots: &[PathBuf]) -> Result
     }
     let path = Path::new(input);
     if path.is_file() || looks_like_file_path(input) {
-        return load_input_path_with_roots(input, roots);
+        return load_input_path_with_limits(input, roots, max_faces);
     }
     if input.contains('\n')
         || input.contains('=')
         || input.contains('|')
         || input.contains('(')
     {
-        return load_sculta_script_with_roots(input, "inline", roots);
+        return load_sculta_script_with_limits(input, "inline", roots, max_faces);
     }
-    load_input_path_with_roots(input, roots)
+    load_input_path_with_limits(input, roots, max_faces)
 }
 
 #[cfg(test)]

@@ -1,9 +1,9 @@
 //! sculta: Unix-composable headless 3D modeling CLI for AI agents.
 //!
 //! Usage:
-//!   sculta eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out FILE] [--render PNG] [--draw SVG] [file|-]
-//!   sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
-//!   sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
+//!   sculta eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--max-faces N] [--json] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out FILE] [--render PNG] [--draw SVG] [file|-]
+//!   sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--max-faces N] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
+//!   sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] [--max-faces N] --out blueprint.svg [file|-]
 //!   sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
 //!   sculta spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   sculta version | --version | -V
@@ -38,10 +38,10 @@ fn print_help() {
         "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
-           sculta lint [--unit UNIT] [--profile general|mechanical|print] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--json] [--dialect pipe|compact] [file|-]\n\
-           sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
-           sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
+           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--max-faces N] [--critique] [--profile general|mechanical|print] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
+           sculta lint [--unit UNIT] [--profile general|mechanical|print] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--max-faces N] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--json] [--dialect pipe|compact] [file|-]\n\
+           sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--max-faces N] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
+           sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] [--max-faces N] --out blueprint.svg [file|-]\n\
            sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
            sculta spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
            sculta version | --version | -V\n\
@@ -265,6 +265,7 @@ fn main() {
     let mut strict = true;
     let mut allow_fs_import = true;
     let mut fs_import_root: Option<PathBuf> = None;
+    let mut max_faces: Option<usize> = None;
     let mut critique = is_lint_cmd;
     let mut lint_profile = LintProfile::General;
     let mut include_raw_box = false;
@@ -386,6 +387,17 @@ fn main() {
                     process::exit(2);
                 }
                 fs_import_root = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--max-faces" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("ERR: --max-faces requires a number of faces (0 = no limit)");
+                    process::exit(2)
+                });
+                max_faces = Some(v.parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --max-faces '{v}': expected a whole number (0 = no limit)");
+                    process::exit(2)
+                }));
                 i += 2;
             }
             "--critique" => {
@@ -518,6 +530,10 @@ fn main() {
     scene.strict_manifold = strict;
     scene.allow_fs_import = allow_fs_import;
     scene.fs_import_root = fs_import_root;
+    if let Some(n) = max_faces {
+        // Import face cap (with matching byte cap) and per-part face budget; 0 = no limit.
+        scene.set_max_faces(n);
+    }
     // Script statements `pivot(...)` / `smooth(...)` override these command-line defaults.
     scene.export_settings = export_settings;
     if let Some(u) = unit {
