@@ -6,7 +6,7 @@ use crate::profiles::{MaterialProfile, PrinterProfile, Tech};
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::mesh::{edge_key, EdgeAdjacency};
 use sculta_core::spatial::{
-    clearance, clearance_prepared, region_split_distance, ClearanceReport, PreparedMesh, RegionSplitReport,
+    clearance, clearance_prepared, near_miss_patches, region_split_distance, ClearanceReport, RegionRule, NearMissOptions, NearMissPatch, PreparedMesh, RegionSplitReport,
 };
 use sculta_core::{MeshInvariants, PolyMesh, Scene};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,13 @@ pub struct DfmOptions {
     /// and the rest warn (and leave the part printable).
     #[serde(default)]
     pub strict_clearance: bool,
+    /// For each part pair under the clearance limit, list up to this many separate near-miss
+    /// patches (closest first) in `stats.clearance_patches`, with the total count. 0 turns it off.
+    #[serde(default = "default_near_miss_max")]
+    pub near_miss_max_patches: usize,
+    /// Near-miss points on a part closer than this (mm) belong to one patch.
+    #[serde(default = "default_near_miss_merge")]
+    pub near_miss_merge_mm: f64,
     /// Run only the part-to-part clearance check (and the input-validity checks): skip the
     /// per-part print audit (watertight, overhang, islands, bridges, wall, bed adhesion), which on
     /// a large multi-part scene costs several times the clearance check itself. Every other check
@@ -78,12 +85,22 @@ pub struct ClearanceExemption {
     pub region: Option<ExemptRegion>,
 }
 
-/// Where on `part_a` an exemption applies: a face is inside when its centroid lies within
-/// `radius_mm` of any point. Points are in scene coordinates (mm), e.g. a glue pad's patch points.
+/// Where on `part_a` an exemption applies: a face is inside when `rule` says it lies within
+/// `radius_mm` of any point (by default, when its centroid does). Points are in scene
+/// coordinates (mm), e.g. a glue pad's patch points.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExemptRegion {
     pub points: Vec<[f64; 3]>,
     pub radius_mm: f64,
+    /// How a triangle is judged inside: `centroid` (default), `any_vertex`, `all_vertices` or
+    /// `coverage` (at least half its area). Coarse triangles near the region edge are where they
+    /// differ.
+    #[serde(default, skip_serializing_if = "is_default_rule")]
+    pub rule: RegionRule,
+}
+
+fn is_default_rule(r: &RegionRule) -> bool {
+    *r == RegionRule::default()
 }
 
 impl ClearanceExemption {
@@ -132,6 +149,14 @@ pub struct ExemptClearancePair {
     pub outside_region_mm: Option<f64>,
 }
 
+fn default_near_miss_max() -> usize {
+    20
+}
+
+fn default_near_miss_merge() -> f64 {
+    5.0
+}
+
 impl Default for DfmOptions {
     fn default() -> Self {
         Self {
@@ -148,6 +173,8 @@ impl Default for DfmOptions {
             slice_step_mm: None,
             clearance_exemptions: Vec::new(),
             strict_clearance: false,
+            near_miss_max_patches: default_near_miss_max(),
+            near_miss_merge_mm: default_near_miss_merge(),
             clearance_only: false,
         }
     }
@@ -196,6 +223,36 @@ pub struct PrintStats {
     /// Pairs that passed only because of a `ClearanceExemption`.
     #[serde(default)]
     pub exempt_clearance_pairs: Vec<ExemptClearancePair>,
+    /// Separate near-miss places for each pair that failed or warned on clearance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clearance_patches: Vec<PairNearMisses>,
+}
+
+/// The places where one part pair comes closer than the clearance limit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairNearMisses {
+    pub part_a: String,
+    pub part_b: String,
+    /// Patches found; `patches` lists only the closest `near_miss_max_patches` of them.
+    pub total: usize,
+    pub patches: Vec<PairNearMissPatch>,
+}
+
+/// One near-miss patch (mirrors `sculta_core::spatial::NearMissPatch`, comparable for tests).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairNearMissPatch {
+    pub distance_mm: f64,
+    /// Closest point on `part_a`.
+    pub closest_a: [f64; 3],
+    /// Closest point on `part_b`.
+    pub closest_b: [f64; 3],
+    pub extent_mm: f64,
+}
+
+impl From<&NearMissPatch> for PairNearMissPatch {
+    fn from(p: &NearMissPatch) -> Self {
+        Self { distance_mm: p.distance, closest_a: p.closest_a, closest_b: p.closest_b, extent_mm: p.extent_mm }
+    }
 }
 
 impl Default for PrintStats {
@@ -227,6 +284,7 @@ impl Default for PrintStats {
             total_time_min: 0.0,
             min_part_clearance_mm: None,
             exempt_clearance_pairs: Vec::new(),
+            clearance_patches: Vec::new(),
         }
     }
 }
@@ -1963,7 +2021,7 @@ fn exempt_region_split(
 ) -> RegionSplitReport {
     let (carrier, other) = if ex.part_a == name_a { (part_a, part_b) } else { (part_b, part_a) };
     let points: Vec<Vec3> = region.points.iter().map(|&p| Vec3::from_array(p)).collect();
-    region_split_distance(carrier, other, &points, region.radius_mm)
+    region_split_distance(carrier, other, &points, region.radius_mm, region.rule)
 }
 
 /// The expensive, order-independent part of judging one pair of parts.
@@ -1999,6 +2057,53 @@ const PREPARE_MIN_FACES: usize = 20_000;
 /// Tests use small meshes, so the bar is lowered to exercise the shared path.
 #[cfg(test)]
 const PREPARE_MIN_FACES: usize = 1_000;
+
+/// Near-miss patches for each job, in job order, on up to `pair_threads()` threads. A part is
+/// flattened and indexed once (on first use) and shared by every job that touches it.
+fn near_miss_jobs(
+    parts: &[(&str, &PolyMesh, std::ops::Range<usize>, Aabb)],
+    jobs: &[(usize, usize, usize, Option<&ExemptRegion>)],
+    limit: f64,
+    options: &DfmOptions,
+    parallel: bool,
+) -> Vec<sculta_core::spatial::NearMissReport> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+    let prep: Vec<OnceLock<PreparedMesh>> = parts.iter().map(|_| OnceLock::new()).collect();
+    let opts = NearMissOptions { limit, merge_radius: options.near_miss_merge_mm, max_patches: options.near_miss_max_patches };
+    let run = |&(_, i, j, zone): &(usize, usize, usize, Option<&ExemptRegion>)| {
+        let pi = prep[i].get_or_init(|| PreparedMesh::new(parts[i].1));
+        let pj = prep[j].get_or_init(|| PreparedMesh::new(parts[j].1));
+        let pts: Vec<Vec3> = zone.map(|z| z.points.iter().map(|&q| Vec3::from_array(q)).collect()).unwrap_or_default();
+        let r2 = zone.map_or(0.0, |z| z.radius_mm * z.radius_mm);
+        let in_zone = |q: Vec3| pts.iter().any(|&c| (c - q).len_sq() <= r2);
+        let skip: Option<&dyn Fn(Vec3) -> bool> = zone.map(|_| &in_zone as &dyn Fn(Vec3) -> bool);
+        near_miss_patches((parts[i].1, Some(pi)), (parts[j].1, Some(pj)), &opts, skip)
+    };
+    let threads = if parallel { pair_threads().min(jobs.len()) } else { 1 };
+    if threads < 2 {
+        return jobs.iter().map(run).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, sculta_core::spatial::NearMissReport)> = std::thread::scope(|sc| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(k) else { break };
+                        mine.push((k, run(job)));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+    });
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
 
 /// Measures `pairs` (indices into `parts`) on several threads. Results do not depend on the
 /// order or the thread count; biggest pairs are handed out first so the tail stays short.
@@ -2182,6 +2287,9 @@ fn audit_scene_with(
 
     let mut min_dist_seen = f64::INFINITY;
     let mut clearance_status = DfmCheckStatus::Pass;
+    // Pairs under the limit that want near-miss patches; measured together on several threads
+    // after this loop. (issue index, part i, part j, exempt region to leave out)
+    let mut patch_jobs: Vec<(usize, usize, usize, Option<&ExemptRegion>)> = Vec::new();
 
     let aabb_gap = |bb_a: &Aabb, bb_b: &Aabb| {
         let gx = (bb_a.min.x - bb_b.max.x).max(bb_b.min.x - bb_a.max.x).max(0.0);
@@ -2273,6 +2381,8 @@ fn audit_scene_with(
             let mut judged = rep.min_distance;
             let mut judged_at = rep.closest_a;
             let mut judged_note = String::new();
+            // Points on part_a inside an exempt region whose band was met: not near misses.
+            let mut exempt_zone: Option<&ExemptRegion> = None;
             if let (Some(ex), Some(region), false) =
                 (exemption, exemption.and_then(|ex| ex.region.as_ref()), rep.intersecting)
             {
@@ -2316,6 +2426,9 @@ fn audit_scene_with(
                     continue;
                 }
                 // Outside the region the normal limit applies; inside it, only gaps above the band do.
+                if inside.distance <= ex.max_mm {
+                    exempt_zone = Some(region);
+                }
                 judged = f64::INFINITY;
                 if let Some(out) = &split.outside {
                     judged = out.distance;
@@ -2417,6 +2530,9 @@ fn audit_scene_with(
                 for &fi in &affected {
                     bump(&mut report.face_severities, fi, sev);
                 }
+                if options.near_miss_max_patches > 0 {
+                    patch_jobs.push((report.issues.len(), i, j, exempt_zone));
+                }
                 report.issues.push(DfmIssue {
                     check: "clearance".into(),
                     severity: sev,
@@ -2431,6 +2547,24 @@ fn audit_scene_with(
                     threshold_value: Some(min_clearance),
                 });
             }
+        }
+    }
+
+    if !patch_jobs.is_empty() {
+        let found = near_miss_jobs(&parts, &patch_jobs, min_clearance, options, parallel_pairs);
+        for (&(issue_ix, i, j, _), nm) in patch_jobs.iter().zip(found) {
+            if nm.total == 0 {
+                continue;
+            }
+            if nm.total > 1 {
+                report.issues[issue_ix].message.push_str(&format!("; {} separate near-miss places", nm.total));
+            }
+            report.stats.clearance_patches.push(PairNearMisses {
+                part_a: parts[i].0.to_owned(),
+                part_b: parts[j].0.to_owned(),
+                total: nm.total,
+                patches: nm.patches.iter().map(PairNearMissPatch::from).collect(),
+            });
         }
     }
 
@@ -5012,7 +5146,7 @@ mod tests {
                 part_b: "bone".into(),
                 min_mm: 0.30,
                 max_mm: 0.60,
-                region: with_region.then(|| ExemptRegion { points: vec![center], radius_mm: 5.0 }),
+                region: with_region.then(|| ExemptRegion { points: vec![center], radius_mm: 5.0, rule: RegionRule::default() }),
             }],
             ..Default::default()
         };
@@ -5055,9 +5189,9 @@ mod tests {
 
         // Bad regions are rejected.
         let mut bad = opts(pad_center, true).clearance_exemptions.remove(0);
-        bad.region = Some(ExemptRegion { points: vec![], radius_mm: 5.0 });
+        bad.region = Some(ExemptRegion { points: vec![], radius_mm: 5.0, rule: RegionRule::default() });
         assert!(bad.validate().is_err());
-        bad.region = Some(ExemptRegion { points: vec![pad_center], radius_mm: 0.0 });
+        bad.region = Some(ExemptRegion { points: vec![pad_center], radius_mm: 0.0, rule: RegionRule::default() });
         assert!(bad.validate().is_err());
     }
 
@@ -5142,6 +5276,96 @@ mod tests {
     }
 
     #[test]
+    fn test_exempt_region_rule_decides_coarse_triangles() {
+        use sculta_core::spatial::RegionRule;
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        // A 40x40 mm pad wall whose facing side is two big triangles, 0.36 mm from a bone.
+        let mut s = Scene::new();
+        let mut bone = make_box(20.0, 100.0, 100.0, 1);
+        bone.translate(Vec3::new(10.0, 0.0, 0.0));
+        let mut pad = make_box(4.0, 40.0, 40.0, 2);
+        pad.translate(Vec3::new(-2.36, 0.0, 0.0));
+        s.set_part("bone", bone).unwrap();
+        s.set_part("pad", pad).unwrap();
+        let run = |center: [f64; 3], radius: f64, rule: RegionRule| {
+            let opts = DfmOptions {
+                min_clearance_mm: Some(0.75),
+                clearance_only: true,
+                clearance_exemptions: vec![ClearanceExemption {
+                    part_a: "pad".into(),
+                    part_b: "bone".into(),
+                    min_mm: 0.30,
+                    max_mm: 0.60,
+                    region: Some(ExemptRegion { points: vec![center], radius_mm: radius, rule }),
+                }],
+                ..Default::default()
+            };
+            audit_scene(&s, p1s, pla, &opts)
+        };
+        let selects_nothing = |r: &DfmReport| r.issues.iter().any(|i| i.message.contains("selects no faces"));
+        // A small region at a corner of the wall: no centroid is in it, but a corner vertex is.
+        let corner = [-0.36, 19.0, 19.0];
+        assert!(selects_nothing(&run(corner, 5.0, RegionRule::Centroid)));
+        assert!(!selects_nothing(&run(corner, 5.0, RegionRule::AnyVertex)));
+        // Strict and coverage rules leave a corner patch outside too.
+        assert!(selects_nothing(&run(corner, 5.0, RegionRule::AllVertices)));
+        assert!(selects_nothing(&run(corner, 5.0, RegionRule::Coverage)));
+        // A region covering the whole wall is judged inside by every rule that looks at area or
+        // all corners, and the pad passes on its band.
+        for rule in [RegionRule::AllVertices, RegionRule::Coverage, RegionRule::Centroid] {
+            let r = run([-0.36, 0.0, 0.0], 60.0, rule);
+            assert_eq!(r.checks["clearance"], DfmCheckStatus::Pass, "{rule:?}: {:?}", r.issues);
+            assert_eq!(r.stats.exempt_clearance_pairs.len(), 1, "{rule:?}");
+        }
+        // The rule round-trips through JSON and stays out of the file when it is the default.
+        let ex = ExemptRegion { points: vec![[0.0; 3]], radius_mm: 1.0, rule: RegionRule::Coverage };
+        let json = serde_json::to_string(&ex).unwrap();
+        assert!(json.contains("\"rule\":\"coverage\""), "{json}");
+        assert_eq!(serde_json::from_str::<ExemptRegion>(&json).unwrap(), ex);
+        let plain: ExemptRegion = serde_json::from_str("{\"points\":[[0,0,0]],\"radius_mm\":2}").unwrap();
+        assert_eq!(plain.rule, RegionRule::Centroid);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("rule"));
+    }
+
+    #[test]
+    fn test_clearance_patches_listed_per_failing_pair() {
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        // A plate with two blocks 0.3 and 0.5 mm above it, far apart: two near-miss places.
+        let mut s = Scene::new();
+        let mut plate = make_box(100.0, 20.0, 2.0, 1);
+        plate.translate(Vec3::new(50.0, 0.0, 0.0));
+        let mut blocks = make_box(6.0, 6.0, 4.0, 2);
+        blocks.translate(Vec3::new(10.0, 0.0, 3.3));
+        let mut b2 = make_box(6.0, 6.0, 4.0, 3);
+        b2.translate(Vec3::new(80.0, 0.0, 3.5));
+        blocks.append_mesh(&b2);
+        s.set_part("plate", plate).unwrap();
+        s.set_part("blocks", blocks).unwrap();
+        let base = DfmOptions { min_clearance_mm: Some(0.75), clearance_only: true, ..Default::default() };
+        let on = audit_scene(&s, p1s, pla, &base);
+        let pair = &on.stats.clearance_patches[0];
+        let mut names = [pair.part_a.as_str(), pair.part_b.as_str()];
+        names.sort_unstable();
+        assert_eq!((names, pair.total), (["blocks", "plate"], 2));
+        assert!((pair.patches[0].distance_mm - 0.3).abs() < 1e-6);
+        let issue = on.issues.iter().find(|i| i.check == "clearance").unwrap();
+        assert!(issue.message.contains("2 separate near-miss places"), "{}", issue.message);
+        // Serial and parallel runs agree, and turning it off leaves the rest of the report alone.
+        let serial = audit_scene_with(&s, p1s, pla, &base, false);
+        assert_eq!(serde_json::to_value(&on).unwrap(), serde_json::to_value(&serial).unwrap());
+        let off = audit_scene(&s, p1s, pla, &DfmOptions { near_miss_max_patches: 0, ..base.clone() });
+        assert!(off.stats.clearance_patches.is_empty());
+        let off_issue = off.issues.iter().find(|i| i.check == "clearance").unwrap();
+        assert_eq!(off_issue.measured_value, issue.measured_value);
+        assert!(!off_issue.message.contains("near-miss"));
+        // Clear scenes list nothing.
+        let clear = audit_scene(&s, p1s, pla, &DfmOptions { min_clearance_mm: Some(0.1), ..base });
+        assert!(clear.stats.clearance_patches.is_empty());
+    }
+
+    #[test]
     fn test_audit_scene_hub_part_prepared_once_matches_serial() {
         use sculta_core::primitives::make_sphere;
         let p1s = get_printer("bambu_p1s").unwrap();
@@ -5194,7 +5418,7 @@ mod tests {
             max_mm: 0.60,
             region,
         };
-        let pad = ExemptRegion { points: vec![[41.0, 0.0, 10.0]], radius_mm: 30.0 };
+        let pad = ExemptRegion { points: vec![[41.0, 0.0, 10.0]], radius_mm: 30.0, rule: RegionRule::default() };
         let variants = [
             DfmOptions { min_clearance_mm: Some(0.75), ..Default::default() },
             DfmOptions {

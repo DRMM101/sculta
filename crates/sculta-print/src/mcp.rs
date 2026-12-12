@@ -45,6 +45,14 @@ pub fn tools_list_json() -> Value {
                         "type": "boolean",
                         "description": "Fail any gap under the clearance limit (default: only gaps under half the limit fail; the rest warn)."
                     },
+                    "near_miss_max_patches": {
+                        "type": "integer",
+                        "description": "For each part pair under the clearance limit, list up to this many separate near-miss places (closest first) in stats.clearance_patches. Default 20; 0 turns it off (faster)."
+                    },
+                    "near_miss_merge_mm": {
+                        "type": "number",
+                        "description": "Near-miss points on a part within about this distance (mm) count as one place. Default 5."
+                    },
                     "clearance_exemptions": {
                         "type": "array",
                         "description": "Part pairs allowed to sit inside [min_mm, max_mm] (e.g. glue pads). Intersections and gaps below min_mm still fail.",
@@ -57,10 +65,11 @@ pub fn tools_list_json() -> Value {
                                 "max_mm": { "type": "number" },
                                 "region": {
                                     "type": "object",
-                                    "description": "Optional: apply the band only to faces of part_a whose centroid is within radius_mm of a point (scene mm). The rest of part_a must meet the normal limit.",
+                                    "description": "Optional: apply the band only to faces of part_a within radius_mm of a point (scene mm; which faces count as within is set by 'rule', default: the face centroid). The rest of part_a must meet the normal limit.",
                                     "properties": {
                                         "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } },
-                                        "radius_mm": { "type": "number" }
+                                        "radius_mm": { "type": "number" },
+                                        "rule": { "type": "string", "enum": ["centroid", "any_vertex", "all_vertices", "coverage"], "description": "How a face counts as inside: centroid (default), any_vertex (touches the region), all_vertices (wholly inside) or coverage (at least half its area inside). They differ on coarse faces near the region edge." }
                                     },
                                     "required": ["points", "radius_mm"]
                                 }
@@ -317,6 +326,14 @@ fn handle_print_check(args: &Value, opts: McpOptions<'_>) -> std::result::Result
         strict_clearance: opt_bool_arg(args, "strict_clearance", false)?,
         clearance_only: opt_bool_arg(args, "clearance_only", false)?,
         clearance_exemptions,
+        near_miss_max_patches: match args.get("near_miss_max_patches") {
+            None | Some(Value::Null) => DfmOptions::default().near_miss_max_patches,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("'near_miss_max_patches' must be a whole number >= 0")?,
+        },
+        near_miss_merge_mm: opt_f64_arg(args, "near_miss_merge_mm")?.unwrap_or(DfmOptions::default().near_miss_merge_mm),
         ..Default::default()
     };
     let report = resolved

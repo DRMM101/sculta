@@ -1,6 +1,9 @@
 //! sculta-print: Pure-Rust 3D printing DFM audit, unit bridging, orientation,
 //! diagnostic heatmap, slicer-ready .3mf / .step export, CLI, and opt-in MCP.
 
+// The MCP tool-schema `json!` literal in mcp.rs is large enough to need a deeper macro limit.
+#![recursion_limit = "256"]
+
 pub mod bvh;
 pub mod dfm;
 pub mod export_3mf;

@@ -539,6 +539,161 @@ pub fn clearance_prepared(
     }
 }
 
+/// One place where two parts come closer than a limit: the closest pair of points in the patch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NearMissPatch {
+    pub distance: f64,
+    pub closest_a: [f64; 3],
+    pub closest_b: [f64; 3],
+    /// How many triangle queries (from either part) landed in this patch; a rough size.
+    pub tris: usize,
+    /// Diagonal of the box around the patch's points on `a`: how far the patch stretches.
+    pub extent_mm: f64,
+}
+
+/// Every separate place two meshes come closer than `limit`, not just the single closest point.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NearMissReport {
+    /// All patches found; `patches` holds only the closest `max_patches` of them.
+    pub total: usize,
+    /// Closest first.
+    pub patches: Vec<NearMissPatch>,
+}
+
+/// Settings for [`near_miss_patches`].
+#[derive(Debug, Clone, Copy)]
+pub struct NearMissOptions {
+    /// Distances below this count as a near miss.
+    pub limit: f64,
+    /// Grid cell size for grouping points on `a`: points in the same or touching cells share a
+    /// patch, so separate patches are roughly more than this far apart.
+    pub merge_radius: f64,
+    /// Patches kept in the report (the closest ones); the total is still counted.
+    pub max_patches: usize,
+}
+
+/// Finds the separate near-miss patches between `a` and `b`: for each triangle of either mesh
+/// the closest point on the other mesh is taken when it is closer than `limit`, and those points
+/// are grouped into patches: points on `a` in the same or touching cells of a `merge_radius`
+/// grid share a patch. `skip` drops points on `a` (the first mesh) the caller does not
+/// want counted (for example inside an exempt region). One closest point per triangle means a
+/// coarse triangle running along a long gap yields one point, so patch sizes are approximate;
+/// the patch count and the closest point of each patch are what to rely on.
+pub fn near_miss_patches(
+    a: (&PolyMesh, Option<&PreparedMesh>),
+    b: (&PolyMesh, Option<&PreparedMesh>),
+    opts: &NearMissOptions,
+    skip: Option<&dyn Fn(Vec3) -> bool>,
+) -> NearMissReport {
+    let NearMissOptions { limit, merge_radius, max_patches } = *opts;
+    if !(limit > 0.0 && limit.is_finite()) {
+        return NearMissReport::default();
+    }
+    // Prepared parts bring their triangles and tree; otherwise build them here.
+    let own_a = a.1.is_none().then(|| PreparedMesh::new(a.0));
+    let own_b = b.1.is_none().then(|| PreparedMesh::new(b.0));
+    let (pa_, pb_) = (a.1.or(own_a.as_ref()).expect("prepared"), b.1.or(own_b.as_ref()).expect("prepared"));
+    let (tris_a, tris_b) = (&pa_.tris[..], &pb_.tris[..]);
+    let bvh_a = (tris_a.len() > 24).then(|| pa_.bvh());
+    let bvh_b = (tris_b.len() > 24).then(|| pb_.bvh());
+    let (bba, bbb) = (a.0.aabb(), b.0.aabb());
+    let l2 = limit * limit;
+
+    // (distance, point on a, point on b)
+    let mut cands: Vec<(f64, Vec3, Vec3)> = Vec::new();
+    let mut collect = |src: &[FastTri], dst: &[FastTri], dst_bvh: Option<&SpatialBvh>, dst_bb: &Aabb, swap: bool| {
+        for t in src {
+            if aabb_dist_sq(&t.aabb, dst_bb) >= l2 {
+                continue;
+            }
+            let mut best = (l2, Vec3::ZERO, Vec3::ZERO);
+            match dst_bvh {
+                Some(bvh) => {
+                    bvh.closest_to_tri(dst, t, &mut best);
+                }
+                None => {
+                    for u in dst {
+                        if aabb_dist_sq(&t.aabb, &u.aabb) >= best.0 {
+                            continue;
+                        }
+                        let c = tri_tri_closest(&t.v, &u.v);
+                        if c.0 < best.0 {
+                            best = c;
+                        }
+                    }
+                }
+            }
+            if best.0 < l2 {
+                let (pa, pb) = if swap { (best.2, best.1) } else { (best.1, best.2) };
+                if skip.is_none_or(|f| !f(pa)) {
+                    cands.push((best.0.sqrt(), pa, pb));
+                }
+            }
+        }
+    };
+    collect(tris_a, tris_b, bvh_b, &bbb, false);
+    collect(tris_b, tris_a, bvh_a, &bba, true);
+
+    // Group by occupied grid cells of side `merge_radius` on the points on `a`: candidates in
+    // the same or touching cells are one patch. Linear in the candidate count (a flush contact
+    // can give tens of thousands), and a continuous gap, or a flat face whose candidates sit at
+    // its corners, is one patch however large.
+    let cell = merge_radius.max(1e-9);
+    let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
+    let mut cell_id: std::collections::HashMap<(i64, i64, i64), u32> = std::collections::HashMap::new();
+    let mut cell_keys: Vec<(i64, i64, i64)> = Vec::new();
+    let cand_cell: Vec<u32> = cands
+        .iter()
+        .map(|c| {
+            let k = key(c.1);
+            *cell_id.entry(k).or_insert_with(|| {
+                cell_keys.push(k);
+                cell_keys.len() as u32 - 1
+            })
+        })
+        .collect();
+    let mut parent: Vec<u32> = (0..cell_keys.len() as u32).collect();
+    for (ci, &(kx, ky, kz)) in cell_keys.iter().enumerate() {
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(&cj) = cell_id.get(&(kx + dx, ky + dy, kz + dz)) {
+                        crate::invariants::dsu_union(&mut parent, ci as u32, cj);
+                    }
+                }
+            }
+        }
+    }
+    // root -> (closest candidate index, count, bbox of the points on `a`)
+    let mut groups: std::collections::HashMap<u32, (usize, usize, Aabb)> = std::collections::HashMap::new();
+    for (i, &ci) in cand_cell.iter().enumerate() {
+        let root = crate::invariants::dsu_find(&mut parent, ci);
+        let g = groups.entry(root).or_insert_with(|| (i, 0, Aabb::empty()));
+        if cands[i].0 < cands[g.0].0 {
+            g.0 = i;
+        }
+        g.1 += 1;
+        g.2.include(cands[i].1);
+    }
+    let mut patches: Vec<NearMissPatch> = groups
+        .into_values()
+        .map(|(best, count, bb)| NearMissPatch {
+            distance: cands[best].0,
+            closest_a: cands[best].1.to_array(),
+            closest_b: cands[best].2.to_array(),
+            tris: count,
+            extent_mm: (bb.max - bb.min).len(),
+        })
+        .collect();
+    // Closest first; ties by position so the order never depends on hashing.
+    patches.sort_by(|x, y| {
+        x.distance
+            .total_cmp(&y.distance)
+            .then_with(|| x.closest_a.partial_cmp(&y.closest_a).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    NearMissReport { total: patches.len(), patches: patches.into_iter().take(max_patches).collect() }
+}
+
 /// Closest surface pair found by `region_split_distance` on one side of the region.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SplitDistance {
@@ -558,13 +713,60 @@ pub struct RegionSplitReport {
     pub outside: Option<SplitDistance>,
 }
 
-/// Minimum surface distance from `a` to `b`, split by region. A triangle of `a` is inside when its
-/// centroid lies within `radius` of any of `points`; `b` is never split, so a coarse triangle of `b`
-/// running under the region still counts against the inside set.
+/// How a triangle of `a` is judged inside a region (points with a radius).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionRule {
+    /// Its centroid is in the region. Cheap, but a coarse triangle that reaches into the region
+    /// from outside is judged outside, and one that mostly lies in it can be judged outside too.
+    #[default]
+    Centroid,
+    /// Any corner is in the region: a triangle touching the region at all is inside. Lenient, so
+    /// an exemption can cover a little more than the region.
+    AnyVertex,
+    /// All three corners are in the region: only triangles wholly in it are inside. Strict, so
+    /// the normal limit applies to anything that sticks out.
+    AllVertices,
+    /// At least half of the triangle's area is in the region (estimated from 16 sample points).
+    /// Independent of how coarsely the surface is triangulated.
+    Coverage,
+}
+
+/// Samples of a triangle for the coverage rule: centroids of its 4x4 sub-triangles.
+fn coverage_samples(t: &[Vec3; 3]) -> [Vec3; 16] {
+    let n = 4.0;
+    let (e1, e2) = (t[1] - t[0], t[2] - t[0]);
+    let mut out = [t[0]; 16];
+    let mut k = 0;
+    for i in 0..4 {
+        for j in 0..(4 - i) {
+            let (u, w) = ((i as f64 + 1.0 / 3.0) / n, (j as f64 + 1.0 / 3.0) / n);
+            out[k] = t[0] + e1 * u + e2 * w;
+            k += 1;
+            if j < 3 - i {
+                let (u, w) = ((i as f64 + 2.0 / 3.0) / n, (j as f64 + 2.0 / 3.0) / n);
+                out[k] = t[0] + e1 * u + e2 * w;
+                k += 1;
+            }
+        }
+    }
+    debug_assert_eq!(k, 16);
+    out
+}
+
+/// Minimum surface distance from `a` to `b`, split by region. A triangle of `a` is inside the
+/// region (a `radius` ball around any of `points`) as `rule` says; `b` is never split, so a
+/// coarse triangle of `b` running under the region still counts against the inside set.
 ///
 /// Distance only: the halves of `a` are open surfaces, so this does no containment or penetration
 /// test. Take the intersecting verdict from `clearance` on the whole pair.
-pub fn region_split_distance(a: &PolyMesh, b: &PolyMesh, points: &[Vec3], radius: f64) -> RegionSplitReport {
+pub fn region_split_distance(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    points: &[Vec3],
+    radius: f64,
+    rule: RegionRule,
+) -> RegionSplitReport {
     let tris_a = mesh_tris(a);
     let tris_b = mesh_tris(b);
     // Hash grid with cell = radius: a point within `radius` sits in one of the 27 neighbouring cells.
@@ -596,9 +798,11 @@ pub fn region_split_distance(a: &PolyMesh, b: &PolyMesh, points: &[Vec3], radius
         }
         false
     };
-    let (inside, outside): (Vec<FastTri>, Vec<FastTri>) = tris_a.into_iter().partition(|t| {
-        let c = (t.v[0] + t.v[1] + t.v[2]) * (1.0 / 3.0);
-        in_region(c)
+    let (inside, outside): (Vec<FastTri>, Vec<FastTri>) = tris_a.into_iter().partition(|t| match rule {
+        RegionRule::Centroid => in_region((t.v[0] + t.v[1] + t.v[2]) * (1.0 / 3.0)),
+        RegionRule::AnyVertex => t.v.iter().any(|&p| in_region(p)),
+        RegionRule::AllVertices => t.v.iter().all(|&p| in_region(p)),
+        RegionRule::Coverage => coverage_samples(&t.v).iter().filter(|&&p| in_region(p)).count() >= 8,
     });
     let bbb = b.aabb();
     let bvh_b = if tris_b.len() > 24 {
@@ -1027,5 +1231,77 @@ mod prepared_tests {
             let flipped = report_json(&clearance(&other, &big));
             assert_eq!(flipped, report_json(&clearance_prepared(&other, Some(&po), &big, Some(&pb))), "flipped dx={dx}");
         }
+    }
+
+    #[test]
+    fn near_miss_patches_counts_separate_places_not_just_the_closest() {
+        use crate::primitives::make_box;
+        // A long plate with three blocks above it: two 0.3 mm and 0.5 mm from it, far apart,
+        // and one 5 mm away. A single closest-point report would show only the 0.3 mm one.
+        let mut plate = make_box(100.0, 20.0, 2.0, 1);
+        plate.translate(Vec3::new(50.0, 0.0, 0.0));
+        let mut blocks = PolyMesh::new();
+        for (x, gap) in [(10.0, 0.3), (50.0, 0.5), (90.0, 5.0)] {
+            let mut b = make_box(6.0, 6.0, 4.0, 2);
+            b.translate(Vec3::new(x, 0.0, 1.0 + gap + 2.0));
+            blocks.append_mesh(&b);
+        }
+        let opts = NearMissOptions { limit: 0.75, merge_radius: 8.0, max_patches: 10 };
+        let rep = near_miss_patches((&plate, None), (&blocks, None), &opts, None);
+        assert_eq!(rep.total, 2, "{rep:?}");
+        assert!((rep.patches[0].distance - 0.3).abs() < 1e-6);
+        assert!((rep.patches[1].distance - 0.5).abs() < 1e-6);
+        assert!(rep.patches[0].closest_a[0] < 20.0 && rep.patches[1].closest_a[0] > 40.0);
+        // Same answer with prepared parts and with the roles swapped (points stay on the first mesh).
+        let (pp, pbk) = (PreparedMesh::new(&plate), PreparedMesh::new(&blocks));
+        let prepared = near_miss_patches((&plate, Some(&pp)), (&blocks, Some(&pbk)), &opts, None);
+        assert_eq!(prepared.total, 2);
+        let swapped = near_miss_patches((&blocks, None), (&plate, None), &opts, None);
+        assert_eq!(swapped.total, 2);
+        // A skip filter drops points on the first mesh (e.g. an exempt region around x=10).
+        let skip = |p: Vec3| (p.x - 10.0).abs() < 5.0;
+        let skipped = near_miss_patches((&plate, None), (&blocks, None), &opts, Some(&skip));
+        assert_eq!(skipped.total, 1);
+        assert!((skipped.patches[0].distance - 0.5).abs() < 1e-6);
+        // The cap limits the list, not the count.
+        let capped = near_miss_patches((&plate, None), (&blocks, None), &NearMissOptions { max_patches: 1, ..opts }, None);
+        assert_eq!((capped.total, capped.patches.len()), (2, 1));
+        // Nothing under a tight limit.
+        let none = near_miss_patches((&plate, None), (&blocks, None), &NearMissOptions { limit: 0.1, ..opts }, None);
+        assert_eq!(none.total, 0);
+    }
+
+    #[test]
+    fn region_rules_judge_coarse_triangles_differently() {
+        use crate::primitives::make_box;
+        // One 40x40 plate: its top is two big triangles (a coarse triangulation).
+        let plate = make_box(40.0, 40.0, 2.0, 1);
+        let far = make_box(1.0, 1.0, 1.0, 2); // only here so `b` is not empty
+        let split = |pts: &[Vec3], r: f64, rule| {
+            let rep = region_split_distance(&plate, &far, pts, r, rule);
+            (rep.inside_tris, rep.outside_tris)
+        };
+        let total = split(&[Vec3::new(1e6, 0.0, 0.0)], 1.0, RegionRule::Centroid).1;
+        // A small region on the plate's corner touches big triangles without covering them.
+        let corner = [Vec3::new(20.0, 20.0, 1.0)];
+        assert_eq!(split(&corner, 3.0, RegionRule::Centroid).0, 0);
+        assert!(split(&corner, 3.0, RegionRule::AnyVertex).0 >= 1);
+        assert_eq!(split(&corner, 3.0, RegionRule::AllVertices).0, 0);
+        assert_eq!(split(&corner, 3.0, RegionRule::Coverage).0, 0);
+        // A region around the centre covers triangles whose centroids and corners disagree.
+        let centre = [Vec3::new(0.0, 0.0, 1.0)];
+        let big = 40.0;
+        assert_eq!(split(&centre, big, RegionRule::Coverage).0, total);
+        assert_eq!(split(&centre, big, RegionRule::AllVertices).0, total);
+        assert_eq!(split(&centre, 1.0, RegionRule::AnyVertex).0, 0);
+        // Counts always add up to every triangle.
+        for rule in [RegionRule::Centroid, RegionRule::AnyVertex, RegionRule::AllVertices, RegionRule::Coverage] {
+            let (i, o) = split(&corner, 10.0, rule);
+            assert_eq!(i + o, mesh_tris(&plate).len(), "{rule:?}");
+        }
+        // 16 samples all lie inside their triangle.
+        let t = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0), Vec3::new(0.0, 4.0, 0.0)];
+        let samples = coverage_samples(&t);
+        assert!(samples.iter().all(|p| p.x >= 0.0 && p.y >= 0.0 && p.x + p.y <= 4.0));
     }
 }
