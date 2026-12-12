@@ -123,7 +123,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `curves`: `bezier([...])`, `nurbs([...])`, `sweep(profile2d, path3d, scale_end=, twist=)`
   - `uv`: `smooth(angle=35)`, `flat()`, `unwrap()`, `decimate(ratio=)`
   - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`
-  - `field`: `fillet(r, mode=)`, `offset(d)`, `smooth_add(other, k)`, `smooth_cut(other, k)`, `lattice(cell, strut, shell=, kind=)`, `hull(...)` (distance-field ops; resolution-limited, `voxel=` sets the grid spacing)
+  - `field`: `fillet(r, mode=)`, `offset(d)`, `smooth_add(other, k)`, `smooth_cut(other, k)`, `lattice(cell, strut, shell=, kind=)`, `engrave(tool, depth)`, `emboss(tool, height)`, `hull(...)` (distance-field ops; resolution-limited, `voxel=` sets the grid spacing)
   - `scene`: multi-part `--scene` / `scene: true` exports across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
 
 ---

@@ -915,6 +915,22 @@ fn test_hull_offset_fillet_smooth_blend_and_lattice_ops() {
     assert!((m.aabb().size().x - 40.0).abs() < 1.0);
     assert!(inv.signed_volume < 0.5 * 64_000.0 && inv.signed_volume > 4_000.0, "{}", inv.signed_volume);
 
+    // engrave / emboss: text cut into, or raised from, a curved surface (no boolean involved).
+    let (s, _) = eval_strict(
+        "body = sphere(20, segs=48)\n\
+         word = text3d(\"EVE\", height=12, depth=60) | move(-14, -6, 0)\n\
+         cut_in = body | engrave(word, 1.2, 0.3)\n\
+         raised = body | emboss(word, 1.2, 0.3)\n",
+    );
+    let bv = MeshInvariants::compute(s.get_part("body").unwrap()).signed_volume;
+    for (name, sign) in [("cut_in", -1.0), ("raised", 1.0)] {
+        let part = s.get_part(name).unwrap();
+        let inv = MeshInvariants::compute(part);
+        assert!(inv.is_valid_solid(), "{name}: {inv:?}");
+        let delta = (inv.signed_volume - bv) * sign;
+        assert!(delta > 20.0 && delta < 400.0, "{name}: text changed the volume by {delta}");
+    }
+
     // Clear errors for bad requests.
     let mut sc = Scene::new();
     let e = eval_script(&mut sc, Dialect::Pipe, "m = box(10, 10, 10) | fillet(2, mode=\"sideways\")").unwrap_err();

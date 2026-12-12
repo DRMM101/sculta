@@ -546,6 +546,36 @@ pub fn smooth_blend(a: &PolyMesh, b: &PolyMesh, k: f64, cut: bool, voxel: f64, o
     extract(&fa, &grid, op_id, name).map(|m| finish(m, a)).map_err(|e| format!("{name}: {e}"))
 }
 
+/// Cuts (`raise = false`) or builds up (`raise = true`) only the part of `tool` that lies within
+/// `depth` of `a`'s surface: engraving or embossing text, a logo or a pattern onto a curved
+/// part. `tool` is usually a long prism (for example `text3d` with a large depth) that runs
+/// through the surface; the surface decides how far it goes. No boolean is involved, so
+/// coincident faces and grazing seams cannot break it.
+pub fn surface_feature(a: &PolyMesh, tool: &PolyMesh, depth: f64, raise: bool, voxel: f64, op_id: u32) -> Result<PolyMesh, String> {
+    let name = if raise { "emboss" } else { "engrave" };
+    if !(depth.is_finite() && depth > 0.0) {
+        return Err(format!("{name}: depth must be finite and > 0"));
+    }
+    let bb = a.aabb();
+    let (h, auto) = pick_voxel(&bb, voxel, depth, 0.2);
+    let band = depth + 3.0 * h;
+    let grid = Grid::covering(&bb, if raise { depth } else { 0.0 } + 3.0 * h, h, auto).map_err(|e| format!("{name}: {e}"))?;
+    let mut fa = mesh_field(&grid, a, band).map_err(|e| format!("{name}: {e}"))?;
+    let ft = mesh_field(&grid, tool, 2.5 * h).map_err(|e| format!("{name}: tool: {e}"))?;
+    let d = depth as f32;
+    for (x, &t) in fa.iter_mut().zip(&ft) {
+        let f = *x;
+        *x = if raise {
+            // a plus the part of the tool within `depth` outside the surface
+            f.min(t.max(f - d))
+        } else {
+            // a minus the part of the tool within `depth` under the surface
+            f.max((-t).min(f + d))
+        };
+    }
+    extract(&fa, &grid, op_id, name).map(|m| finish(m, a)).map_err(|e| format!("{name}: {e}"))
+}
+
 /// Pattern of a lattice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LatticeKind {
@@ -714,6 +744,30 @@ mod tests {
         let b = make_box(1000.0, 1000.0, 1000.0, 1);
         let e = offset_mesh(&b, 1.0, 0.5, 1).unwrap_err();
         assert!(e.contains("voxel="), "{e}");
+    }
+
+    #[test]
+    fn engrave_and_emboss_follow_a_curved_surface() {
+        // A long square prism (z 0 to 60) through the top of a sphere, 4 x 4 mm; it never reaches the south pole.
+        let s = make_sphere(20.0, 64, 32, 1);
+        let mut prism = make_box(4.0, 4.0, 60.0, 2);
+        prism.translate(Vec3::new(0.0, 0.0, 30.0));
+        let dug = surface_feature(&s, &prism, 1.5, false, 0.25, 3).unwrap();
+        let inv = MeshInvariants::compute(&dug);
+        assert!(inv.is_valid_solid(), "{inv:?}");
+        // Removed: a 4 x 4 pocket 1.5 deep (it follows the sphere, so a little less than 24).
+        let removed = vol(&s) - inv.signed_volume;
+        assert!(removed > 16.0 && removed < 40.0, "removed {removed}");
+        // The pocket floor sits 1.5 under the surface (the rim around it stays at the surface).
+        let floor = dug.verts.iter().filter(|v| v.x.abs() < 1.0 && v.y.abs() < 1.0).map(|v| v.z).fold(f64::MIN, f64::max);
+        assert!((floor - 18.5).abs() < 0.3, "pocket floor at {floor}");
+        let raised = surface_feature(&s, &prism, 1.5, true, 0.25, 4).unwrap();
+        let ri = MeshInvariants::compute(&raised);
+        assert!(ri.is_valid_solid(), "{ri:?}");
+        assert!((raised.aabb().max.z - 21.5).abs() < 0.3, "{}", raised.aabb().max.z);
+        assert!((raised.aabb().size().x - s.aabb().size().x).abs() < 0.1, "the sphere's outline is unchanged");
+        assert!(ri.signed_volume - vol(&s) > 16.0 && ri.signed_volume - vol(&s) < 45.0, "{}", ri.signed_volume - vol(&s));
+        assert!(surface_feature(&s, &prism, 0.0, false, 0.0, 1).is_err());
     }
 }
 

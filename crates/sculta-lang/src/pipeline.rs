@@ -537,6 +537,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "offset" => 2,
         "smooth_add" | "smooth_cut" | "fillet" => 3,
         "lattice" => 5,
+        "engrave" | "emboss" => 3,
         "flat" => 0,
         "pivot" => 1,
         "smooth" | "unwrap" | "uv" => 2,
@@ -583,7 +584,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
     "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
     "solidify", "deform", "unwrap", "uv", "vcolor", "bake_color", "remesh", "bisect", "pivot", "group",
-    "hull", "offset", "smooth_add", "smooth_cut", "fillet", "lattice",
+    "hull", "offset", "smooth_add", "smooth_cut", "fillet", "lattice", "engrave", "emboss",
 ];
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
@@ -739,6 +740,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "smooth_add" | "smooth_cut" => &["other", "k", "r", "radius", "voxel", "size"],
         "fillet" => &["r", "radius", "mode", "voxel", "size"],
         "lattice" => &["cell", "strut", "shell", "kind", "voxel", "size"],
+        "engrave" | "emboss" => &["tool", "other", "depth", "height", "voxel", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name"],
         _ => return None,
@@ -811,6 +813,8 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "smooth_cut"
             | "fillet"
             | "lattice"
+            | "engrave"
+            | "emboss"
     )
 }
 
@@ -2099,7 +2103,7 @@ impl<'a> Parser<'a> {
             | "mat" | "material" | "color"
             | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "vcolor" | "bake_color" | "remesh" | "bisect" | "pivot"
-            | "hull" | "offset" | "smooth_add" | "smooth_cut" | "fillet" | "lattice" => {
+            | "hull" | "offset" | "smooth_add" | "smooth_cut" | "fillet" | "lattice" | "engrave" | "emboss" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -3145,6 +3149,14 @@ impl<'a> Parser<'a> {
                 };
                 let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 sculta_core::sdf::fillet_mesh(&mesh, r, mode, voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "engrave" | "emboss" => {
+                let operand = pos.first().or_else(|| kw.get("tool")).or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing tool mesh (e.g. | {op_name}(text3d(\"EVE\", height=8, depth=60), 1))"))?.clone();
+                let tool = self.mesh_or_union(operand, &ctx)?;
+                let depth = kw.get("depth").or_else(|| kw.get("height")).or_else(|| pos.get(1))
+                    .ok_or(format!("{ctx}: missing depth"))?.as_num(&ctx)?;
+                let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                sculta_core::sdf::surface_feature(&mesh, &tool, depth, op_name == "emboss", voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "lattice" => {
                 let cell = kw.get("cell").or_else(|| pos.first()).ok_or(format!("{ctx}: missing cell size"))?.as_num(&ctx)?;
