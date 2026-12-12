@@ -35,7 +35,7 @@ Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional
 Use either the compiled native binary (`sculta`) or the cross-platform npm CLI (`npx -y sculta-3d`):
 ```bash
 sculta spec                                       # Print ~485-token core language reference
-sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene
+sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | field | scene
 sculta spec --gbnf                                # Print GBNF grammar for constrained decoding
 sculta lint --json script.sculta                   # Deterministic Layer A lint + contact graph
 
@@ -123,6 +123,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `curves`: `bezier([...])`, `nurbs([...])`, `sweep(profile2d, path3d, scale_end=, twist=)`
   - `uv`: `smooth(angle=35)`, `flat()`, `unwrap()`, `decimate(ratio=)`
   - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`
+  - `field`: `fillet(r, mode=)`, `offset(d)`, `smooth_add(other, k)`, `smooth_cut(other, k)`, `lattice(cell, strut, shell=, kind=)`, `hull(...)` (distance-field ops; resolution-limited, `voxel=` sets the grid spacing)
   - `scene`: multi-part `--scene` / `scene: true` exports across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
 
 ---

@@ -43,7 +43,7 @@ fn print_help() {
            sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--max-faces N] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] [--max-faces N] --out blueprint.svg [file|-]\n\
            sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
-           sculta spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
+           sculta spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|field|scene] [--gbnf]\n\
            sculta version | --version | -V\n\
            sculta --help\n\
          \n\
@@ -110,7 +110,7 @@ fn main() {
                     }
                     "--topic" | "-t" => {
                         if i + 1 >= args.len() {
-                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene)");
+                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|field|scene)");
                             process::exit(2);
                         }
                         topic = Some(args[i + 1].clone());

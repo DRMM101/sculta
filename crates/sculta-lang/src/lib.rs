@@ -228,7 +228,7 @@ add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
 mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst)"#;
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate,vcolor) remesh(remesh,bisect,load) field(fillet,offset,smooth_add,smooth_cut,lattice,hull) scene(group,inst)"#;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -242,6 +242,12 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "vcolor" | "bake_color" => Some("vcolor(color=(r,g,b), low=, high=, axis=z, sun=(x,y,z), shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)"),
         "decimate" | "lod" => Some("decimate(ratio=0.5, faces=)"),
         "remesh" => Some("remesh(voxel_size=0.0)"),
+        "hull" => Some("hull() or hull(other, ...) or hull([a, b, c])"),
+        "offset" => Some("offset(d, voxel=0) (d > 0 grows, d < 0 shrinks)"),
+        "smooth_add" => Some("smooth_add(other, k, voxel=0)"),
+        "smooth_cut" => Some("smooth_cut(other, k, voxel=0)"),
+        "fillet" => Some("fillet(r, mode=\"all\"|\"concave\"|\"convex\", voxel=0)"),
+        "lattice" => Some("lattice(cell, strut, shell=0, kind=\"cubic\"|\"gyroid\", voxel=0)"),
         "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),
         "load_scene" => Some("load_scene(\"path.glb\", yup=)"),
         "load_solid" => Some("load_solid(\"path.glb\", yup=)"),
@@ -284,6 +290,15 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `load(\"path.glb|obj|stl\")` — import external 3D asset (or uploaded key in sculta-server)\n\
              - `features(part)` — compile & cache compact CAD facts (planes, bores/bosses, symmetry, wall thickness)"
         ),
+        "field" | "fillet" | "sdf" | "offset" | "lattice" | "hull" => Ok(
+            "Sculta-Pipe // Fillets, Blends, Offsets, Lattices & Hulls (distance-field ops):\n\
+             - `fillet(r, mode=\"all\"|\"concave\"|\"convex\", voxel=0)` — round the shape with radius r: `concave` fills inside corners with a quarter-round (joins, grooves), `convex` rounds outside edges and corners, `all` does both; features smaller than r on the rounded side are removed\n\
+             - `offset(d, voxel=0)` — grow (d > 0) or shrink (d < 0) the solid by d, rounding outside corners\n\
+             - `smooth_add(other, k, voxel=0)` / `smooth_cut(other, k, voxel=0)` — union / subtraction with a blend of radius ~k where the surfaces meet (organic joins, rounded pockets)\n\
+             - `lattice(cell, strut, shell=0, kind=\"cubic\"|\"gyroid\", voxel=0)` — replace the inside with a lattice of strut thickness `strut` per `cell`, keeping an unbroken skin `shell` thick (0 = cut open at the surface)\n\
+             - `hull()`, `hull(other, ...)`, `hull([a, b, c])` — convex hull of the meshes' points (capsules, tapered blocks); flat input is an error\n\
+             - `voxel` is the grid spacing in model units (0 = automatic: about 1/7 of r, d, strut or k, never finer than 1/220 of the longest side). Results are resolution-limited: use r, k and strut of at least ~2 voxels, and pass a smaller `voxel` for finer detail. An oversized grid errors with the voxel size to use. The result is a new closed mesh (faces lose their original tags)."
+        ),
         "scene" => Ok(
             "Sculta-Pipe // Multi-Object Scene Graph, Hierarchy & Instancing:\n\
              - `part = expr | group(\"pavilion/drum\")` or `group(\"pavilion/drum\", [\"a\", \"b\"])` — build nested glTF parent/child node hierarchies with zero booleans.\n\
@@ -293,7 +308,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - Pass `scene: true` to MCP `export` (or `--scene` in `sculta eval` / `sculta render` / `sculta draw`) to export ALL named parts & instances together (`.glb`/`.blend` hierarchy, `.obj` `o <name>` groups, multi-`<object>` `.3mf`, multi-solid `.step`, combined `.stl`, and full-scene `.png`/`.svg` previews). Without `--scene`, only the last-modified part exports.\n\
              - Prefix temporary/helper meshes with `_` (e.g. `_bar = ...`) so they stay local and do not appear in `scene.parts` or `scene: true` exports; remove an existing named part or instance set with `del(\"name\")`."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene)")),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, field, scene)")),
     }
 }
 

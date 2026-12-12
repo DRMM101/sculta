@@ -866,11 +866,65 @@ fn test_compound_tool_with_many_separate_posts_unions_cleanly() {
     let inv = MeshInvariants::compute(m);
     assert!(inv.is_valid_solid(), "{inv:?}");
     assert!(!has_self_intersections(m));
-    assert_eq!((inv.genus as usize, inv.components as usize), (0, 1));
+    assert_eq!((inv.genus as usize, inv.components), (0, 1));
     // Each post (z 1.5 to 11.5) stands on the plate's top face, touching it flush.
     let a32 = 0.5 * 32.0 * 4.0 * (std::f64::consts::TAU / 32.0).sin();
     let expect = 200.0 * 200.0 * 3.0 + 150.0 * a32 * 10.0;
     assert!((inv.signed_volume - expect).abs() < 1e-6 * expect, "{} vs {expect}", inv.signed_volume);
+}
+
+#[test]
+fn test_hull_offset_fillet_smooth_blend_and_lattice_ops() {
+    // hull: a capsule from two spheres, as a list and as a pipe argument.
+    let (s, _) = eval_strict("m = hull([sphere(5), sphere(5) | move(30, 0, 0)])\nn = sphere(5) | hull(sphere(5) | move(30, 0, 0))\n");
+    for name in ["m", "n"] {
+        let part = s.get_part(name).unwrap();
+        let inv = MeshInvariants::compute(part);
+        assert!(inv.is_valid_solid(), "{name}: {inv:?}");
+        assert!((part.aabb().size().x - 40.0).abs() < 1e-6, "{name}");
+        assert!(inv.signed_volume > 2.0 * 4.0 / 3.0 * std::f64::consts::PI * 125.0 * 0.9 + 1500.0, "{name}: {}", inv.signed_volume);
+    }
+
+    // offset: grows and shrinks a box; rounded outside corners.
+    let (s, _) = eval_strict("g = box(20, 20, 20) | offset(2, 0.25)\nk = box(20, 20, 20) | offset(-2, 0.25)\n");
+    assert!((s.get_part("g").unwrap().aabb().size().x - 24.0).abs() < 0.1);
+    assert!((s.get_part("k").unwrap().aabb().size().x - 16.0).abs() < 0.1);
+    assert!(MeshInvariants::compute(s.get_part("g").unwrap()).is_valid_solid());
+
+    // fillet concave: a post on a plate gains a quarter-round where it meets the plate.
+    let (s, _) = eval_strict("base = box(40, 40, 4)\npost = cyl(5, 20, z0=2)\njoined = base | add(post)\nm = joined | fillet(3, mode=\"concave\", voxel=0.3)\n");
+    let (j, m) = (s.get_part("joined").unwrap(), s.get_part("m").unwrap());
+    let (jv, mv) = (MeshInvariants::compute(j).signed_volume, MeshInvariants::compute(m));
+    assert!(mv.is_valid_solid(), "{mv:?}");
+    // Added ring: 2 pi (r + ~0.2 r) * (1 - pi/4) r^2 is about 2 pi * 6 * 1.93 = 72, allow a wide band.
+    assert!(mv.signed_volume > jv + 30.0 && mv.signed_volume < jv + 130.0, "{} vs {jv}", mv.signed_volume);
+    assert!((m.aabb().size().z - j.aabb().size().z).abs() < 0.4, "outline height unchanged");
+
+    // smooth_add: more material than the sharp union; smooth_cut leaves a rounded pocket.
+    let (s, _) = eval_strict("a = sphere(10)\nb = sphere(8) | move(12, 0, 0)\nsharp = a | add(b)\nm = a | smooth_add(b, 4)\np = box(30, 30, 10) | smooth_cut(sphere(8) | move(0, 0, 5), 3)\n");
+    let v = |n: &str| MeshInvariants::compute(s.get_part(n).unwrap());
+    assert!(v("m").is_valid_solid() && v("p").is_valid_solid());
+    assert!(v("m").signed_volume > v("sharp").signed_volume);
+    assert!(v("p").signed_volume < 9000.0 && v("p").signed_volume > 5000.0, "{}", v("p").signed_volume);
+
+    // lattice: struts with a skin keep the outline and lose most of the volume.
+    let (s, _) = eval_strict("m = box(40, 40, 40) | lattice(10, 2, shell=1.5)\n");
+    let m = s.get_part("m").unwrap();
+    let inv = MeshInvariants::compute(m);
+    assert!(inv.is_valid_solid(), "{inv:?}");
+    assert!((m.aabb().size().x - 40.0).abs() < 1.0);
+    assert!(inv.signed_volume < 0.5 * 64_000.0 && inv.signed_volume > 4_000.0, "{}", inv.signed_volume);
+
+    // Clear errors for bad requests.
+    let mut sc = Scene::new();
+    let e = eval_script(&mut sc, Dialect::Pipe, "m = box(10, 10, 10) | fillet(2, mode=\"sideways\")").unwrap_err();
+    assert!(e.contains("unknown fillet mode"), "{e}");
+    let e = eval_script(&mut sc, Dialect::Pipe, "m = box(10, 10, 10) | hull(5)").unwrap_err();
+    assert!(e.contains("mesh"), "{e}");
+    let e = eval_script(&mut sc, Dialect::Pipe, "m = box(10, 10, 10) | lattice(2, 3)").unwrap_err();
+    assert!(e.contains("strut must be smaller"), "{e}");
+    let e = eval_script(&mut sc, Dialect::Pipe, "m = box(10, 10, 10) | offset(-6)").unwrap_err();
+    assert!(e.contains("empty") || e.contains("vanish"), "{e}");
 }
 
 #[test]

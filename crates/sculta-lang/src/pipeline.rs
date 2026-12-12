@@ -533,6 +533,10 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "mirror" => 2,
         "pattern_linear" | "array" | "pattern_radial" | "radial" => 3,
         "decimate" | "lod" | "remesh" | "group" => 1,
+        "hull" => 64,
+        "offset" => 2,
+        "smooth_add" | "smooth_cut" | "fillet" => 3,
+        "lattice" => 5,
         "flat" => 0,
         "pivot" => 1,
         "smooth" | "unwrap" | "uv" => 2,
@@ -579,6 +583,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
     "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
     "solidify", "deform", "unwrap", "uv", "vcolor", "bake_color", "remesh", "bisect", "pivot", "group",
+    "hull", "offset", "smooth_add", "smooth_cut", "fillet", "lattice",
 ];
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
@@ -729,6 +734,11 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "unwrap" | "uv" => &["angle", "margin"],
         "vcolor" | "bake_color" => &["color", "low", "high", "axis", "sun", "shadow", "ambient", "steps", "ao", "faces", "multiply"],
         "remesh" => &["voxel_size", "size"],
+        "hull" => &["other"],
+        "offset" => &["d", "distance", "voxel", "size"],
+        "smooth_add" | "smooth_cut" => &["other", "k", "r", "radius", "voxel", "size"],
+        "fillet" => &["r", "radius", "mode", "voxel", "size"],
+        "lattice" => &["cell", "strut", "shell", "kind", "voxel", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name"],
         _ => return None,
@@ -795,6 +805,12 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "uv"
             | "remesh"
             | "bisect"
+            | "hull"
+            | "offset"
+            | "smooth_add"
+            | "smooth_cut"
+            | "fillet"
+            | "lattice"
     )
 }
 
@@ -2082,7 +2098,8 @@ impl<'a> Parser<'a> {
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
             | "mat" | "material" | "color"
             | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
-            | "unwrap" | "uv" | "vcolor" | "bake_color" | "remesh" | "bisect" | "pivot" => {
+            | "unwrap" | "uv" | "vcolor" | "bake_color" | "remesh" | "bisect" | "pivot"
+            | "hull" | "offset" | "smooth_add" | "smooth_cut" | "fillet" | "lattice" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -3087,6 +3104,58 @@ impl<'a> Parser<'a> {
                 let offset = kw.get("offset").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let clear_inner = kw.get("clear_inner").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 sculta_core::remesh::bisect_mesh(&mesh, n, offset, clear_inner, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "hull" => {
+                // Smallest convex solid holding the piped mesh and every mesh (or list) given.
+                let mut pts: Vec<Vec3> = mesh.verts.clone();
+                for v in pos.iter().chain(kw.get("other")) {
+                    match v {
+                        Val::List(items) => {
+                            for m in mesh_list(items.clone(), &ctx)? {
+                                pts.extend(m.verts);
+                            }
+                        }
+                        other => pts.extend(other.as_mesh(&ctx)?.verts),
+                    }
+                }
+                let mut out = sculta_core::hull::convex_hull(&pts, op_id).map_err(|e| format!("{ctx}: {e}"))?;
+                out.materials = mesh.materials.clone();
+                Ok(out)
+            }
+            "offset" => {
+                let d = kw.get("d").or_else(|| kw.get("distance")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing distance (e.g. | offset(2) grows by 2, | offset(-1) shrinks)"))?.as_num(&ctx)?;
+                let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                sculta_core::sdf::offset_mesh(&mesh, d, voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "smooth_add" | "smooth_cut" => {
+                let operand = pos.first().or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing second mesh"))?.clone();
+                let other = self.mesh_or_union(operand, &ctx)?;
+                let k = kw.get("k").or_else(|| kw.get("r")).or_else(|| kw.get("radius")).or_else(|| pos.get(1))
+                    .ok_or(format!("{ctx}: missing blend radius (e.g. | {op_name}(other, 3))"))?.as_num(&ctx)?;
+                let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                sculta_core::sdf::smooth_blend(&mesh, &other, k, op_name == "smooth_cut", voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "fillet" => {
+                let r = kw.get("r").or_else(|| kw.get("radius")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing radius (e.g. | fillet(2, mode=\"concave\"))"))?.as_num(&ctx)?;
+                let mode = match kw.get("mode").or_else(|| pos.get(1)) {
+                    Some(v) => sculta_core::sdf::FilletMode::parse(v.as_str(&ctx)?).map_err(|e| format!("{ctx}: {e}"))?,
+                    None => sculta_core::sdf::FilletMode::All,
+                };
+                let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                sculta_core::sdf::fillet_mesh(&mesh, r, mode, voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "lattice" => {
+                let cell = kw.get("cell").or_else(|| pos.first()).ok_or(format!("{ctx}: missing cell size"))?.as_num(&ctx)?;
+                let strut = kw.get("strut").or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing strut thickness"))?.as_num(&ctx)?;
+                let shell = kw.get("shell").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let kind = match kw.get("kind").or_else(|| pos.get(3)) {
+                    Some(v) => sculta_core::sdf::LatticeKind::parse(v.as_str(&ctx)?).map_err(|e| format!("{ctx}: {e}"))?,
+                    None => sculta_core::sdf::LatticeKind::Cubic,
+                };
+                let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(4)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                sculta_core::sdf::lattice_mesh(&mesh, cell, strut, shell, kind, voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "group" => {
                 let path = kw.get("path").or_else(|| kw.get("name")).or_else(|| pos.first())
