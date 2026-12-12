@@ -117,6 +117,10 @@ pub(crate) fn repair_voxel_mask(inside: &mut [bool], nx: usize, ny: usize, nz: u
     }
 }
 
+/// Largest remesh grid, in nodes. Per node the remesher holds a flag, a cell-vertex index and its
+/// share of the scanline tables, so this keeps a remesh to a few GiB.
+const REMESH_MAX_NODES: f64 = 24_000_000.0;
+
 /// Fast exact X-scanline Jordan-curve ray-triangle parity voxelizer + Surface Nets dual contourer.
 /// Computes exact triangle crossings per `(y, z)` scanline in O(T * tri_bbox_yz + N^3) — 20x-100x faster
 /// than brute-force O(N^3 * T) winding numbers while staying 100% watertight and deterministic!
@@ -128,9 +132,12 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     let sz = bb.size();
     let diag = sz.len().max(1e-4);
     let mut h = if voxel_size.is_finite() && voxel_size > 1e-5 { voxel_size } else { diag / 28.0 };
-    let max_axis = sz.x.max(sz.y).max(sz.z);
-    if max_axis / h > 128.0 {
-        h = max_axis / 128.0;
+    // Grid budget: the voxel size grows until the whole grid (with its padding) fits
+    // `REMESH_MAX_NODES`. This replaces a fixed 128-per-axis limit, which made an elongated part
+    // (a long muscle or bone) far coarser than the memory allowed.
+    let nodes = |h: f64| (sz.x / h + 6.0) * (sz.y / h + 6.0) * (sz.z / h + 6.0);
+    while nodes(h) > REMESH_MAX_NODES {
+        h *= 1.05;
     }
     let max_h = diag * 2.0;
     if !h.is_finite() || h > max_h {
@@ -859,4 +866,23 @@ pub fn bisect_mesh(
     cutter.ensure_outward_winding();
 
     boolean_op(mesh, &cutter, BoolOp::Difference, Some("bisect"), op_id)
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+    use crate::primitives::make_box;
+
+    #[test]
+    fn long_thin_part_keeps_the_requested_voxel_size() {
+        // 400 x 10 x 10 at voxel 1: the old per-axis cap of 128 forced about 3.1 mm voxels, which
+        // left the 10 mm cross-section only ~3 voxels across. The grid budget allows what was asked.
+        let b = make_box(400.0, 10.0, 10.0, 1);
+        let r = remesh_voxel(&b, 1.0, 2).unwrap();
+        let inv = MeshInvariants::compute(&r);
+        assert!(inv.is_valid_solid(), "{inv:?}");
+        assert!(r.faces.len() > 4_000, "{} faces: grid was coarser than asked", r.faces.len());
+        let size = r.aabb().size();
+        assert!((size.y - 10.0).abs() < 1.2 && (size.z - 10.0).abs() < 1.2, "{size:?}");
+    }
 }

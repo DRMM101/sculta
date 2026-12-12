@@ -128,20 +128,31 @@ fn point_tri_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
     (p - (a + ab * v + ac * w)).len_sq()
 }
 
+/// A sampled field and, for nodes within the band, the face of the source mesh nearest to them
+/// (`NO_FACE` elsewhere), used to carry tags and materials onto the extracted surface.
+struct Field {
+    f: Vec<f32>,
+    face: Vec<u32>,
+}
+
+const NO_FACE: u32 = u32::MAX;
+
 /// Signed distance to `mesh` at every grid node, clamped to `[-band, band]` (negative inside).
 /// Distances are exact within the band; the sign comes from ray parity along x, so the mesh
 /// should be a closed solid.
-fn mesh_field(grid: &Grid, mesh: &PolyMesh, band: f64) -> Result<Vec<f32>, String> {
+fn mesh_field(grid: &Grid, mesh: &PolyMesh, band: f64) -> Result<Field, String> {
     if mesh.faces.is_empty() {
         return Err("empty mesh".into());
     }
     let [nx, ny, nz] = grid.n;
     let h = grid.h;
-    let tris: Vec<[Vec3; 3]> = (0..mesh.faces.len())
+    // Triangles with the face they came from.
+    let tri_faces: Vec<([Vec3; 3], u32)> = (0..mesh.faces.len())
         .flat_map(|fi| mesh.triangulate_face(fi).into_iter().map(move |t| (fi, t)))
         .filter(|&(_, [a, b, c])| a < mesh.verts.len() && b < mesh.verts.len() && c < mesh.verts.len())
-        .map(|(_, [a, b, c])| [mesh.verts[a], mesh.verts[b], mesh.verts[c]])
+        .map(|(fi, [a, b, c])| ([mesh.verts[a], mesh.verts[b], mesh.verts[c]], fi as u32))
         .collect();
+    let tris: Vec<[Vec3; 3]> = tri_faces.iter().map(|t| t.0).collect();
 
     // Inside/outside: parity of triangle crossings along each x-line. The sample lines are nudged
     // by a tiny irrational offset so none runs exactly along a vertex or edge.
@@ -197,16 +208,17 @@ fn mesh_field(grid: &Grid, mesh: &PolyMesh, band: f64) -> Result<Vec<f32>, Strin
     // so no node is written twice and the result does not depend on the thread count.
     let band2 = band * band;
     let mut dist2 = vec![f32::MAX; grid.len()];
+    let mut face_of = vec![NO_FACE; grid.len()];
     let threads = thread_count().min(nz).max(1);
     let per = nz.div_ceil(threads);
     let layer = nx * ny;
     std::thread::scope(|sc| {
-        for (k, slab) in dist2.chunks_mut(per * layer).enumerate() {
-            let tris = &tris;
+        for (k, (slab, face_slab)) in dist2.chunks_mut(per * layer).zip(face_of.chunks_mut(per * layer)).enumerate() {
+            let tris = &tri_faces;
             sc.spawn(move || {
                 let z_lo = k * per;
                 let z_hi = z_lo + slab.len() / layer;
-                for t in tris {
+                for &(ref t, face) in tris {
                     let lo = t[0].min(t[1]).min(t[2]) - Vec3::splat(band);
                     let hi = t[0].max(t[1]).max(t[2]) + Vec3::splat(band);
                     let rng = |l: f64, u: f64, o: f64, n: usize| {
@@ -230,6 +242,7 @@ fn mesh_field(grid: &Grid, mesh: &PolyMesh, band: f64) -> Result<Vec<f32>, Strin
                                     let cell = &mut slab[row + x];
                                     if (d2 as f32) < *cell {
                                         *cell = d2 as f32;
+                                        face_slab[row + x] = face;
                                     }
                                 }
                             }
@@ -241,7 +254,7 @@ fn mesh_field(grid: &Grid, mesh: &PolyMesh, band: f64) -> Result<Vec<f32>, Strin
     });
 
     let bandf = band as f32;
-    Ok(dist2
+    let f = dist2
         .into_iter()
         .zip(inside)
         .map(|(d2, ins)| {
@@ -252,7 +265,8 @@ fn mesh_field(grid: &Grid, mesh: &PolyMesh, band: f64) -> Result<Vec<f32>, Strin
                 d
             }
         })
-        .collect())
+        .collect();
+    Ok(Field { f, face: face_of })
 }
 
 /// Re-computes true signed distances (to `band`) from the zero level set of `f`, which may have
@@ -342,8 +356,88 @@ fn redistance(f: &mut [f32], grid: &Grid, band: f64) {
     }
 }
 
-/// Closed, manifold triangle-free quad mesh of the zero level set of `f` (negative = inside).
-fn extract(f: &[f32], grid: &Grid, op_id: u32, tag: &str) -> Result<PolyMesh, String> {
+/// Where a field's surface came from, so extracted faces can take over tags and materials:
+/// per grid node the nearest source face (`NO_FACE` if none within the band), and the mesh
+/// those indices point into.
+#[derive(Clone, Copy)]
+struct Provenance<'a> {
+    face: &'a [u32],
+    mesh: &'a PolyMesh,
+}
+
+/// Gradient of the trilinear interpolant of the 8 corner values `c` (bit order x, y, z) at the
+/// local position `(u, v, w)` in the cell. Uses only this cell's nodes, so near a crease it does
+/// not blend in the far side the way a wider stencil does.
+fn cell_gradient(c: &[f64; 8], u: f64, v: f64, w: f64, h: f64) -> Vec3 {
+    let l = |a: f64| 1.0 - a;
+    let gx = (l(v) * l(w)) * (c[1] - c[0]) + (v * l(w)) * (c[3] - c[2]) + (l(v) * w) * (c[5] - c[4]) + (v * w) * (c[7] - c[6]);
+    let gy = (l(u) * l(w)) * (c[2] - c[0]) + (u * l(w)) * (c[3] - c[1]) + (l(u) * w) * (c[6] - c[4]) + (u * w) * (c[7] - c[5]);
+    let gz = (l(u) * l(v)) * (c[4] - c[0]) + (u * l(v)) * (c[5] - c[1]) + (l(u) * v) * (c[6] - c[2]) + (u * v) * (c[7] - c[3]);
+    Vec3::new(gx, gy, gz) * (1.0 / h)
+}
+
+/// Point of a cell that best fits the tangent planes at its edge crossings (a regularized
+/// least-squares fit, as in dual contouring), kept inside the cell. Falls back to the mass
+/// point of the crossings when the planes do not pin it down.
+fn qef_vertex(mass: Vec3, hits: &[(Vec3, Vec3)], cell_lo: Vec3, h: f64) -> Vec3 {
+    let mut a = [[0.0f64; 3]; 3];
+    let mut b = Vec3::ZERO;
+    let mut used = 0;
+    for &(p, n) in hits {
+        let len = n.len();
+        if len < 1e-9 {
+            continue;
+        }
+        let n = n * (1.0 / len);
+        let nd = [n.x, n.y, n.z];
+        for (i, row) in a.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell += nd[i] * nd[j];
+            }
+        }
+        b += n * n.dot(p - mass);
+        used += 1;
+    }
+    if used < 2 {
+        return mass;
+    }
+    // Tikhonov term toward the mass point: directions the planes leave free stay put.
+    let mu = 0.02;
+    for (i, row) in a.iter_mut().enumerate() {
+        row[i] += mu;
+    }
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if det.abs() < 1e-12 {
+        return mass;
+    }
+    let inv = 1.0 / det;
+    let c = |r0: usize, r1: usize, c0: usize, c1: usize| a[r0][c0] * a[r1][c1] - a[r0][c1] * a[r1][c0];
+    let ai = [
+        [c(1, 2, 1, 2) * inv, -c(0, 2, 1, 2) * inv, c(0, 1, 1, 2) * inv],
+        [-c(1, 2, 0, 2) * inv, c(0, 2, 0, 2) * inv, -c(0, 1, 0, 2) * inv],
+        [c(1, 2, 0, 1) * inv, -c(0, 2, 0, 1) * inv, c(0, 1, 0, 1) * inv],
+    ];
+    let bd = [b.x, b.y, b.z];
+    let y = Vec3::new(
+        ai[0][0] * bd[0] + ai[0][1] * bd[1] + ai[0][2] * bd[2],
+        ai[1][0] * bd[0] + ai[1][1] * bd[1] + ai[1][2] * bd[2],
+        ai[2][0] * bd[0] + ai[2][1] * bd[1] + ai[2][2] * bd[2],
+    );
+    let p = mass + y;
+    Vec3::new(
+        p.x.clamp(cell_lo.x, cell_lo.x + h),
+        p.y.clamp(cell_lo.y, cell_lo.y + h),
+        p.z.clamp(cell_lo.z, cell_lo.z + h),
+    )
+}
+
+/// Closed, manifold quad mesh of the zero level set of `f` (negative = inside). With `sharp`,
+/// cell vertices are fitted to the surface's tangent planes so creases and corners of the field
+/// stay crisp instead of being rounded by half a voxel; the connectivity (and so the
+/// manifoldness) is the same either way. Faces take the tags and material of the nearest face
+/// of `src` when it is given.
+fn extract(f: &[f32], grid: &Grid, op_id: u32, tag: &str, src: Option<Provenance>, sharp: bool) -> Result<PolyMesh, String> {
     let [nx, ny, nz] = grid.n;
     let at = |x: usize, y: usize, z: usize| (z * ny + y) * nx + x;
     let mut inside: Vec<bool> = f.iter().map(|&v| v < 0.0).collect();
@@ -366,6 +460,7 @@ fn extract(f: &[f32], grid: &Grid, op_id: u32, tag: &str) -> Result<PolyMesh, St
     ];
     let mut out = PolyMesh::new();
     let mut cell_vert = vec![u32::MAX; grid.len()];
+    let mut hits: Vec<(Vec3, Vec3)> = Vec::with_capacity(12);
     for z in 0..nz - 1 {
         for y in 0..ny - 1 {
             for x in 0..nx - 1 {
@@ -383,7 +478,9 @@ fn extract(f: &[f32], grid: &Grid, op_id: u32, tag: &str) -> Result<PolyMesh, St
                     continue;
                 }
                 let mut sum = Vec3::ZERO;
-                let mut cnt = 0usize;
+                hits.clear();
+                let corner_f: [f64; 8] = std::array::from_fn(|k| f[at(cn[k].0, cn[k].1, cn[k].2)] as f64);
+                let cell_lo = grid.point(x, y, z);
                 for &(a, b) in &CUBE_EDGES {
                     if ((mask >> a) & 1) == ((mask >> b) & 1) {
                         continue;
@@ -393,12 +490,20 @@ fn extract(f: &[f32], grid: &Grid, op_id: u32, tag: &str) -> Result<PolyMesh, St
                     // Where the field crosses zero between the two nodes (a node exactly on zero counts
                     // as outside); midpoint when the mask repair flipped a node so the field
                     // no longer brackets zero.
-                    let t = if (fa < 0.0) != (fb < 0.0) { (fa / (fa - fb)).clamp(0.02, 0.98) } else { 0.5 };
-                    sum += pa.lerp(pb, t);
-                    cnt += 1;
+                    let real = (fa < 0.0) != (fb < 0.0);
+                    let t = if real { (fa / (fa - fb)).clamp(0.02, 0.98) } else { 0.5 };
+                    let p = pa.lerp(pb, t);
+                    sum += p;
+                    if sharp && real {
+                        let local = (p - cell_lo) * (1.0 / grid.h);
+                        hits.push((p, cell_gradient(&corner_f, local.x, local.y, local.z, grid.h)));
+                    }
                 }
+                let cnt = CUBE_EDGES.iter().filter(|&&(a, b)| ((mask >> a) & 1) != ((mask >> b) & 1)).count();
                 if cnt > 0 {
-                    cell_vert[at(x, y, z)] = out.add_vert(sum / cnt as f64) as u32;
+                    let mass = sum / cnt as f64;
+                    let v = if sharp { qef_vertex(mass, &hits, grid.point(x, y, z), grid.h) } else { mass };
+                    cell_vert[at(x, y, z)] = out.add_vert(v) as u32;
                 }
             }
         }
@@ -406,25 +511,40 @@ fn extract(f: &[f32], grid: &Grid, op_id: u32, tag: &str) -> Result<PolyMesh, St
     for z in 1..nz - 1 {
         for y in 1..ny - 1 {
             for x in 1..nx - 1 {
-                let s0 = inside[at(x, y, z)];
-                let quad = |out: &mut PolyMesh, v: [u32; 4], flip: bool| {
+                let i = at(x, y, z);
+                let s0 = inside[i];
+                // One quad across the edge from node `i` to node `j`.
+                let quad = |out: &mut PolyMesh, v: [u32; 4], j: usize| {
                     if v.iter().all(|&k| k != u32::MAX) {
-                        let q = if flip {
+                        let q = if s0 {
                             smallvec![v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize]
                         } else {
                             smallvec![v[0] as usize, v[3] as usize, v[2] as usize, v[1] as usize]
                         };
-                        out.add_face(q, op_id, Some(tag));
+                        let fi = out.add_face(q, op_id, Some(tag));
+                        if let Some(pv) = src {
+                            // The node nearer the surface says which source face this came from.
+                            let (a, b) = (pv.face[i], pv.face[j]);
+                            let pick = if a != NO_FACE && (b == NO_FACE || f[i].abs() <= f[j].abs()) { a } else { b };
+                            if pick != NO_FACE {
+                                let sf = &pv.mesh.faces[pick as usize];
+                                let nf = &mut out.faces[fi];
+                                for t in &sf.tags {
+                                    nf.add_tag(t.clone());
+                                }
+                                nf.mat_id = sf.mat_id;
+                            }
+                        }
                     }
                 };
                 if s0 != inside[at(x + 1, y, z)] {
-                    quad(&mut out, [cell_vert[at(x, y - 1, z - 1)], cell_vert[at(x, y, z - 1)], cell_vert[at(x, y, z)], cell_vert[at(x, y - 1, z)]], s0);
+                    quad(&mut out, [cell_vert[at(x, y - 1, z - 1)], cell_vert[at(x, y, z - 1)], cell_vert[at(x, y, z)], cell_vert[at(x, y - 1, z)]], at(x + 1, y, z));
                 }
                 if s0 != inside[at(x, y + 1, z)] {
-                    quad(&mut out, [cell_vert[at(x - 1, y, z - 1)], cell_vert[at(x - 1, y, z)], cell_vert[at(x, y, z)], cell_vert[at(x, y, z - 1)]], s0);
+                    quad(&mut out, [cell_vert[at(x - 1, y, z - 1)], cell_vert[at(x - 1, y, z)], cell_vert[at(x, y, z)], cell_vert[at(x, y, z - 1)]], at(x, y + 1, z));
                 }
                 if s0 != inside[at(x, y, z + 1)] {
-                    quad(&mut out, [cell_vert[at(x - 1, y - 1, z)], cell_vert[at(x, y - 1, z)], cell_vert[at(x, y, z)], cell_vert[at(x - 1, y, z)]], s0);
+                    quad(&mut out, [cell_vert[at(x - 1, y - 1, z)], cell_vert[at(x, y - 1, z)], cell_vert[at(x, y, z)], cell_vert[at(x - 1, y, z)]], at(x, y, z + 1));
                 }
             }
         }
@@ -433,6 +553,21 @@ fn extract(f: &[f32], grid: &Grid, op_id: u32, tag: &str) -> Result<PolyMesh, St
         return Err("the result is empty (the shape vanished, or the voxel size is too coarse)".into());
     }
     Ok(out)
+}
+
+/// Extracts the surface with sharp-feature fitting, falling back to the plain (rounder) placement
+/// if the fitted mesh folds into itself or is not a valid solid. `from` supplies tags, materials
+/// and part settings.
+fn extract_checked(f: &[f32], grid: &Grid, op_id: u32, tag: &str, from: &PolyMesh, face: &[u32], sharp: bool) -> Result<PolyMesh, String> {
+    let prov = Some(Provenance { face, mesh: from });
+    if sharp {
+        let m = extract(f, grid, op_id, tag, prov, true)?;
+        let ok = crate::invariants::MeshInvariants::compute(&m).is_valid_solid() && !crate::boolean::has_self_intersections(&m);
+        if ok {
+            return Ok(finish(m, from));
+        }
+    }
+    extract(f, grid, op_id, tag, prov, false).map(|m| finish(m, from))
 }
 
 /// Copies per-part settings the field result should keep.
@@ -445,7 +580,7 @@ fn finish(mut out: PolyMesh, from: &PolyMesh) -> PolyMesh {
 }
 
 /// The solid grown by `distance` (shrunk when negative), with rounded outside corners.
-pub fn offset_mesh(mesh: &PolyMesh, distance: f64, voxel: f64, op_id: u32) -> Result<PolyMesh, String> {
+pub fn offset_mesh(mesh: &PolyMesh, distance: f64, voxel: f64, sharp: bool, op_id: u32) -> Result<PolyMesh, String> {
     if !distance.is_finite() {
         return Err("offset: distance must be finite".into());
     }
@@ -456,12 +591,13 @@ pub fn offset_mesh(mesh: &PolyMesh, distance: f64, voxel: f64, op_id: u32) -> Re
     let (h, auto) = pick_voxel(&bb, voxel, distance, 0.15);
     let band = distance.abs() + 3.0 * h;
     let grid = Grid::covering(&bb, distance.max(0.0) + 3.0 * h, h, auto).map_err(|e| format!("offset: {e}"))?;
-    let mut f = mesh_field(&grid, mesh, band).map_err(|e| format!("offset: {e}"))?;
+    let fld = mesh_field(&grid, mesh, band).map_err(|e| format!("offset: {e}"))?;
+    let (mut f, face) = (fld.f, fld.face);
     let d = distance as f32;
     for v in &mut f {
         *v -= d;
     }
-    extract(&f, &grid, op_id, "offset").map(|m| finish(m, mesh)).map_err(|e| format!("offset: {e}"))
+    extract_checked(&f, &grid, op_id, "offset", mesh, &face, sharp).map_err(|e| format!("offset: {e}"))
 }
 
 /// Which side of a fillet to round.
@@ -489,7 +625,7 @@ impl FilletMode {
 /// Rounds the shape with radius `r`: concave corners are filled by a quarter-round of that
 /// radius (a morphological closing), convex ones are rounded off (an opening). Details smaller
 /// than `r` are removed from the side being rounded, and `r` should be at least two voxels.
-pub fn fillet_mesh(mesh: &PolyMesh, r: f64, mode: FilletMode, voxel: f64, op_id: u32) -> Result<PolyMesh, String> {
+pub fn fillet_mesh(mesh: &PolyMesh, r: f64, mode: FilletMode, voxel: f64, sharp: bool, op_id: u32) -> Result<PolyMesh, String> {
     if !(r.is_finite() && r > 0.0) {
         return Err("fillet: radius must be finite and > 0".into());
     }
@@ -497,7 +633,8 @@ pub fn fillet_mesh(mesh: &PolyMesh, r: f64, mode: FilletMode, voxel: f64, op_id:
     let (h, auto) = pick_voxel(&bb, voxel, r, 0.15);
     let band = r + 4.0 * h;
     let grid = Grid::covering(&bb, r + 4.0 * h, h, auto).map_err(|e| format!("fillet: {e}"))?;
-    let mut f = mesh_field(&grid, mesh, band).map_err(|e| format!("fillet: {e}"))?;
+    let fld = mesh_field(&grid, mesh, band).map_err(|e| format!("fillet: {e}"))?;
+    let (mut f, face) = (fld.f, fld.face);
     let rf = r as f32;
     if matches!(mode, FilletMode::Concave | FilletMode::All) {
         // Grow by r, restore true distances, shrink by r.
@@ -516,12 +653,12 @@ pub fn fillet_mesh(mesh: &PolyMesh, r: f64, mode: FilletMode, voxel: f64, op_id:
         redistance(&mut f, &grid, band);
         f.iter_mut().for_each(|v| *v -= rf);
     }
-    extract(&f, &grid, op_id, "fillet").map(|m| finish(m, mesh)).map_err(|e| format!("fillet: {e}"))
+    extract_checked(&f, &grid, op_id, "fillet", mesh, &face, sharp).map_err(|e| format!("fillet: {e}"))
 }
 
 /// Smooth union (`cut = false`) or smooth subtraction (`cut = true`) of `b` with `a`: the two
 /// surfaces meet through a blend of radius about `k`, like fused clay.
-pub fn smooth_blend(a: &PolyMesh, b: &PolyMesh, k: f64, cut: bool, voxel: f64, op_id: u32) -> Result<PolyMesh, String> {
+pub fn smooth_blend(a: &PolyMesh, b: &PolyMesh, k: f64, cut: bool, voxel: f64, sharp: bool, op_id: u32) -> Result<PolyMesh, String> {
     let name = if cut { "smooth_cut" } else { "smooth_add" };
     if !(k.is_finite() && k > 0.0) {
         return Err(format!("{name}: blend radius must be finite and > 0"));
@@ -533,17 +670,28 @@ pub fn smooth_blend(a: &PolyMesh, b: &PolyMesh, k: f64, cut: bool, voxel: f64, o
     let (h, auto) = pick_voxel(&bb, voxel, k, 0.15);
     let band = k + 3.0 * h;
     let grid = Grid::covering(&bb, k + 3.0 * h, h, auto).map_err(|e| format!("{name}: {e}"))?;
-    let mut fa = mesh_field(&grid, a, band).map_err(|e| format!("{name}: {e}"))?;
+    let fa = mesh_field(&grid, a, band).map_err(|e| format!("{name}: {e}"))?;
     let fb = mesh_field(&grid, b, band).map_err(|e| format!("{name}: {e}"))?;
+    // One source mesh holding a's faces then b's, so face ids and material ids line up.
+    let na = a.faces.len() as u32;
+    let mut source = a.clone();
+    source.append_mesh(b);
+    let (mut f, fbv) = (fa.f, fb.f);
+    let mut face = fa.face;
     let kf = k as f32;
-    for (x, &y) in fa.iter_mut().zip(&fb) {
+    for (i, (x, &y)) in f.iter_mut().zip(&fbv).enumerate() {
+        // Each node takes the tags of whichever shape it is nearer to.
+        let fb_id = if fb.face[i] == NO_FACE { NO_FACE } else { fb.face[i] + na };
+        if face[i] == NO_FACE || (fb_id != NO_FACE && y.abs() < x.abs()) {
+            face[i] = fb_id;
+        }
         // Polynomial smooth minimum; subtraction is the smooth maximum of a and -b.
         let (p, q) = if cut { (-*x, y) } else { (*x, y) };
         let t = (kf - (p - q).abs()).max(0.0) / kf;
         let m = p.min(q) - t * t * kf * 0.25;
         *x = if cut { -m } else { m };
     }
-    extract(&fa, &grid, op_id, name).map(|m| finish(m, a)).map_err(|e| format!("{name}: {e}"))
+    extract_checked(&f, &grid, op_id, name, &source, &face, sharp).map_err(|e| format!("{name}: {e}"))
 }
 
 /// Cuts (`raise = false`) or builds up (`raise = true`) only the part of `tool` that lies within
@@ -551,7 +699,7 @@ pub fn smooth_blend(a: &PolyMesh, b: &PolyMesh, k: f64, cut: bool, voxel: f64, o
 /// part. `tool` is usually a long prism (for example `text3d` with a large depth) that runs
 /// through the surface; the surface decides how far it goes. No boolean is involved, so
 /// coincident faces and grazing seams cannot break it.
-pub fn surface_feature(a: &PolyMesh, tool: &PolyMesh, depth: f64, raise: bool, voxel: f64, op_id: u32) -> Result<PolyMesh, String> {
+pub fn surface_feature(a: &PolyMesh, tool: &PolyMesh, depth: f64, raise: bool, voxel: f64, sharp: bool, op_id: u32) -> Result<PolyMesh, String> {
     let name = if raise { "emboss" } else { "engrave" };
     if !(depth.is_finite() && depth > 0.0) {
         return Err(format!("{name}: depth must be finite and > 0"));
@@ -560,8 +708,9 @@ pub fn surface_feature(a: &PolyMesh, tool: &PolyMesh, depth: f64, raise: bool, v
     let (h, auto) = pick_voxel(&bb, voxel, depth, 0.2);
     let band = depth + 3.0 * h;
     let grid = Grid::covering(&bb, if raise { depth } else { 0.0 } + 3.0 * h, h, auto).map_err(|e| format!("{name}: {e}"))?;
-    let mut fa = mesh_field(&grid, a, band).map_err(|e| format!("{name}: {e}"))?;
-    let ft = mesh_field(&grid, tool, 2.5 * h).map_err(|e| format!("{name}: tool: {e}"))?;
+    let fa = mesh_field(&grid, a, band).map_err(|e| format!("{name}: {e}"))?;
+    let ft = mesh_field(&grid, tool, 2.5 * h).map_err(|e| format!("{name}: tool: {e}"))?.f;
+    let (mut fa, face) = (fa.f, fa.face);
     let d = depth as f32;
     for (x, &t) in fa.iter_mut().zip(&ft) {
         let f = *x;
@@ -573,7 +722,7 @@ pub fn surface_feature(a: &PolyMesh, tool: &PolyMesh, depth: f64, raise: bool, v
             f.max((-t).min(f + d))
         };
     }
-    extract(&fa, &grid, op_id, name).map(|m| finish(m, a)).map_err(|e| format!("{name}: {e}"))
+    extract_checked(&fa, &grid, op_id, name, a, &face, sharp).map_err(|e| format!("{name}: {e}"))
 }
 
 /// Pattern of a lattice.
@@ -595,17 +744,19 @@ impl LatticeKind {
     }
 }
 
+/// Shape of a lattice: unit `cell`, `strut` thickness, outer skin `shell` (0 = none) and pattern.
+#[derive(Clone, Copy, Debug)]
+pub struct LatticeSpec {
+    pub cell: f64,
+    pub strut: f64,
+    pub shell: f64,
+    pub kind: LatticeKind,
+}
+
 /// Fills the solid with a lattice of unit `cell`: struts (or a gyroid sheet) of thickness `strut`,
 /// plus an unbroken outer skin `shell` thick (0 = none, so the lattice is cut open at the surface).
-pub fn lattice_mesh(
-    mesh: &PolyMesh,
-    cell: f64,
-    strut: f64,
-    shell: f64,
-    kind: LatticeKind,
-    voxel: f64,
-    op_id: u32,
-) -> Result<PolyMesh, String> {
+pub fn lattice_mesh(mesh: &PolyMesh, spec: &LatticeSpec, voxel: f64, sharp: bool, op_id: u32) -> Result<PolyMesh, String> {
+    let LatticeSpec { cell, strut, shell, kind } = *spec;
     if !(cell.is_finite() && cell > 0.0 && strut.is_finite() && strut > 0.0 && shell.is_finite() && shell >= 0.0) {
         return Err("lattice: cell and strut must be > 0 and shell >= 0".into());
     }
@@ -616,7 +767,8 @@ pub fn lattice_mesh(
     let (h, auto) = pick_voxel(&bb, voxel, strut, 1.0 / 3.0);
     let band = shell.max(strut) + 3.0 * h;
     let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("lattice: {e}"))?;
-    let mut f = mesh_field(&grid, mesh, band).map_err(|e| format!("lattice: {e}"))?;
+    let fld = mesh_field(&grid, mesh, band).map_err(|e| format!("lattice: {e}"))?;
+    let (mut f, face) = (fld.f, fld.face);
     let [nx, ny, _] = grid.n;
     let two_pi = std::f64::consts::TAU;
     let wrap = |v: f64| v - cell * (v / cell).round();
@@ -641,7 +793,7 @@ pub fn lattice_mesh(
         let keep = if shell > 0.0 { lat.min(skin) } else { lat };
         *v = body.max(keep) as f32;
     }
-    extract(&f, &grid, op_id, "lattice").map(|m| finish(m, mesh)).map_err(|e| format!("lattice: {e}"))
+    extract_checked(&f, &grid, op_id, "lattice", mesh, &face, sharp).map_err(|e| format!("lattice: {e}"))
 }
 
 #[cfg(test)]
@@ -657,22 +809,22 @@ mod tests {
     #[test]
     fn offset_grows_a_sphere_by_the_distance_and_stays_a_solid() {
         let s = make_sphere(10.0, 48, 24, 1);
-        let grown = offset_mesh(&s, 3.0, 0.0, 1).unwrap();
+        let grown = offset_mesh(&s, 3.0, 0.0, true, 1).unwrap();
         let inv = MeshInvariants::compute(&grown);
         assert!(inv.is_valid_solid(), "{inv:?}");
         let bb = grown.aabb();
         for half in [bb.size().x, bb.size().y, bb.size().z] {
             assert!((half * 0.5 - 13.0).abs() < 0.35, "half size {}", half * 0.5);
         }
-        let shrunk = offset_mesh(&s, -3.0, 0.0, 1).unwrap();
+        let shrunk = offset_mesh(&s, -3.0, 0.0, true, 1).unwrap();
         assert!((shrunk.aabb().size().x * 0.5 - 7.0).abs() < 0.35, "{}", shrunk.aabb().size().x);
-        assert!(offset_mesh(&s, -11.0, 0.0, 1).is_err(), "a sphere shrunk past its radius vanishes");
+        assert!(offset_mesh(&s, -11.0, 0.0, true, 1).is_err(), "a sphere shrunk past its radius vanishes");
     }
 
     #[test]
     fn offset_of_a_box_rounds_its_corners() {
         let b = make_box(20.0, 20.0, 20.0, 1);
-        let g = offset_mesh(&b, 2.0, 0.0, 1).unwrap();
+        let g = offset_mesh(&b, 2.0, 0.0, true, 1).unwrap();
         // A box grown by r is the box plus slabs, edge cylinders and corner spheres.
         let exact = 8000.0 + 6.0 * 400.0 * 2.0 + 12.0 * 20.0 * std::f64::consts::PI * 4.0 / 4.0 + 4.0 / 3.0 * std::f64::consts::PI * 8.0;
         assert!(MeshInvariants::compute(&g).is_valid_solid());
@@ -684,7 +836,7 @@ mod tests {
         let a = make_sphere(10.0, 48, 24, 1);
         let mut b = make_sphere(8.0, 48, 24, 2);
         b.translate(Vec3::new(15.0, 0.0, 0.0));
-        let joined = smooth_blend(&a, &b, 5.0, false, 0.0, 3).unwrap();
+        let joined = smooth_blend(&a, &b, 5.0, false, 0.0, true, 3).unwrap();
         let inv = MeshInvariants::compute(&joined);
         assert!(inv.is_valid_solid(), "{inv:?}");
         assert_eq!((inv.genus, inv.components), (0, 1));
@@ -702,7 +854,7 @@ mod tests {
         arm_b.translate(Vec3::new(4.0, 12.0, 4.0));
         let l = crate::boolean::boolean_op(&arm_a, &arm_b, crate::boolean::BoolOp::Union, None, 3).unwrap();
         let r = 4.0;
-        let f = fillet_mesh(&l, r, FilletMode::Concave, 0.125, 4).unwrap();
+        let f = fillet_mesh(&l, r, FilletMode::Concave, 0.125, true, 4).unwrap();
         let inv = MeshInvariants::compute(&f);
         assert!(inv.is_valid_solid(), "{inv:?}");
         let added = vol(&f) - vol(&l);
@@ -717,7 +869,7 @@ mod tests {
     fn convex_fillet_rounds_box_edges_and_removes_the_expected_volume() {
         let b = make_box(30.0, 30.0, 30.0, 1);
         let r = 4.0;
-        let f = fillet_mesh(&b, r, FilletMode::Convex, 0.0, 2).unwrap();
+        let f = fillet_mesh(&b, r, FilletMode::Convex, 0.0, true, 2).unwrap();
         assert!(MeshInvariants::compute(&f).is_valid_solid());
         // 12 edges lose (1 - pi/4) r^2 per length; the corners add back a little: use the edge-only bound.
         let removed = 27000.0 - vol(&f);
@@ -728,21 +880,21 @@ mod tests {
     #[test]
     fn lattice_keeps_a_skin_and_removes_material_inside() {
         let b = make_box(40.0, 40.0, 40.0, 1);
-        let l = lattice_mesh(&b, 10.0, 2.0, 1.5, LatticeKind::Cubic, 0.0, 2).unwrap();
+        let l = lattice_mesh(&b, &LatticeSpec { cell: 10.0, strut: 2.0, shell: 1.5, kind: LatticeKind::Cubic }, 0.0, true, 2).unwrap();
         let inv = MeshInvariants::compute(&l);
         assert!(inv.is_valid_solid(), "{inv:?}");
         assert!(inv.signed_volume < 0.5 * 64000.0, "{}", inv.signed_volume);
         assert!(inv.signed_volume > 0.05 * 64000.0, "{}", inv.signed_volume);
         assert!(l.aabb().size().x > 39.0, "skin keeps the outline");
-        let g = lattice_mesh(&b, 12.0, 1.6, 0.0, LatticeKind::Gyroid, 0.0, 3).unwrap();
+        let g = lattice_mesh(&b, &LatticeSpec { cell: 12.0, strut: 1.6, shell: 0.0, kind: LatticeKind::Gyroid }, 0.0, true, 3).unwrap();
         assert!(MeshInvariants::compute(&g).is_valid_solid());
-        assert!(lattice_mesh(&b, 2.0, 2.0, 0.0, LatticeKind::Cubic, 0.0, 1).is_err());
+        assert!(lattice_mesh(&b, &LatticeSpec { cell: 2.0, strut: 2.0, shell: 0.0, kind: LatticeKind::Cubic }, 0.0, true, 1).is_err());
     }
 
     #[test]
     fn oversized_fields_name_the_voxel_size_needed() {
         let b = make_box(1000.0, 1000.0, 1000.0, 1);
-        let e = offset_mesh(&b, 1.0, 0.5, 1).unwrap_err();
+        let e = offset_mesh(&b, 1.0, 0.5, true, 1).unwrap_err();
         assert!(e.contains("voxel="), "{e}");
     }
 
@@ -752,7 +904,7 @@ mod tests {
         let s = make_sphere(20.0, 64, 32, 1);
         let mut prism = make_box(4.0, 4.0, 60.0, 2);
         prism.translate(Vec3::new(0.0, 0.0, 30.0));
-        let dug = surface_feature(&s, &prism, 1.5, false, 0.25, 3).unwrap();
+        let dug = surface_feature(&s, &prism, 1.5, false, 0.25, true, 3).unwrap();
         let inv = MeshInvariants::compute(&dug);
         assert!(inv.is_valid_solid(), "{inv:?}");
         // Removed: a 4 x 4 pocket 1.5 deep (it follows the sphere, so a little less than 24).
@@ -761,13 +913,102 @@ mod tests {
         // The pocket floor sits 1.5 under the surface (the rim around it stays at the surface).
         let floor = dug.verts.iter().filter(|v| v.x.abs() < 1.0 && v.y.abs() < 1.0).map(|v| v.z).fold(f64::MIN, f64::max);
         assert!((floor - 18.5).abs() < 0.3, "pocket floor at {floor}");
-        let raised = surface_feature(&s, &prism, 1.5, true, 0.25, 4).unwrap();
+        let raised = surface_feature(&s, &prism, 1.5, true, 0.25, true, 4).unwrap();
         let ri = MeshInvariants::compute(&raised);
         assert!(ri.is_valid_solid(), "{ri:?}");
         assert!((raised.aabb().max.z - 21.5).abs() < 0.3, "{}", raised.aabb().max.z);
         assert!((raised.aabb().size().x - s.aabb().size().x).abs() < 0.1, "the sphere's outline is unchanged");
         assert!(ri.signed_volume - vol(&s) > 16.0 && ri.signed_volume - vol(&s) < 45.0, "{}", ri.signed_volume - vol(&s));
-        assert!(surface_feature(&s, &prism, 0.0, false, 0.0, 1).is_err());
+        assert!(surface_feature(&s, &prism, 0.0, false, 0.0, true, 1).is_err());
+    }
+
+    #[test]
+    fn field_ops_carry_tags_and_materials_onto_the_new_surface() {
+        use crate::mesh::Material;
+        // Two parts with their own tags and materials, joined with a smooth blend.
+        let mut a = make_sphere(10.0, 48, 24, 1);
+        a.tag_all_faces("body");
+        a.materials.push(Material { name: "red".into(), ..Material::default() });
+        for f in &mut a.faces {
+            f.mat_id = 0;
+        }
+        let mut b = make_sphere(8.0, 48, 24, 2);
+        b.translate(Vec3::new(15.0, 0.0, 0.0));
+        b.tag_all_faces("knob");
+        b.materials.push(Material { name: "blue".into(), ..Material::default() });
+        let joined = smooth_blend(&a, &b, 4.0, false, 0.0, true, 3).unwrap();
+        let hist = joined.tag_histogram();
+        assert!(hist.get("body").copied().unwrap_or(0) > 100, "{hist:?}");
+        assert!(hist.get("knob").copied().unwrap_or(0) > 100, "{hist:?}");
+        assert!(hist.contains_key("smooth_add"), "the op tag stays: {hist:?}");
+        // The materials of both parts are kept and each side's faces point at its own.
+        let names: Vec<&str> = joined.materials.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"red") && names.contains(&"blue"), "{names:?}");
+        let side = |want: &str| {
+            joined
+                .faces
+                .iter()
+                .filter(|f| f.has_tag(want))
+                .map(|f| joined.materials[f.mat_id as usize].name.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(side("body"), ["red".to_string()].into(), "body faces keep red");
+        assert_eq!(side("knob"), ["blue".to_string()].into(), "knob faces keep blue");
+
+        // A single-source op keeps the source's tags too, and an offset keeps which side is which.
+        let mut tagged = make_box(30.0, 30.0, 10.0, 1);
+        for fi in 0..tagged.faces.len() {
+            let n = tagged.face_normal(fi);
+            let tag = if n.z > 0.9 { "lid" } else if n.z < -0.9 { "base" } else { "wall" };
+            tagged.faces[fi].add_tag(tag);
+        }
+        let grown = offset_mesh(&tagged, 1.0, 0.25, true, 5).unwrap();
+        let mut lid_z = Vec::new();
+        for (fi, f) in grown.faces.iter().enumerate() {
+            let c = grown.face_centroid(fi);
+            if f.has_tag("lid") {
+                lid_z.push(c.z);
+            }
+            if f.has_tag("base") {
+                assert!(c.z < 0.0, "a base face ended up at z = {}", c.z);
+            }
+        }
+        assert!(lid_z.len() > 100 && lid_z.iter().all(|&z| z > 0.0), "lid faces stay on top ({} found)", lid_z.len());
+        let grown_hist = grown.tag_histogram();
+        assert!(grown_hist.contains_key("wall") && grown_hist.contains_key("offset"), "{grown_hist:?}");
+    }
+
+    #[test]
+    fn sharp_extraction_keeps_pocket_corners_closer_at_a_coarse_voxel() {
+        // A square 10 x 10 pocket, 2 deep, in the top (z = 5) of a 40 x 40 x 10 plate, at a coarse
+        // 0.7 mm voxel: how close does the nearest vertex come to each exact rim corner?
+        let plate = make_box(40.0, 40.0, 10.0, 1);
+        let mut tool = make_box(10.0, 10.0, 20.0, 2);
+        tool.translate(Vec3::new(0.0, 0.0, 10.0));
+        let corner_gap = |m: &PolyMesh| {
+            let mut worst = 0.0f64;
+            for (sx, sy) in [(5.0, 5.0), (-5.0, 5.0), (5.0, -5.0), (-5.0, -5.0)] {
+                let c = Vec3::new(sx, sy, 5.0);
+                let d = m.verts.iter().map(|v| (*v - c).len()).fold(f64::MAX, f64::min);
+                worst = worst.max(d);
+            }
+            worst
+        };
+        let sharp = surface_feature(&plate, &tool, 2.0, false, 0.7, true, 3).unwrap();
+        let soft = surface_feature(&plate, &tool, 2.0, false, 0.7, false, 3).unwrap();
+        for m in [&sharp, &soft] {
+            assert!(MeshInvariants::compute(m).is_valid_solid());
+        }
+        let (gs, gf) = (corner_gap(&sharp), corner_gap(&soft));
+        // Fitted corners land within ~15% of a voxel; plain Surface Nets cuts them by ~30%.
+        assert!(gs < 0.13, "sharp corners are within {gs} of the exact corner");
+        assert!(gf > 1.4 * gs, "plain extraction rounds them more: {gf} vs {gs}");
+        assert!(!crate::boolean::has_self_intersections(&sharp));
+        // The pocket volume stays within a few percent of exact (10 x 10 x 2). Fitting moves corners
+        // and walls by fractions of a voxel in both directions, so it is not tighter than plain.
+        let (removed, removed_soft) = (vol(&plate) - vol(&sharp), vol(&plate) - vol(&soft));
+        assert!((removed - 200.0).abs() < 8.0, "removed {removed}");
+        assert!((removed_soft - 200.0).abs() < 8.0, "plain removed {removed_soft}");
     }
 }
 

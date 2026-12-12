@@ -736,11 +736,11 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "vcolor" | "bake_color" => &["color", "low", "high", "axis", "sun", "shadow", "ambient", "steps", "ao", "faces", "multiply"],
         "remesh" => &["voxel_size", "size"],
         "hull" => &["other"],
-        "offset" => &["d", "distance", "voxel", "size"],
-        "smooth_add" | "smooth_cut" => &["other", "k", "r", "radius", "voxel", "size"],
-        "fillet" => &["r", "radius", "mode", "voxel", "size"],
-        "lattice" => &["cell", "strut", "shell", "kind", "voxel", "size"],
-        "engrave" | "emboss" => &["tool", "other", "depth", "height", "voxel", "size"],
+        "offset" => &["d", "distance", "voxel", "size", "sharp"],
+        "smooth_add" | "smooth_cut" => &["other", "k", "r", "radius", "voxel", "size", "sharp"],
+        "fillet" => &["r", "radius", "mode", "voxel", "size", "sharp"],
+        "lattice" => &["cell", "strut", "shell", "kind", "voxel", "size", "sharp"],
+        "engrave" | "emboss" => &["tool", "other", "depth", "height", "voxel", "size", "sharp"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name"],
         _ => return None,
@@ -3130,7 +3130,8 @@ impl<'a> Parser<'a> {
                 let d = kw.get("d").or_else(|| kw.get("distance")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing distance (e.g. | offset(2) grows by 2, | offset(-1) shrinks)"))?.as_num(&ctx)?;
                 let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                sculta_core::sdf::offset_mesh(&mesh, d, voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                sculta_core::sdf::offset_mesh(&mesh, d, voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "smooth_add" | "smooth_cut" => {
                 let operand = pos.first().or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing second mesh"))?.clone();
@@ -3138,7 +3139,8 @@ impl<'a> Parser<'a> {
                 let k = kw.get("k").or_else(|| kw.get("r")).or_else(|| kw.get("radius")).or_else(|| pos.get(1))
                     .ok_or(format!("{ctx}: missing blend radius (e.g. | {op_name}(other, 3))"))?.as_num(&ctx)?;
                 let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                sculta_core::sdf::smooth_blend(&mesh, &other, k, op_name == "smooth_cut", voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                sculta_core::sdf::smooth_blend(&mesh, &other, k, op_name == "smooth_cut", voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "fillet" => {
                 let r = kw.get("r").or_else(|| kw.get("radius")).or_else(|| pos.first())
@@ -3148,7 +3150,8 @@ impl<'a> Parser<'a> {
                     None => sculta_core::sdf::FilletMode::All,
                 };
                 let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                sculta_core::sdf::fillet_mesh(&mesh, r, mode, voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                sculta_core::sdf::fillet_mesh(&mesh, r, mode, voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "engrave" | "emboss" => {
                 let operand = pos.first().or_else(|| kw.get("tool")).or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing tool mesh (e.g. | {op_name}(text3d(\"EVE\", height=8, depth=60), 1))"))?.clone();
@@ -3156,7 +3159,8 @@ impl<'a> Parser<'a> {
                 let depth = kw.get("depth").or_else(|| kw.get("height")).or_else(|| pos.get(1))
                     .ok_or(format!("{ctx}: missing depth"))?.as_num(&ctx)?;
                 let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                sculta_core::sdf::surface_feature(&mesh, &tool, depth, op_name == "emboss", voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                sculta_core::sdf::surface_feature(&mesh, &tool, depth, op_name == "emboss", voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "lattice" => {
                 let cell = kw.get("cell").or_else(|| pos.first()).ok_or(format!("{ctx}: missing cell size"))?.as_num(&ctx)?;
@@ -3167,7 +3171,8 @@ impl<'a> Parser<'a> {
                     None => sculta_core::sdf::LatticeKind::Cubic,
                 };
                 let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(4)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                sculta_core::sdf::lattice_mesh(&mesh, cell, strut, shell, kind, voxel, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                sculta_core::sdf::lattice_mesh(&mesh, &sculta_core::sdf::LatticeSpec { cell, strut, shell, kind }, voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "group" => {
                 let path = kw.get("path").or_else(|| kw.get("name")).or_else(|| pos.first())
