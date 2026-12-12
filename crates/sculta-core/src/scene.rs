@@ -163,6 +163,11 @@ pub struct Observation {
     pub text: String,
 }
 
+type PrefetchMap = std::collections::HashMap<(String, Option<bool>), PolyMesh>;
+
+/// Cap on threads importing files ahead of a script (each holds a whole parsed mesh at once).
+const PREFETCH_THREADS_MAX: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct Scene {
     parts: BTreeMap<String, Arc<CachedPart>>,
@@ -193,6 +198,10 @@ pub struct Scene {
     /// warnings (default `true`). They cost seconds on large imported parts, so loads that never
     /// read the observation (such as the print checker's) switch them off.
     pub observe_intersection_checks: bool,
+    /// Meshes imported ahead of the script by [`Scene::prefetch_imports`], keyed by the path as
+    /// written and the `yup` override. `load(...)` takes its mesh from here when present. Shared
+    /// and boxed so `Scene` stays cheap to clone and compact.
+    prefetched: Option<Arc<std::sync::Mutex<PrefetchMap>>>,
     pub max_statements: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
@@ -238,6 +247,7 @@ impl Scene {
             max_faces_per_part: 200_000,
             import_limits: crate::import::ImportLimits::default(),
             observe_intersection_checks: true,
+            prefetched: None,
             max_statements: 4_096,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
@@ -368,6 +378,8 @@ impl Scene {
         let ext = Path::new(path_or_key).extension().and_then(|s| s.to_str());
         let mut mesh = if let Some(bytes) = self.assets.get(path_or_key) {
             crate::import::import_mesh_bytes_with_limits(bytes, ext.unwrap_or("glb"), yup, &self.import_limits)?
+        } else if let Some(m) = self.take_prefetched(path_or_key, yup) {
+            m
         } else {
             crate::import::import_mesh_with_limits(&self.resolve_import_path(path_or_key)?, yup, &self.import_limits)?
         };
@@ -381,6 +393,59 @@ impl Scene {
             mesh.scale(Vec3::new(s, s, s));
         }
         Ok(mesh)
+    }
+
+    fn take_prefetched(&self, path_or_key: &str, yup: Option<bool>) -> Option<PolyMesh> {
+        let cache = self.prefetched.as_ref()?;
+        let mut map = cache.lock().ok()?;
+        map.remove(&(path_or_key.to_string(), yup))
+    }
+
+    /// Import the named files on several threads before the script runs, so `load(...)` finds
+    /// each mesh waiting. Import is a pure function of the file bytes, so a prefetched mesh is
+    /// identical to one imported on the spot; a file that fails here is left for the normal path,
+    /// which reports the error at the right statement. Paths go through the same sandbox check as
+    /// `load`, and a mesh is handed out once (a second `load` of the same file imports again).
+    /// A no-op on wasm and for attached assets.
+    pub fn prefetch_imports(&mut self, specs: &[(String, Option<bool>)]) {
+        let mut jobs: Vec<((String, Option<bool>), std::path::PathBuf)> = Vec::new();
+        for (key, yup) in specs {
+            if self.assets.contains_key(key) || jobs.iter().any(|(k, _)| k.0 == *key && k.1 == *yup) {
+                continue;
+            }
+            if let Ok(path) = self.resolve_import_path(key) {
+                jobs.push(((key.clone(), *yup), path));
+            }
+        }
+        if jobs.len() < 2 {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(PREFETCH_THREADS_MAX).min(jobs.len());
+            if threads < 2 {
+                return;
+            }
+            let next = AtomicUsize::new(0);
+            let done: std::sync::Mutex<PrefetchMap> = std::sync::Mutex::new(PrefetchMap::new());
+            let lim = self.import_limits;
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((key, path)) = jobs.get(i) else { break };
+                        if let Ok(mesh) = crate::import::import_mesh_with_limits(path, key.1, &lim) {
+                            if let Ok(mut d) = done.lock() {
+                                d.insert(key.clone(), mesh);
+                            }
+                        }
+                    });
+                }
+            });
+            let map = done.into_inner().unwrap_or_default();
+            self.prefetched = Some(Arc::new(std::sync::Mutex::new(map)));
+        }
     }
 
     fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {

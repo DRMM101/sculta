@@ -420,6 +420,34 @@ fn has_contained_component(mesh: &PolyMesh, other: &[FastTri], bounds: &Aabb) ->
 /// Minimum surface distance with flush-contact vs. volumetric-intersection detection,
 /// consistent with `classify_pair_contact` (`lint`).
 pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
+    clearance_prepared(a, None, b, None)
+}
+
+/// A mesh's flattened triangles and (built on first use) search tree, kept so a part measured
+/// against many others is prepared once instead of once per pair. Safe to share across threads.
+pub struct PreparedMesh {
+    tris: Vec<FastTri>,
+    bvh: std::sync::OnceLock<SpatialBvh>,
+}
+
+impl PreparedMesh {
+    pub fn new(mesh: &PolyMesh) -> Self {
+        Self { tris: mesh_tris(mesh), bvh: std::sync::OnceLock::new() }
+    }
+
+    fn bvh(&self) -> &SpatialBvh {
+        self.bvh.get_or_init(|| SpatialBvh::build(&self.tris))
+    }
+}
+
+/// [`clearance`] with optional pre-built data for either mesh (`prep_x` must come from `x`). The
+/// report is identical with or without it; it only skips repeated flattening and tree building.
+pub fn clearance_prepared(
+    a: &PolyMesh,
+    prep_a: Option<&PreparedMesh>,
+    b: &PolyMesh,
+    prep_b: Option<&PreparedMesh>,
+) -> ClearanceReport {
     let bba = a.aabb();
     let bbb = b.aabb();
     let gap = [
@@ -427,14 +455,35 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
         (bba.min.y - bbb.max.y).max(bbb.min.y - bba.max.y),
         (bba.min.z - bbb.max.z).max(bbb.min.z - bba.max.z),
     ];
-    let tris_a = mesh_tris(a);
-    let tris_b = mesh_tris(b);
-    let bvh_b = if tris_b.len() > 24 && tris_a.len() > 8 {
-        Some(SpatialBvh::build(&tris_b))
+    let own_tris_a;
+    let tris_a: &[FastTri] = match prep_a {
+        Some(p) => &p.tris,
+        None => {
+            own_tris_a = mesh_tris(a);
+            &own_tris_a
+        }
+    };
+    let own_tris_b;
+    let tris_b: &[FastTri] = match prep_b {
+        Some(p) => &p.tris,
+        None => {
+            own_tris_b = mesh_tris(b);
+            &own_tris_b
+        }
+    };
+    let own_bvh_b;
+    let bvh_b: Option<&SpatialBvh> = if tris_b.len() > 24 && tris_a.len() > 8 {
+        Some(match prep_b {
+            Some(p) => p.bvh(),
+            None => {
+                own_bvh_b = SpatialBvh::build(tris_b);
+                &own_bvh_b
+            }
+        })
     } else {
         None
     };
-    let (d2, pa, pb) = closest_surfaces_with_bvh(&tris_a, &tris_b, bvh_b.as_ref(), &bbb);
+    let (d2, pa, pb) = closest_surfaces_with_bvh(tris_a, tris_b, bvh_b, &bbb);
     let scale = bba.size().len().max(bbb.size().len()).max(1e-12);
     let contact_eps = 1e-12 * scale;
     let contact_eps2 = contact_eps * contact_eps;
@@ -445,7 +494,7 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let aabb_strictly_overlaps = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
     let contained = d2.is_finite()
         && aabb_strictly_overlaps
-        && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba));
+        && (has_contained_component(a, tris_b, &bbb) || has_contained_component(b, tris_a, &bba));
     let touching = d2 < contact_eps2;
 
     let (intersecting, flush_contact) = if contained {
@@ -456,9 +505,24 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
         // AABBs overlap by <= 1e-4*scale along at least one axis: flush mating contact.
         (false, true)
     } else {
-        let bvh_b_ref = bvh_b.unwrap_or_else(|| SpatialBvh::build(&tris_b));
-        let bvh_a = SpatialBvh::build(&tris_a);
-        if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, scale) {
+        let fresh_b;
+        let bvh_b_ref: &SpatialBvh = match (bvh_b, prep_b) {
+            (Some(t), _) => t,
+            (None, Some(p)) => p.bvh(),
+            (None, None) => {
+                fresh_b = SpatialBvh::build(tris_b);
+                &fresh_b
+            }
+        };
+        let fresh_a;
+        let bvh_a: &SpatialBvh = match prep_a {
+            Some(p) => p.bvh(),
+            None => {
+                fresh_a = SpatialBvh::build(tris_a);
+                &fresh_a
+            }
+        };
+        if has_deep_penetration(tris_a, tris_b, bvh_a, bvh_b_ref, &bba, &bbb, scale) {
             (true, false)
         } else {
             (false, true)
@@ -935,5 +999,33 @@ pub fn place_on_mesh(mesh: &mut PolyMesh, base: &PolyMesh, gap: f64) {
     let bb_m = mesh.aabb();
     if bb_base.is_valid() && bb_m.is_valid() {
         mesh.translate(Vec3::new(0.0, 0.0, (bb_base.max.z + gap) - bb_m.min.z));
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+    use crate::primitives::make_sphere;
+
+    fn report_json(r: &ClearanceReport) -> String {
+        serde_json::to_string(r).unwrap()
+    }
+
+    #[test]
+    fn prepared_clearance_matches_plain_clearance() {
+        let big = make_sphere(10.0, 24, 16, 1);
+        let small = make_sphere(3.0, 12, 8, 2);
+        // Apart, touching, overlapping and nested, each with either side prepared or both.
+        for dx in [30.0, 13.0, 9.0, 0.0] {
+            let mut other = small.clone();
+            other.translate(Vec3::new(dx, 0.0, 0.0));
+            let plain = report_json(&clearance(&big, &other));
+            let (pb, po) = (PreparedMesh::new(&big), PreparedMesh::new(&other));
+            for (pa, pbm) in [(Some(&pb), Some(&po)), (Some(&pb), None), (None, Some(&po))] {
+                assert_eq!(plain, report_json(&clearance_prepared(&big, pa, &other, pbm)), "dx={dx}");
+            }
+            let flipped = report_json(&clearance(&other, &big));
+            assert_eq!(flipped, report_json(&clearance_prepared(&other, Some(&po), &big, Some(&pb))), "flipped dx={dx}");
+        }
     }
 }

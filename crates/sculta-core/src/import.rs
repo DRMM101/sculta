@@ -1203,4 +1203,41 @@ mod limit_tests {
         assert_eq!(scene.max_faces_per_part, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn prefetched_imports_match_direct_imports_and_are_handed_out_once() {
+        let dir = std::env::temp_dir().join(format!("sculta_prefetch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut keys = Vec::new();
+        for (n, size) in [10.0, 20.0, 30.0, 40.0].into_iter().enumerate() {
+            let p = dir.join(format!("box{n}.stl"));
+            let bytes = crate::export::export_mesh_bytes(&crate::primitives::make_box(size, size, size, 1), "stl").unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            keys.push(p.to_str().unwrap().to_string());
+        }
+        let bad = dir.join("bad.stl");
+        std::fs::write(&bad, b"not a mesh").unwrap();
+        let bad_key = bad.to_str().unwrap().to_string();
+
+        let plain = crate::Scene::new();
+        let mut pre = crate::Scene::new();
+        let mut specs: Vec<(String, Option<bool>)> = keys.iter().map(|k| (k.clone(), None)).collect();
+        specs.push((keys[0].clone(), None)); // duplicate request
+        specs.push((bad_key.clone(), None));
+        pre.prefetch_imports(&specs);
+        for k in &keys {
+            let a = plain.load_asset_mesh_with_opts(k, None).unwrap();
+            let b = pre.load_asset_mesh_with_opts(k, None).unwrap();
+            assert_eq!(a.faces.len(), b.faces.len());
+            assert_eq!(a.verts, b.verts, "prefetched mesh is identical to a direct import");
+            // Handed out once; the second load imports again and still matches.
+            assert_eq!(a.verts, pre.load_asset_mesh_with_opts(k, None).unwrap().verts);
+        }
+        assert_eq!(
+            plain.load_asset_mesh_with_opts(&bad_key, None).unwrap_err(),
+            pre.load_asset_mesh_with_opts(&bad_key, None).unwrap_err(),
+            "a failing file reports the normal error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

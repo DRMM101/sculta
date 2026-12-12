@@ -60,6 +60,7 @@ apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in ra
 | `loft` | `loft([(z, [(x, y), ...]), ...], segs=24)` | Lofted solid between planar cross-sections at heights `z` (`segs` 8..2048 points per ring). |
 | `loft(..., between=N)` | `loft([...], segs=24, between=4)` | Adds `N` (0..16) extra rings per gap, interpolated smoothly along the height with a shape-preserving cubic: passes through every section and never overshoots a step. Multiplies face count by `N+1`. |
 | `ring` | `ring([(x, y), ...], z, per_span=8)` | Loft section `(z, points)`: closed C2 spline through every control point, centripetal spacing so uneven points don't loop. |
+| Branching and holes | `body = loft([...])`, `lobe = loft([...])`, `bore = loft([...])`, `m = body \| add(lobe) \| cut(bore)` | A loft is one closed section per height, so a shape that sprouts a lobe, splits in two or has a hole is built as several lofts (one per lobe or hole, each over the heights where it exists) joined with `add` / `cut`. Let a lobe overlap the body where it joins; surfaces that coincide exactly make the union fragile. |
 | `thread` | `thread(r0, r1, pitch, turns)` | Helical screw thread solid (`r0`/`r_minor`, `r1`/`r_major`). |
 | `sweep` | `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` | Parallel-transport 3D rail sweep with optional taper and twist. |
 | `text3d` | `text3d("TEXT", height=0.5, depth=0.1)` | Watertight 3D extruded vector text (`size=` alias supported). |

@@ -767,6 +767,42 @@ m = loft([ring(a, 0), ring(b, 20, per_span=16), ring(c, 45)], segs=400)
 }
 
 #[test]
+fn test_branching_lobes_and_through_hole_by_lofting_each_chain_then_add_and_cut() {
+    // A body that sprouts a side lobe part-way up and carries a hole running its whole height:
+    // each lobe and each hole is its own loft chain, joined with add() / cut().
+    let disc = |cx: f64, r: f64, z: f64| {
+        let pts: Vec<String> = (0..40)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / 40.0;
+                format!("({:.6}, {:.6})", cx + r * a.cos(), r * a.sin())
+            })
+            .collect();
+        format!("ring([{}], {z})", pts.join(", "))
+    };
+    let chain = |cx: &dyn Fn(f64) -> f64, r: f64, z0: i32, z1: i32| -> String {
+        let rs: Vec<String> = (z0..=z1).step_by(5).map(|z| disc(cx(z as f64), r, z as f64)).collect();
+        format!("loft([{}], segs=40, between=2)", rs.join(", "))
+    };
+    let script = format!(
+        "body = {}\nlobe = {}\nbore = {}\nm = body | add(lobe) | cut(bore)\n",
+        chain(&|_| 0.0, 10.0, 0, 40),
+        chain(&|z| 8.0 + 0.1 * z, 4.0, 10, 30),
+        chain(&|_| 0.0, 2.0, -5, 45),
+    );
+    let (s, _) = eval_strict(&script);
+    let m = s.get_part("m").unwrap();
+    let inv = MeshInvariants::compute(m);
+    assert!(inv.is_valid_solid(), "{inv:?}");
+    assert!(!has_self_intersections(m));
+    assert_eq!(inv.genus, 1, "the bore is a through-hole");
+    assert_eq!(inv.components, 1);
+    // The lobe widens the body on one side; the volume sits between body-only minus the bore
+    // (about 12,000) and body plus the whole lobe (about 13,300).
+    assert!(m.aabb().max.x > 14.0, "lobe missing: max x = {}", m.aabb().max.x);
+    assert!((11_500.0..14_500.0).contains(&inv.signed_volume), "volume {}", inv.signed_volume);
+}
+
+#[test]
 fn test_loft_between_is_smooth_through_rings_without_overshoot() {
     // Circles of radius r at heights z; `between` rings are inserted along the height.
     let circle = |r: f64, z: f64| {

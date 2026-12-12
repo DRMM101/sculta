@@ -146,6 +146,66 @@ pub fn eval_script_with_unit_typed(
     Ok(scene.observe(ms, Some(&prev)))
 }
 
+/// Import the files a pipe script `load`s on several threads before it runs, so evaluation finds
+/// each mesh ready. The script text is scanned for `load("path")` / `import("path")` calls that
+/// start with a string literal (optionally followed by a `yup` flag); anything else, such as a
+/// path held in a variable, is simply imported when the script reaches it. Results are unchanged:
+/// each file is imported exactly as `load` would, and a file that fails is left for the script to
+/// report. Worth calling for scripts that load many large meshes.
+pub fn prefetch_script_imports(scene: &mut Scene, src: &str) {
+    scene.prefetch_imports(&scan_import_calls(src));
+}
+
+fn scan_import_calls(src: &str) -> Vec<(String, Option<bool>)> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &src[i..];
+        let kw_len = if rest.starts_with("load(") {
+            4
+        } else if rest.starts_with("import(") {
+            6
+        } else {
+            0
+        };
+        let at_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if kw_len == 0 || !at_boundary {
+            i += 1;
+            continue;
+        }
+        let mut j = i + kw_len + 1; // past the opening paren
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        i = j.max(i + 1);
+        if j >= bytes.len() || bytes[j] != b'"' {
+            continue;
+        }
+        let Some(len) = src[j + 1..].find('"') else { break };
+        let path = &src[j + 1..j + 1 + len];
+        i = j + 2 + len;
+        if path.contains('\\') || path.contains('\n') {
+            continue;
+        }
+        let tail = src[i..].trim_start();
+        let yup = tail
+            .strip_prefix(',')
+            .map(str::trim_start)
+            .map(|t| t.strip_prefix("yup").map_or(t, |u| u.trim_start().strip_prefix('=').map_or(t, str::trim_start)))
+            .and_then(|t| {
+                let word_end = t.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(t.len());
+                match &t[..word_end] {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                }
+            });
+        out.push((path.to_string(), yup));
+    }
+    out
+}
+
 /// Returns true when an `eval_script` error string originated from a strict manifold/invariant
 /// violation (`SceneError::InvariantViolation`), so CLIs can exit with the documented code `3`.
 pub fn is_invariant_violation_err(err: &str) -> bool {
@@ -253,6 +313,21 @@ Notes: centered unless `@ x y z` or `z0 z`. `cyl` 6 segs vertices at k*60deg. `r
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scan_import_calls_finds_literal_paths_and_yup_flags() {
+        use super::scan_import_calls;
+        let src = "a = load(\"/x/a.stl\", yup=false)\nb = import( \"b.glb\" , true) | move(1,0,0)\n\
+                   c = load(path_var)\nxload(\"no.stl\")\nd = load(\"d.stl\", rot=(1,0,0))\ne = load(\"unterminated";
+        assert_eq!(
+            scan_import_calls(src),
+            vec![
+                ("/x/a.stl".to_string(), Some(false)),
+                ("b.glb".to_string(), Some(true)),
+                ("d.stl".to_string(), None),
+            ]
+        );
+    }
+
     use super::*;
 
     #[test]

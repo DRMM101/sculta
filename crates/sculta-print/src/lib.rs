@@ -385,6 +385,7 @@ pub fn load_sculta_script_with_limits(
     if let Some(n) = max_faces {
         scene.set_max_faces(n);
     }
+    sculta_lang::prefetch_script_imports(&mut scene, src);
     eval_script(&mut scene, Dialect::Pipe, src).map_err(PrintError::Lang)?;
     if scene.placed_nodes().next().is_none() {
         return Err(PrintError::InvalidMesh(

@@ -5,7 +5,9 @@ use crate::bvh::TriBvh;
 use crate::profiles::{MaterialProfile, PrinterProfile, Tech};
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::mesh::{edge_key, EdgeAdjacency};
-use sculta_core::spatial::{clearance, region_split_distance, ClearanceReport, RegionSplitReport};
+use sculta_core::spatial::{
+    clearance, clearance_prepared, region_split_distance, ClearanceReport, PreparedMesh, RegionSplitReport,
+};
 use sculta_core::{MeshInvariants, PolyMesh, Scene};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1960,8 +1962,12 @@ struct PairMeasure {
     split: Option<RegionSplitReport>,
 }
 
-fn measure_pair(a: (&str, &PolyMesh), b: (&str, &PolyMesh), options: &DfmOptions) -> PairMeasure {
-    let rep = clearance(a.1, b.1);
+fn measure_pair(
+    a: (&str, &PolyMesh, Option<&PreparedMesh>),
+    b: (&str, &PolyMesh, Option<&PreparedMesh>),
+    options: &DfmOptions,
+) -> PairMeasure {
+    let rep = clearance_prepared(a.1, a.2, b.1, b.2);
     let exemption = options.clearance_exemptions.iter().find(|ex| ex.matches(a.0, b.0));
     let split = match (exemption, exemption.and_then(|ex| ex.region.as_ref()), rep.intersecting) {
         (Some(ex), Some(region), false) => Some(exempt_region_split(ex, region, a.0, a.1, b.1)),
@@ -1974,6 +1980,15 @@ fn measure_pair(a: (&str, &PolyMesh), b: (&str, &PolyMesh), options: &DfmOptions
 /// parts, so this bounds peak memory as well as CPU use.
 const PAIR_THREADS_MAX: usize = 8;
 
+/// A part is prepared once and shared when it takes part in at least this many measured pairs
+/// and has at least this many faces.
+const PREPARE_MIN_USES: usize = 3;
+#[cfg(not(test))]
+const PREPARE_MIN_FACES: usize = 20_000;
+/// Tests use small meshes, so the bar is lowered to exercise the shared path.
+#[cfg(test)]
+const PREPARE_MIN_FACES: usize = 1_000;
+
 /// Measures `pairs` (indices into `parts`) on several threads. Results do not depend on the
 /// order or the thread count; biggest pairs are handed out first so the tail stays short.
 fn measure_pairs_parallel(
@@ -1985,6 +2000,19 @@ fn measure_pairs_parallel(
     let mut order: Vec<(usize, usize)> = pairs.to_vec();
     order.sort_by_key(|&(i, j)| std::cmp::Reverse(parts[i].1.faces.len() as u64 * parts[j].1.faces.len() as u64));
     let threads = pair_threads().min(order.len());
+    // A big part measured against many others (a bone against its muscles) is flattened and
+    // indexed once and shared, instead of once per pair. Small or rarely used parts are not
+    // kept, so the extra memory stays a few tens of MB.
+    let mut uses = vec![0usize; parts.len()];
+    for &(i, j) in &order {
+        uses[i] += 1;
+        uses[j] += 1;
+    }
+    let prepared: Vec<Option<PreparedMesh>> = parts
+        .iter()
+        .zip(&uses)
+        .map(|(p, &n)| (n >= PREPARE_MIN_USES && p.1.faces.len() >= PREPARE_MIN_FACES).then(|| PreparedMesh::new(p.1)))
+        .collect();
     let next = AtomicUsize::new(0);
     let done: Vec<Vec<((usize, usize), PairMeasure)>> = std::thread::scope(|sc| {
         let workers: Vec<_> = (0..threads)
@@ -1994,7 +2022,8 @@ fn measure_pairs_parallel(
                     loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&(i, j)) = order.get(k) else { break };
-                        mine.push(((i, j), measure_pair((parts[i].0, parts[i].1), (parts[j].0, parts[j].1), options)));
+                        let (pi, pj) = (prepared[i].as_ref(), prepared[j].as_ref());
+                        mine.push(((i, j), measure_pair((parts[i].0, parts[i].1, pi), (parts[j].0, parts[j].1, pj), options)));
                     }
                     mine
                 })
@@ -5026,6 +5055,32 @@ mod tests {
         assert!(ok.printable);
         let lone = audit_mesh(&make_box(10.0, 10.0, 10.0, 1), p1s, pla, &DfmOptions { clearance_only: true, ..Default::default() });
         assert!(lone.checks.values().all(|s| *s == DfmCheckStatus::Skipped));
+    }
+
+    #[test]
+    fn test_audit_scene_hub_part_prepared_once_matches_serial() {
+        use sculta_core::primitives::make_sphere;
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        // One big part with many faces (over PREPARE_MIN_FACES) measured against four neighbours,
+        // so it is flattened and indexed once and shared across the pair threads.
+        let hub = make_sphere(30.0, 96, 48, 1);
+        assert!(hub.faces.len() >= PREPARE_MIN_FACES, "{} faces", hub.faces.len());
+        let mut scene = Scene::new();
+        scene.set_part("hub", hub).unwrap();
+        for (k, gap) in [0.3, 0.7, 5.0, -2.0].into_iter().enumerate() {
+            let mut b = make_box(8.0, 8.0, 8.0, k as u32 + 2);
+            let a = k as f64 * std::f64::consts::FRAC_PI_2;
+            let r = 30.0 + 4.0 + gap;
+            b.translate(Vec3::new(r * a.cos(), r * a.sin(), 0.0));
+            scene.set_part(format!("n{k}"), b).unwrap();
+        }
+        let opts = DfmOptions { min_clearance_mm: Some(0.75), ..Default::default() };
+        let serial = serde_json::to_value(audit_scene_with(&scene, p1s, pla, &opts, false)).unwrap();
+        let parallel = serde_json::to_value(audit_scene_with(&scene, p1s, pla, &opts, true)).unwrap();
+        assert_eq!(serial, parallel);
+        let n_clear = serial["issues"].as_array().unwrap().iter().filter(|i| i["check"] == "clearance").count();
+        assert!(n_clear >= 2, "fixture should trigger clearance issues, got {n_clear}");
     }
 
     #[test]

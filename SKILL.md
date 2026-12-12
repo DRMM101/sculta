@@ -93,6 +93,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 | `loft([(z, [(x,y), ...]), ...], segs=24)` | Multi-section smooth loft (`segs` 8..2048; warns if clamped) |
 | `loft([...], segs=, between=N)` | `between` adds N extra rings per gap, smooth along the height (shape-preserving cubic: passes through every section, never overshoots a step); 0 = straight segments (default) |
 | `ring([(x,y), ...], z, per_span=8)` | Loft section `(z, points)` from a closed C2 spline through every point (centripetal spacing, no loops) |
+| Branching / holes | One `loft` per lobe or hole over the heights where it exists, then `body \| add(lobe) \| cut(bore)`; overlap lobes into the body rather than meeting it face to face |
 | `thread(r0, r1, pitch, turns)` | Watertight helical screw thread |
 | `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | Curved handle / arc sweep |
 | `tube([(x,y,z), ...], r=0.08)` | Polyline pipe sweep |
