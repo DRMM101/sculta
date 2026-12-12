@@ -282,7 +282,7 @@ impl Val {
 }
 
 const MAX_PARSE_DEPTH: usize = 128;
-const MAX_BATCH_POINTS: usize = 512;
+const MAX_BATCH_POINTS: usize = 2048;
 
 /// Every item of a non-empty list as a mesh (a list piped or passed where a mesh is expected).
 fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
@@ -301,8 +301,8 @@ fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
         })
         .collect()
 }
-const MAX_COMP_ITERS: usize = 512;
-const MAX_TOTAL_COMP_STEPS: usize = 8192;
+const MAX_COMP_ITERS: usize = 4096;
+const MAX_TOTAL_COMP_STEPS: usize = 65536;
 const MAX_MACRO_DEPTH: usize = 16;
 const MAX_MACRO_CALLS: usize = 2048;
 
@@ -1383,78 +1383,109 @@ impl<'a> Parser<'a> {
         if body_start == for_pos {
             return Err(format!("{ctx}: missing expression before 'for'"));
         }
-        self.pos = for_pos + 1; // past 'for'
-        let var_name = match self.bump() {
-            Tok::Ident(s) if !matches!(s.as_str(), "for" | "in" | "def") => s,
-            other => {
-                return Err(format!(
-                    "{ctx}: expected loop variable name after 'for', got {}",
-                    other.describe()
-                ))
+        // One or more `for name in range(...)` clauses; the first is the outermost loop, as in
+        // Python, so `[f(x, y) for x in range(3) for y in range(4)]` runs y inside x.
+        struct Clause {
+            name: String,
+            start: i64,
+            step: i64,
+            count: usize,
+        }
+        let mut clauses: Vec<Clause> = Vec::new();
+        self.pos = for_pos;
+        while matches!(self.peek(), Tok::Ident(s) if s == "for") {
+            self.pos += 1; // past 'for'
+            let var_name = match self.bump() {
+                Tok::Ident(s) if !matches!(s.as_str(), "for" | "in" | "def") => s,
+                other => {
+                    return Err(format!(
+                        "{ctx}: expected loop variable name after 'for', got {}",
+                        other.describe()
+                    ))
+                }
+            };
+            match self.bump() {
+                Tok::Ident(ref s) if s == "in" => {}
+                other => return Err(format!("{ctx}: expected 'in' after '{var_name}', got {}", other.describe())),
             }
-        };
-        match self.bump() {
-            Tok::Ident(ref s) if s == "in" => {}
-            other => return Err(format!("{ctx}: expected 'in' after '{var_name}', got {}", other.describe())),
-        }
-        match self.bump() {
-            Tok::Ident(ref s) if s == "range" => {}
-            other => return Err(format!("{ctx}: expected 'range(...)' after 'in', got {}", other.describe())),
-        }
-        let (r_pos, r_kw) = self.parse_call_args()?;
-        if !r_kw.is_empty() {
-            return Err(format!("{ctx}: range() accepts positional arguments only"));
-        }
-        let (start, stop, step) = match r_pos.len() {
-            1 => (0i64, whole_int(r_pos[0].as_num(&ctx)?, &ctx)?, 1i64),
-            2 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                1i64,
-            ),
-            3 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[2].as_num(&ctx)?, &ctx)?,
-            ),
-            n => return Err(format!("{ctx}: range() takes 1 to 3 arguments, got {n}")),
-        };
-        if step == 0 {
-            return Err(format!("{ctx}: range() step must not be 0"));
+            match self.bump() {
+                Tok::Ident(ref s) if s == "range" => {}
+                other => return Err(format!("{ctx}: expected 'range(...)' after 'in', got {}", other.describe())),
+            }
+            let (r_pos, r_kw) = self.parse_call_args()?;
+            if !r_kw.is_empty() {
+                return Err(format!("{ctx}: range() accepts positional arguments only"));
+            }
+            let (start, stop, step) = match r_pos.len() {
+                1 => (0i64, whole_int(r_pos[0].as_num(&ctx)?, &ctx)?, 1i64),
+                2 => (
+                    whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
+                    whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
+                    1i64,
+                ),
+                3 => (
+                    whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
+                    whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
+                    whole_int(r_pos[2].as_num(&ctx)?, &ctx)?,
+                ),
+                n => return Err(format!("{ctx}: range() takes 1 to 3 arguments, got {n}")),
+            };
+            if step == 0 {
+                return Err(format!("{ctx}: range() step must not be 0"));
+            }
+            let count_i64: i64 = if step > 0 {
+                if stop <= start {
+                    0
+                } else {
+                    (stop - start + step - 1) / step
+                }
+            } else if stop >= start {
+                0
+            } else {
+                (start - stop + (-step) - 1) / (-step)
+            };
+            if count_i64 as usize > MAX_COMP_ITERS {
+                return Err(format!(
+                    "{ctx}: range count ({count_i64}) exceeds limit ({MAX_COMP_ITERS})"
+                ));
+            }
+            clauses.push(Clause { name: var_name, start, step, count: count_i64 as usize });
         }
         self.expect(&Tok::RBracket)?;
         let after_bracket = self.pos;
 
-        let count_i64: i64 = if step > 0 {
-            if stop <= start {
-                0
-            } else {
-                (stop - start + step - 1) / step
+        // Total items across all clauses, checked before anything is evaluated.
+        let mut total: usize = 1;
+        for c in &clauses {
+            total = total.saturating_mul(c.count);
+            if total > MAX_COMP_ITERS {
+                return Err(format!("{ctx}: {total} iterations exceed limit ({MAX_COMP_ITERS})"));
             }
-        } else if stop >= start {
-            0
-        } else {
-            (start - stop + (-step) - 1) / (-step)
-        };
-        if count_i64 as usize > MAX_COMP_ITERS {
-            return Err(format!(
-                "{ctx}: range count ({count_i64}) exceeds limit ({MAX_COMP_ITERS})"
-            ));
         }
-        let count = count_i64 as usize;
+        // Names bound by more than one clause would shadow each other; refuse instead of guessing.
+        for (i, c) in clauses.iter().enumerate() {
+            if clauses[..i].iter().any(|o| o.name == c.name) {
+                return Err(format!("{ctx}: loop variable '{}' is used by two 'for' clauses", c.name));
+            }
+        }
 
-        let prev_var = self.vars.get(&var_name).cloned();
+        let prev_vars: Vec<Option<Val>> = clauses.iter().map(|c| self.vars.get(&c.name).cloned()).collect();
         let eval_res: Result<Vec<Val>, String> = (|| {
-            let mut out = Vec::with_capacity(count);
-            for idx in 0..count {
+            let mut out = Vec::with_capacity(total);
+            for flat in 0..total {
                 self.comp_steps += 1;
                 if self.comp_steps > MAX_TOTAL_COMP_STEPS {
                     return Err(format!(
                         "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
                     ));
                 }
-                let cur_val = start + (idx as i64) * step;
-                self.vars.insert(var_name.clone(), Val::Num(cur_val as f64));
+                // Decode `flat` into one index per clause, last clause varying fastest.
+                let mut rest = flat;
+                for c in clauses.iter().rev() {
+                    let idx = rest % c.count;
+                    rest /= c.count;
+                    self.vars.insert(c.name.clone(), Val::Num((c.start + idx as i64 * c.step) as f64));
+                }
                 self.pos = body_start;
                 let item = self.parse_pipe()?;
                 if self.pos != for_pos {
@@ -1469,12 +1500,14 @@ impl<'a> Parser<'a> {
             Ok(out)
         })();
 
-        match prev_var {
-            Some(v) => {
-                self.vars.insert(var_name, v);
-            }
-            None => {
-                self.vars.remove(&var_name);
+        for (c, prev) in clauses.iter().zip(prev_vars) {
+            match prev {
+                Some(v) => {
+                    self.vars.insert(c.name.clone(), v);
+                }
+                None => {
+                    self.vars.remove(&c.name);
+                }
             }
         }
         self.pos = after_bracket;

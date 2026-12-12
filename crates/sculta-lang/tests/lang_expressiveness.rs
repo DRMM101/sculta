@@ -98,9 +98,9 @@ reg = extrude2d([(0, 0), (2, 0), (2, 2), (0, 2)], 0, 1)
     assert!(MeshInvariants::compute(s2.get_part("rev_pins").unwrap()).watertight);
     assert!(MeshInvariants::compute(s2.get_part("reg").unwrap()).watertight);
 
-    // Safety limits: >512 iterations, step == 0, non-integer bounds
+    // Safety limits: >4096 iterations, step == 0, non-integer bounds
     let mut s_err = Scene::new();
-    let err_cap = eval_script(&mut s_err, Dialect::Pipe, "xs = [i for i in range(513)]").unwrap_err();
+    let err_cap = eval_script(&mut s_err, Dialect::Pipe, "xs = [i for i in range(4097)]").unwrap_err();
     assert!(err_cap.contains("exceeds limit"), "err={err_cap}");
 
     let err_zero = eval_script(&mut s_err, Dialect::Pipe, "xs = [i for i in range(0, 10, 0)]").unwrap_err();
@@ -800,6 +800,77 @@ fn test_branching_lobes_and_through_hole_by_lofting_each_chain_then_add_and_cut(
     // (about 12,000) and body plus the whole lobe (about 13,300).
     assert!(m.aabb().max.x > 14.0, "lobe missing: max x = {}", m.aabb().max.x);
     assert!((11_500.0..14_500.0).contains(&inv.signed_volume), "volume {}", inv.signed_volume);
+}
+
+#[test]
+fn test_nested_list_comprehension_runs_first_for_outermost() {
+    // Two `for` clauses, as in Python: x is the outer loop, y the inner one.
+    let (s, _) = eval_strict("m = box(1, 1, 1, at=[(x * 10, y * 3, 0) for x in range(3) for y in range(4)])\n");
+    let m = s.get_part("m").unwrap();
+    let inv = MeshInvariants::compute(m);
+    assert_eq!(inv.components, 12, "3 x 4 boxes");
+    let bb = m.aabb();
+    assert!((bb.min.x + 0.5).abs() < 1e-9 && (bb.max.x - 20.5).abs() < 1e-9, "{bb:?}");
+    assert!((bb.min.y + 0.5).abs() < 1e-9 && (bb.max.y - 9.5).abs() < 1e-9, "{bb:?}");
+
+    // Three clauses, a clause whose range is empty, and a negative step.
+    let (s, _) = eval_strict("m = box(1, 1, 1, at=[(a * 3, b * 3, c * 3) for a in range(2) for b in range(3, 0, -1) for c in range(2)])\n");
+    assert_eq!(MeshInvariants::compute(s.get_part("m").unwrap()).components, 12);
+    let (s, _) = eval_strict("a = box(1, 1, 1)\nm = box(1, 1, 1, at=[(i, j, 0) for i in range(2) for j in range(0)]) | add(a)\n");
+    assert!(s.get_part("m").is_ok());
+
+    // The whole comprehension is capped, not each clause, and a repeated variable is refused.
+    let mut sc = Scene::new();
+    let e = eval_script(&mut sc, Dialect::Pipe, "xs = [i for i in range(100) for j in range(100)]").unwrap_err();
+    assert!(e.contains("exceed limit"), "{e}");
+    let e = eval_script(&mut sc, Dialect::Pipe, "xs = [i for i in range(3) for i in range(3)]").unwrap_err();
+    assert!(e.contains("used by two"), "{e}");
+    // The loop variables are restored afterwards.
+    let (s, _) = eval_strict("i = 7\nm = box(i, 1, 1, at=[(a, b, 0) for a in range(2) for b in range(2)])\nk = box(i, 2, 3)\n");
+    assert!((s.get_part("k").unwrap().aabb().size().x - 7.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_compound_cutter_with_many_separate_holes_matches_cut_at_list() {
+    // A perforation grid built as ONE compound cutter. Past 64 separate shells the localized
+    // boolean used to fall back to a single window over the whole cutter and left a non-manifold
+    // seam on a plate with spread-out holes (64 holes passed, 81+ failed).
+    let a32 = 0.5 * 32.0 * 4.0 * (std::f64::consts::TAU / 32.0).sin(); // area of a 32-gon of radius 2
+    for n in [81usize, 200] {
+        let pos = |i: usize| format!("({}, {}, 0)", (i % 25) as f64 * 8.0 - 96.0, (i / 25) as f64 * 8.0 - 96.0);
+        let list = (0..n).map(pos).collect::<Vec<_>>().join(", ");
+        let compound = format!("plate = box(200, 200, 3)\nholes = cyl(2, 10, at=[{list}])\nm = plate | cut(holes)\n");
+        let per_hole = format!("plate = box(200, 200, 3)\nh = cyl(2, 10)\nm = plate | cut(h, at=[{list}])\n");
+        let (s1, _) = eval_strict(&compound);
+        let (s2, _) = eval_strict(&per_hole);
+        let (m1, m2) = (s1.get_part("m").unwrap(), s2.get_part("m").unwrap());
+        let inv = MeshInvariants::compute(m1);
+        assert!(inv.is_valid_solid(), "n={n}: {inv:?}");
+        assert!(!has_self_intersections(m1), "n={n}");
+        assert_eq!(inv.genus as usize, n, "n={n}: every hole goes through");
+        let expect = 200.0 * 200.0 * 3.0 - n as f64 * a32 * 3.0;
+        assert!((inv.signed_volume - expect).abs() < 1e-6 * expect, "n={n}: {} vs {expect}", inv.signed_volume);
+        let v2 = MeshInvariants::compute(m2).signed_volume;
+        assert!((inv.signed_volume - v2).abs() < 1e-9 * v2.abs(), "n={n}: compound {} vs list {v2}", inv.signed_volume);
+    }
+}
+
+#[test]
+fn test_compound_tool_with_many_separate_posts_unions_cleanly() {
+    let list = (0..150)
+        .map(|i| format!("({}, {}, 6.5)", (i % 25) as f64 * 8.0 - 96.0, (i / 25) as f64 * 8.0 - 96.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (s, _) = eval_strict(&format!("plate = box(200, 200, 3)\nposts = cyl(2, 10, at=[{list}])\nm = plate | add(posts)\n"));
+    let m = s.get_part("m").unwrap();
+    let inv = MeshInvariants::compute(m);
+    assert!(inv.is_valid_solid(), "{inv:?}");
+    assert!(!has_self_intersections(m));
+    assert_eq!((inv.genus as usize, inv.components as usize), (0, 1));
+    // Each post (z 1.5 to 11.5) stands on the plate's top face, touching it flush.
+    let a32 = 0.5 * 32.0 * 4.0 * (std::f64::consts::TAU / 32.0).sin();
+    let expect = 200.0 * 200.0 * 3.0 + 150.0 * a32 * 10.0;
+    assert!((inv.signed_volume - expect).abs() < 1e-6 * expect, "{} vs {expect}", inv.signed_volume);
 }
 
 #[test]

@@ -4530,6 +4530,9 @@ pub fn boolean_op_owned_certified(
     b_name: Option<&str>,
     op_id: u32,
 ) -> Result<(PolyMesh, (bool, bool)), String> {
+    if let Some(tools) = split_many_shells(b, op) {
+        return boolean_batch_owned_certified(a, known_a_certs, &tools, op, b_name, op_id);
+    }
     let a_certs = known_a_certs.unwrap_or_else(|| a.certificates());
     boolean_op_owned_step(a, a_certs, b, op, b_name, op_id, false).map_err(|e| e.1)
 }
@@ -4628,6 +4631,49 @@ fn boolean_op_owned_step(
     Ok((res, (si_ok, manifold_ok)))
 }
 
+/// A tool made of more than [`LOCAL_MAX_WINDOWS`] separate shells (a perforation grid built as
+/// one compound cutter), split into one mesh per shell. The localized boolean keeps one window
+/// per shell only up to that count; beyond it a single window spans the whole cutter and the
+/// seams it leaves on a plate with spread-out holes come out non-manifold. Applying the shells
+/// through [`boolean_batch`] (small spatial groups with a binary-split fallback) is the path
+/// that already handles `cut(h, at=[...])` for hundreds of holes. `None` when the tool has few
+/// shells, so ordinary booleans are unchanged.
+fn split_many_shells(b: &PolyMesh, op: BoolOp) -> Option<Vec<PolyMesh>> {
+    // A shell is at least 4 faces, so this skips the component scan for almost every tool.
+    if op == BoolOp::Intersect || b.faces.len() <= 4 * LOCAL_MAX_WINDOWS {
+        return None;
+    }
+    let groups = connected_face_groups(b);
+    if groups.len() <= LOCAL_MAX_WINDOWS {
+        return None;
+    }
+    let mut remap = vec![u32::MAX; b.verts.len()];
+    let mut out = Vec::with_capacity(groups.len());
+    for group in &groups {
+        let mut sub = PolyMesh::new();
+        sub.materials = b.materials.clone();
+        sub.surfaces = b.surfaces.clone();
+        let mut used: Vec<usize> = Vec::new();
+        for &fi in group {
+            let mut face = b.faces[fi].clone();
+            for v in face.verts.iter_mut() {
+                if remap[*v] == u32::MAX {
+                    remap[*v] = sub.verts.len() as u32;
+                    sub.verts.push(b.verts[*v]);
+                    used.push(*v);
+                }
+                *v = remap[*v] as usize;
+            }
+            sub.faces.push(face);
+        }
+        for v in used {
+            remap[v] = u32::MAX;
+        }
+        out.push(sub);
+    }
+    Some(out)
+}
+
 fn boolean_op_with_certs(
     a: &PolyMesh,
     known_a_certs: Option<(bool, bool)>,
@@ -4637,6 +4683,13 @@ fn boolean_op_with_certs(
     op_id: u32,
     write_certs: bool,
 ) -> Result<(PolyMesh, (bool, bool)), String> {
+    if let Some(tools) = split_many_shells(b, op) {
+        let (mut res, certs) = boolean_batch_certified(a, known_a_certs, &tools, op, b_name, op_id)?;
+        if write_certs {
+            res.add_certificates(certs.0, certs.1);
+        }
+        return Ok((res, certs));
+    }
     let (mut res, mut prov) = boolean_op_unchecked(a, b, op, b_name, op_id, true)?;
     if let Some(msg) = silent_noop_reason(a, b, op, &res) {
         return Err(msg);
