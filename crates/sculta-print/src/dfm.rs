@@ -1241,7 +1241,11 @@ pub fn audit_mesh(
             }
         }
 
-        for p_verts in plateau_verts.values() {
+        // Visit plateaus in a fixed order (by lowest vertex index): the map's order is random, and
+        // it decides which island is reported first.
+        let mut plateaus: Vec<&Vec<usize>> = plateau_verts.values().collect();
+        plateaus.sort_unstable_by_key(|g| g[0]);
+        for p_verts in plateaus {
             let z_p = p_verts
                 .iter()
                 .map(|&vi| mesh.verts[vi].z)
@@ -1329,16 +1333,17 @@ pub fn audit_mesh(
                 }
             }
 
+            let slice_index = SliceFaceIndex::new(&face_z_bounds, z_min, z_max);
             let support_tol = (0.5 * nozzle_mm).max(0.15);
             let mut prev_z = dedup_z.first().copied().unwrap_or(z_min);
             let mut prev_loops: Vec<SliceLoop> = if let Some(&z0) = dedup_z.first() {
-                extract_slice_loops(mesh, z0)
+                extract_slice_loops(mesh, z0, slice_index.as_ref())
             } else {
                 Vec::new()
             };
 
             for &zk in dedup_z.iter().skip(1) {
-                let cur_loops = extract_slice_loops(mesh, zk);
+                let cur_loops = extract_slice_loops(mesh, zk, slice_index.as_ref());
                 let mut refine_loops_cache: Option<Vec<SliceLoop>> = None;
                 for lp in &cur_loops {
                     if lp.is_hole || lp.pts.len() < 3 {
@@ -1348,7 +1353,7 @@ pub fn audit_mesh(
                         let supported_at_layer = if zk - prev_z > layer_h + 1e-6 {
                             let z_ref = (zk - layer_h).max(z_min + 0.25 * layer_h);
                             let ref_loops = refine_loops_cache
-                                .get_or_insert_with(|| extract_slice_loops(mesh, z_ref));
+                                .get_or_insert_with(|| extract_slice_loops(mesh, z_ref, slice_index.as_ref()));
                             is_loop_supported_by_prev(lp, &cur_loops, ref_loops, support_tol)
                         } else {
                             false
@@ -4204,9 +4209,55 @@ struct SliceLoop {
     face_indices: Vec<usize>,
 }
 
-fn extract_slice_loops(mesh: &PolyMesh, z: f64) -> Vec<SliceLoop> {
+/// Faces binned by z extent, so a slice at height `z` visits only the faces that can cross it
+/// instead of every face of the mesh (the floating-island check slices up to ~130 times).
+/// A face is listed in every bin its [zmin, zmax] range overlaps, in ascending face order, so a
+/// bin lists the crossing faces in the same order a full scan would meet them.
+struct SliceFaceIndex {
+    z0: f64,
+    inv_w: f64,
+    bins: Vec<Vec<u32>>,
+}
+
+impl SliceFaceIndex {
+    const BINS: usize = 1024;
+
+    fn new(z_bounds: &[(f64, f64)], z_lo: f64, z_hi: f64) -> Option<Self> {
+        let span = z_hi - z_lo;
+        if !(span.is_finite() && span > 0.0) || z_bounds.len() > u32::MAX as usize {
+            return None;
+        }
+        let mut idx = SliceFaceIndex { z0: z_lo, inv_w: Self::BINS as f64 / span, bins: vec![Vec::new(); Self::BINS] };
+        for (fi, &(lo, hi)) in z_bounds.iter().enumerate() {
+            if !(lo.is_finite() && hi.is_finite()) {
+                return None;
+            }
+            for b in idx.bin(lo)..=idx.bin(hi) {
+                idx.bins[b].push(fi as u32);
+            }
+        }
+        Some(idx)
+    }
+
+    // Monotone in z, so a face with zmin <= z <= zmax always lands in bin(z)'s range.
+    fn bin(&self, z: f64) -> usize {
+        (((z - self.z0) * self.inv_w).floor().max(0.0) as usize).min(Self::BINS - 1)
+    }
+
+    fn faces_at(&self, z: f64) -> &[u32] {
+        &self.bins[self.bin(z)]
+    }
+}
+
+fn extract_slice_loops(mesh: &PolyMesh, z: f64, index: Option<&SliceFaceIndex>) -> Vec<SliceLoop> {
     let mut segs: Vec<SliceSeg> = Vec::new();
-    for fi in 0..mesh.faces.len() {
+    let mut all_faces = 0..mesh.faces.len() as u32;
+    let candidates: &mut dyn Iterator<Item = u32> = match index {
+        Some(ix) => &mut ix.faces_at(z).iter().copied(),
+        None => &mut all_faces,
+    };
+    for fi in candidates {
+        let fi = fi as usize;
         for [ia, ib, ic] in mesh.triangulate_face(fi) {
             if ia >= mesh.verts.len() || ib >= mesh.verts.len() || ic >= mesh.verts.len() {
                 continue;
@@ -5055,6 +5106,33 @@ mod tests {
         assert!(ok.printable);
         let lone = audit_mesh(&make_box(10.0, 10.0, 10.0, 1), p1s, pla, &DfmOptions { clearance_only: true, ..Default::default() });
         assert!(lone.checks.values().all(|s| *s == DfmCheckStatus::Skipped));
+    }
+
+    #[test]
+    fn test_slice_face_index_gives_same_loops_as_full_scan() {
+        use sculta_core::primitives::make_sphere;
+        let mut m = make_sphere(20.0, 48, 24, 1);
+        let mut b = make_box(6.0, 6.0, 30.0, 2);
+        b.translate(Vec3::new(25.0, 0.0, 3.0));
+        m.append_mesh(&b);
+        let bounds: Vec<(f64, f64)> = (0..m.faces.len())
+            .map(|fi| {
+                let zs = m.faces[fi].verts.iter().map(|&v| m.verts[v].z);
+                (zs.clone().fold(f64::INFINITY, f64::min), zs.fold(f64::NEG_INFINITY, f64::max))
+            })
+            .collect();
+        let (lo, hi) = bounds.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+        let ix = SliceFaceIndex::new(&bounds, lo, hi).expect("index");
+        // Includes heights exactly on vertex rows, on the mesh ends and outside it.
+        for z in [lo - 1.0, lo, lo + 0.01, -10.0, 0.0, 3.0, 7.77, 12.5, hi - 0.01, hi, hi + 1.0] {
+            let full = extract_slice_loops(&m, z, None);
+            let fast = extract_slice_loops(&m, z, Some(&ix));
+            assert_eq!(full.len(), fast.len(), "z={z}");
+            for (a, b) in full.iter().zip(&fast) {
+                assert_eq!(a.pts, b.pts, "z={z}");
+                assert_eq!(a.face_indices, b.face_indices, "z={z}");
+            }
+        }
     }
 
     #[test]

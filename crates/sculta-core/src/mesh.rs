@@ -298,13 +298,42 @@ pub fn edge_key(a: usize, b: usize) -> (usize, usize) {
     if a < b { (a, b) } else { (b, a) }
 }
 
+/// Small multiplicative hasher (the rustc "Fx" scheme) for integer-pair keys. SipHash was a
+/// visible share of the time on multi-million-face meshes, and these keys are never attacker
+/// chosen. Deterministic too: iteration order no longer changes from run to run.
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
 /// Adjacency index computed on demand for O(1) topological queries.
 #[derive(Debug, Clone)]
 pub struct EdgeAdjacency {
     /// Undirected edge -> list of incident face indices.
-    pub edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>>,
+    pub edge_faces: FastMap<(usize, usize), SmallVec<[usize; 2]>>,
     /// Directed half-edge (u, v) -> count of faces using it in that direction.
-    pub directed_counts: HashMap<(usize, usize), usize>,
+    pub directed_counts: FastMap<(usize, usize), usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -909,8 +938,11 @@ impl PolyMesh {
     }
 
     pub fn build_adjacency(&self) -> EdgeAdjacency {
-        let mut edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::new();
-        let mut directed_counts: HashMap<(usize, usize), usize> = HashMap::new();
+        // A closed triangle mesh has ~1.5 edges per face and 3 half-edges per face.
+        let mut edge_faces: FastMap<(usize, usize), SmallVec<[usize; 2]>> =
+            FastMap::with_capacity_and_hasher(self.faces.len() * 3 / 2 + 8, Default::default());
+        let mut directed_counts: FastMap<(usize, usize), usize> =
+            FastMap::with_capacity_and_hasher(self.faces.len() * 3 + 8, Default::default());
         for (fi, f) in self.faces.iter().enumerate() {
             let n = f.verts.len();
             for i in 0..n {
