@@ -332,8 +332,19 @@ pub type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
 pub struct EdgeAdjacency {
     /// Undirected edge -> list of incident face indices.
     pub edge_faces: FastMap<(usize, usize), SmallVec<[usize; 2]>>,
-    /// Directed half-edge (u, v) -> count of faces using it in that direction.
-    pub directed_counts: FastMap<(usize, usize), usize>,
+    /// Undirected edge `(lo, hi)` (as [`edge_key`]) -> `[faces using lo->hi, faces using hi->lo]`.
+    /// One entry per edge rather than per half-edge: halves the table on large meshes.
+    pub directed_counts: FastMap<(usize, usize), [u32; 2]>,
+}
+
+impl EdgeAdjacency {
+    /// Number of faces using the directed half-edge `u -> v`.
+    #[inline]
+    pub fn directed_count(&self, u: usize, v: usize) -> usize {
+        self.directed_counts
+            .get(&edge_key(u, v))
+            .map_or(0, |c| c[usize::from(u > v)] as usize)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -941,8 +952,8 @@ impl PolyMesh {
         // A closed triangle mesh has ~1.5 edges per face and 3 half-edges per face.
         let mut edge_faces: FastMap<(usize, usize), SmallVec<[usize; 2]>> =
             FastMap::with_capacity_and_hasher(self.faces.len() * 3 / 2 + 8, Default::default());
-        let mut directed_counts: FastMap<(usize, usize), usize> =
-            FastMap::with_capacity_and_hasher(self.faces.len() * 3 + 8, Default::default());
+        let mut directed_counts: FastMap<(usize, usize), [u32; 2]> =
+            FastMap::with_capacity_and_hasher(self.faces.len() * 3 / 2 + 8, Default::default());
         for (fi, f) in self.faces.iter().enumerate() {
             let n = f.verts.len();
             for i in 0..n {
@@ -952,7 +963,7 @@ impl PolyMesh {
                     continue;
                 }
                 edge_faces.entry(edge_key(u, v)).or_default().push(fi);
-                *directed_counts.entry((u, v)).or_insert(0) += 1;
+                directed_counts.entry(edge_key(u, v)).or_default()[usize::from(u > v)] += 1;
             }
         }
         EdgeAdjacency {

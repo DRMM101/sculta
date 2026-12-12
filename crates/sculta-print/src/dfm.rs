@@ -428,7 +428,6 @@ pub fn audit_mesh(
     let mut face_normals = Vec::with_capacity(n_faces);
     let mut face_areas = Vec::with_capacity(n_faces);
     let mut face_z_bounds = Vec::with_capacity(n_faces);
-    let mut face_aabbs = Vec::with_capacity(n_faces);
     for fi in 0..n_faces {
         face_normals.push(mesh.face_normal(fi));
         face_areas.push(mesh.face_area(fi));
@@ -444,7 +443,6 @@ pub fn audit_mesh(
             (0.0, 0.0)
         };
         face_z_bounds.push(z_pair);
-        face_aabbs.push(f_bb);
     }
 
     stats.volume_mm3 = finite_or_zero(inv.volume);
@@ -474,9 +472,9 @@ pub fn audit_mesh(
                 }
             }
         }
-        for (&(u, v), &cnt) in &adj.directed_counts {
-            if cnt > 1 || !adj.directed_counts.contains_key(&(v, u)) {
-                let ek = if u < v { (u, v) } else { (v, u) };
+        for (&ek, &[fwd, bwd]) in &adj.directed_counts {
+            // Bad: a direction used twice, or an edge used in only one direction.
+            if fwd > 1 || bwd > 1 || (fwd == 0) != (bwd == 0) {
                 if let Some(inc) = adj.edge_faces.get(&ek) {
                     for &fi in inc {
                         bad_faces.insert(fi);
@@ -623,7 +621,15 @@ pub fn audit_mesh(
         if !ez_box.is_valid() {
             continue;
         }
-        for (fi, f_bb) in face_aabbs.iter().enumerate() {
+        // Box recomputed per face here instead of kept for the whole mesh: 48 B/face is ~440 MB
+        // on a 9M-face scene, and this loop runs only for the few exclusion zones.
+        for fi in 0..n_faces {
+            let mut f_bb = Aabb::empty();
+            for &vi in &mesh.faces[fi].verts {
+                if vi < mesh.verts.len() {
+                    f_bb.include(mesh.verts[vi]);
+                }
+            }
             if !f_bb.is_valid() {
                 continue;
             }
@@ -2999,8 +3005,8 @@ struct PatchTri {
 fn is_clean_manifold_edge(adj: &EdgeAdjacency, u: usize, v: usize) -> bool {
     let ek = edge_key(u, v);
     adj.edge_faces.get(&ek).is_some_and(|inc| inc.len() == 2)
-        && adj.directed_counts.get(&(u, v)).copied().unwrap_or(0) == 1
-        && adj.directed_counts.get(&(v, u)).copied().unwrap_or(0) == 1
+        && adj.directed_count(u, v) == 1
+        && adj.directed_count(v, u) == 1
 }
 
 #[inline]
