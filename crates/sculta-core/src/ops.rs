@@ -10,7 +10,7 @@ use crate::curves::{
 };
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
-use crate::mesh::{edge_key, Face, PolyMesh, Tag};
+use crate::mesh::{edge_key, Face, PolyMesh, Tag, TagList};
 use crate::primitives::make_extrude_2d;
 use crate::selector::{EdgeSelector, FaceSelector};
 use smallvec::{smallvec, SmallVec};
@@ -2732,7 +2732,7 @@ pub fn decimate_mesh(
     let ratio = target_ratio.clamp(0.05, 1.0);
     // Triangulate into working mesh
     let mut verts: Vec<Vec3> = mesh.verts.clone();
-    let mut tris: Vec<([usize; 3], u16, SmallVec<[Tag; 2]>)> = Vec::new();
+    let mut tris: Vec<([usize; 3], u16, TagList)> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         for tri in mesh.triangulate_face(fi) {
             if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
@@ -3180,7 +3180,7 @@ pub fn op_vcolor(mesh: &PolyMesh, params: &VColorParams) -> Result<PolyMesh, Str
         let n_verts = out.faces[fi].verts.len();
         let has_prev = out.faces[fi].colors.len() == n_verts;
         let prev_colors = if has_prev {
-            out.faces[fi].colors.clone()
+            out.faces[fi].colors.to_vec()
         } else {
             Vec::new()
         };
@@ -3263,7 +3263,7 @@ pub fn op_vcolor(mesh: &PolyMesh, params: &VColorParams) -> Result<PolyMesh, Str
             }
             new_colors.push(rgba);
         }
-        out.faces[fi].colors = new_colors;
+        out.faces[fi].colors = new_colors.into();
     }
 
     Ok(out)

@@ -379,8 +379,8 @@ fn cleanup_keeps_actual_corner_attributes_and_mesh_metadata() {
         face.uvs = (0..5).map(|i| [i as f32 + 0.25, -(i as f32)]).collect();
         face.colors = (0..5).map(|i| [i as f32 / 8.0, 0.25, 0.75, 0.5]).collect();
         let mut malformed = face.clone();
-        malformed.uvs = vec![[9.0, 8.0]];
-        malformed.colors = vec![[0.1, 0.2, 0.3, 0.4]; 2];
+        malformed.uvs = vec![[9.0, 8.0]].into();
+        malformed.colors = vec![[0.1, 0.2, 0.3, 0.4]; 2].into();
         mesh.faces = vec![
             face.clone(),
             malformed.clone(),

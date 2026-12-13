@@ -1081,7 +1081,7 @@ fn test_snapshot_restores_last_modified_and_mesh_materials() {
     colored.smooth_angle_deg = Some(35.0);
     colored.weighted_normals = true;
     for f in &mut colored.faces {
-        f.uvs = vec![[0.0, 0.0]; f.verts.len()];
+        f.uvs = vec![[0.0, 0.0]; f.verts.len()].into();
     }
     let tri = colored.triangulated();
     assert_eq!(tri.materials, colored.materials);

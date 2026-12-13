@@ -51,9 +51,27 @@ impl std::fmt::Display for Tag {
     }
 }
 
+thread_local! {
+    /// The few distinct tag strings a thread has used lately, so building a mesh face by face
+    /// ("imported", "loft", "top", ...) shares one allocation per string instead of making a
+    /// new one for every face (9M faces were 9M tiny heap blocks).
+    static TAG_CACHE: std::cell::RefCell<Vec<Tag>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl From<&str> for Tag {
     fn from(s: &str) -> Self {
-        Tag(s.into())
+        const CACHE_LEN: usize = 48;
+        TAG_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(t) = cache.iter().find(|t| &*t.0 == s) {
+                return t.clone();
+            }
+            let t = Tag(s.into());
+            if cache.len() < CACHE_LEN && s.len() <= 32 {
+                cache.push(t.clone());
+            }
+            t
+        })
     }
 }
 
@@ -224,18 +242,144 @@ impl Material {
     }
 }
 
+/// Tags of one face. Most faces carry one (or none), so one is held inline.
+pub type TagList = SmallVec<[Tag; 1]>;
+
+/// A growable list that costs a single pointer while empty. Faces carry per-corner UVs and colors
+/// only when a mesh has them; a plain `Vec` would spend 24 bytes on each of the two for every
+/// face (about 0.4 GiB across a 9M-face scene). Reads like a slice; `push`, `clear` and the
+/// other editing calls allocate on first use.
+#[derive(Clone, PartialEq, Default)]
+pub struct SparseVec<T>(Option<Box<Vec<T>>>);
+
+impl<T> SparseVec<T> {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    pub fn push(&mut self, v: T) {
+        self.0.get_or_insert_with(Default::default).push(v);
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        let v = self.0.as_mut()?.pop();
+        if self.0.as_ref().is_some_and(|b| b.is_empty()) {
+            self.0 = None;
+        }
+        v
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        if let Some(b) = self.0.as_mut() {
+            b.truncate(len);
+            if b.is_empty() {
+                self.0 = None;
+            }
+        }
+    }
+
+    pub fn extend_from_slice(&mut self, items: &[T])
+    where
+        T: Clone,
+    {
+        if !items.is_empty() {
+            self.0.get_or_insert_with(Default::default).extend_from_slice(items);
+        }
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        self.0.map_or_else(Vec::new, |b| *b)
+    }
+
+    /// Mutable access to the underlying `Vec` (allocating it), for edits a slice cannot make.
+    pub fn make_vec(&mut self) -> &mut Vec<T> {
+        self.0.get_or_insert_with(Default::default)
+    }
+}
+
+impl<T> std::ops::Deref for SparseVec<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.0.as_ref().map_or(&[], |b| b.as_slice())
+    }
+}
+
+impl<T> std::ops::DerefMut for SparseVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.0.as_mut().map_or(&mut [], |b| b.as_mut_slice())
+    }
+}
+
+impl<T> From<Vec<T>> for SparseVec<T> {
+    fn from(v: Vec<T>) -> Self {
+        if v.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(v)))
+        }
+    }
+}
+
+impl<T> FromIterator<T> for SparseVec<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self::from(iter.into_iter().collect::<Vec<T>>())
+    }
+}
+
+impl<T> Extend<T> for SparseVec<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for v in iter {
+            self.push(v);
+        }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SparseVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SparseVec<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<T: Serialize> Serialize for SparseVec<T> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        <[T] as Serialize>::serialize(self, ser)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for SparseVec<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Vec::<T>::deserialize(de).map(Self::from)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Face {
     pub verts: SmallVec<[usize; 4]>,
     pub lineage: LineageId,
-    pub tags: SmallVec<[Tag; 2]>,
+    pub tags: TagList,
     pub op_id: u32,
     #[serde(default)]
     pub mat_id: u16,
     #[serde(default)]
-    pub uvs: Vec<[f32; 2]>,
+    pub uvs: SparseVec<[f32; 2]>,
     #[serde(default)]
-    pub colors: Vec<[f32; 4]>,
+    pub colors: SparseVec<[f32; 4]>,
     #[serde(default)]
     pub surface: Option<SurfaceRef>,
 }
@@ -251,8 +395,8 @@ impl Clone for Face {
             tags: if self.tags.is_empty() { SmallVec::new() } else { self.tags.clone() },
             op_id: self.op_id,
             mat_id: self.mat_id,
-            uvs: if self.uvs.is_empty() { Vec::new() } else { self.uvs.clone() },
-            colors: if self.colors.is_empty() { Vec::new() } else { self.colors.clone() },
+            uvs: self.uvs.clone(),
+            colors: self.colors.clone(),
             surface: self.surface,
         }
     }
@@ -263,11 +407,11 @@ impl Face {
         Self {
             verts: verts.into(),
             lineage,
-            tags: SmallVec::new(),
+            tags: TagList::new(),
             op_id,
             mat_id: 0,
-            uvs: Vec::new(),
-            colors: Vec::new(),
+            uvs: SparseVec::new(),
+            colors: SparseVec::new(),
             surface: None,
         }
     }
@@ -1105,10 +1249,10 @@ impl PolyMesh {
                     nf.tags = f.tags.clone();
                     nf.mat_id = f.mat_id;
                     if has_uvs {
-                        nf.uvs = vec![f.uvs[ca], f.uvs[cb], f.uvs[cc]];
+                        nf.uvs = vec![f.uvs[ca], f.uvs[cb], f.uvs[cc]].into();
                     }
                     if has_colors {
-                        nf.colors = vec![f.colors[ca], f.colors[cb], f.colors[cc]];
+                        nf.colors = vec![f.colors[ca], f.colors[cb], f.colors[cc]].into();
                     }
                     nf.surface = f.surface;
                     out.faces.push(nf);
@@ -1279,10 +1423,10 @@ impl PolyMesh {
             }
             f.verts = dedup;
             if has_uvs {
-                f.uvs = dedup_uvs;
+                f.uvs = dedup_uvs.into();
             }
             if has_colors {
-                f.colors = dedup_colors;
+                f.colors = dedup_colors.into();
             }
             let v0 = self.verts[f.verts[0]];
             let mut area2 = Vec3::ZERO;
@@ -1567,3 +1711,4 @@ fn point_in_tri_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -
 
 #[cfg(test)]
 mod weld_tests;
+

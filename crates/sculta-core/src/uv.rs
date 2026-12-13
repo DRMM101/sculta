@@ -1841,7 +1841,7 @@ fn unwrap_lscm_inner(
                     tri_cnt += 1;
                 }
             }
-            mesh.faces[fi].uvs = face_uvs;
+            mesh.faces[fi].uvs = face_uvs.into();
         }
     }
 

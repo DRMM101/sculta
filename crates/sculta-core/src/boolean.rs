@@ -23,7 +23,7 @@
 use crate::analytic::SurfaceRef;
 use crate::bvh4::Bvh4;
 use crate::math::{Aabb, Vec3};
-use crate::mesh::{Face, LineageId, PolyMesh, Tag};
+use crate::mesh::{Face, LineageId, PolyMesh, Tag, TagList};
 use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::f64::consts::PI;
@@ -878,9 +878,9 @@ fn emit_poly_tris(
 }
 
 fn intern_tags(
-    tags: &SmallVec<[Tag; 2]>,
+    tags: &TagList,
     extra_tag: Option<&str>,
-    tag_table: &mut Vec<SmallVec<[Tag; 2]>>,
+    tag_table: &mut Vec<TagList>,
 ) -> u32 {
     // Fast-path lookup against existing unique tag sets (typically only 4-10 per mesh!)
     let Some(et) = extra_tag else {
@@ -916,7 +916,7 @@ fn extract_tris(
     extra_tag: Option<&str>,
     mat_remap: &[u16],
     surf_offset: u32,
-    tag_table: &mut Vec<SmallVec<[Tag; 2]>>,
+    tag_table: &mut Vec<TagList>,
 ) -> (Vec<Tri>, Vec<TriMeta>) {
     let cap = mesh.faces.len() * 2;
     let mut out = Vec::with_capacity(cap);
@@ -1483,7 +1483,7 @@ struct PreparedCsgA<'a> {
     /// Split triangles exactly along their intersection segments ([`split_tri_arrangement`]);
     /// off, every cut triangle goes to the plane splitter.
     arrangement: bool,
-    tag_table: Vec<SmallVec<[Tag; 2]>>,
+    tag_table: Vec<TagList>,
     tag_table_a_len: usize,
     merged_mats: Vec<crate::mesh::Material>,
     b_mat_remap: Vec<u16>,
@@ -1553,7 +1553,7 @@ impl<'a> PreparedCsgA<'a> {
             }
         }
 
-        let mut tag_table: Vec<SmallVec<[Tag; 2]>> = Vec::with_capacity(16);
+        let mut tag_table: Vec<TagList> = Vec::with_capacity(16);
         let (tris_a, meta_a, n_src_a, frozen) = match local {
             None => {
                 let (t, m) = extract_tris(a, nf_frame, None, &[], 0, &mut tag_table);
@@ -1806,7 +1806,7 @@ struct PreparedSplice {
     patch_faces: Vec<Face>,
 }
 
-type SavedFaceAttr = (usize, Vec<[f32; 2]>, Vec<[f32; 4]>);
+type SavedFaceAttr = (usize, crate::mesh::SparseVec<[f32; 2]>, crate::mesh::SparseVec<[f32; 4]>);
 
 struct SavedSplice {
     orig_nv: usize,
@@ -2407,7 +2407,7 @@ fn extract_tris_of(
     mesh: &PolyMesh,
     faces: &[usize],
     nf_frame: &NormFrame,
-    tag_table: &mut Vec<SmallVec<[Tag; 2]>>,
+    tag_table: &mut Vec<TagList>,
 ) -> (Vec<Tri>, Vec<TriMeta>) {
     let cap = faces.len() * 2;
     let mut out = Vec::with_capacity(cap);
@@ -2458,7 +2458,7 @@ fn extract_tris_geom_only(
 
 fn assemble_clean_mesh(
     out_tris: Vec<OutTri>,
-    tag_table: &[SmallVec<[Tag; 2]>],
+    tag_table: &[TagList],
     op_id: u32,
     fz: &Frozen,
 ) -> (PolyMesh, usize) {

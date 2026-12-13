@@ -373,7 +373,7 @@ fn test_glb_omits_unused_texcoord0_and_welds_smooth_vertices_without_45deg_split
 
     // 3. Mixed partial-UV primitive group still emits a valid TEXCOORD_0 accessor matching POSITION count
     let mut mixed = make_box(1.0, 1.0, 1.0, 4);
-    mixed.faces[0].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    mixed.faces[0].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].into();
     let mglb = write_glb_bytes(&mixed, true).expect("mixed uv glb");
     let (mjson, _) = parse_glb(&mglb);
     let mattrs = &mjson["meshes"][0]["primitives"][0]["attributes"];

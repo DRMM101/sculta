@@ -202,32 +202,34 @@ pub fn read_stl_bytes_with_limits(bytes: &[u8], lim: &ImportLimits) -> Result<Po
             return Err(lim.face_error("binary STL", Some(n_tris)));
         }
         if is_binary {
-            let mut raw_pts: Vec<[Vec3; 3]> = Vec::with_capacity(n_tris);
+            // Two passes over the bytes instead of staging every triangle's points: the first finds
+            // the bounding box (which sets the weld tolerance), the second welds as it reads.
+            let point = |tri: usize, k: usize| -> Vec3 {
+                let off = 84 + tri * 50 + 12 + k * 12; // skip the 12-byte normal
+                let f = |o: usize| f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]) as f64;
+                Vec3::new(f(off), f(off + 4), f(off + 8))
+            };
             let mut bb = Aabb::empty();
             for i in 0..n_tris {
-                let base = 84 + i * 50 + 12; // skip normal (12 bytes)
-                let mut tri_pts = [Vec3::ZERO; 3];
-                for (k, slot) in tri_pts.iter_mut().enumerate() {
-                    let off = base + k * 12;
-                    let x = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as f64;
-                    let y = f32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]) as f64;
-                    let z = f32::from_le_bytes([bytes[off + 8], bytes[off + 9], bytes[off + 10], bytes[off + 11]]) as f64;
-                    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                for k in 0..3 {
+                    let p = point(i, k);
+                    if !p.is_finite() {
                         return Err("STL contains non-finite vertex".into());
                     }
-                    let p = Vec3::new(x, y, z);
                     bb.include(p);
-                    *slot = p;
                 }
-                raw_pts.push(tri_pts);
             }
             let quant = weld_quant_from_aabb(&bb);
             let mut mesh = PolyMesh::new();
-            let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(n_tris);
-            for tri_pts in raw_pts {
+            mesh.faces.reserve_exact(n_tris);
+            // A closed triangle mesh has about one vertex per two triangles.
+            let mut weld: crate::mesh::FastMap<(i64, i64, i64), usize> =
+                crate::mesh::FastMap::with_capacity_and_hasher(n_tris / 2 + 16, Default::default());
+            for i in 0..n_tris {
                 let mut tri = [0usize; 3];
-                for (k, p) in tri_pts.into_iter().enumerate() {
-                    tri[k] = *weld.entry(weld_key_q(p, quant)).or_insert_with(|| mesh.add_vert(p));
+                for (k, slot) in tri.iter_mut().enumerate() {
+                    let p = point(i, k);
+                    *slot = *weld.entry(weld_key_q(p, quant)).or_insert_with(|| mesh.add_vert(p));
                 }
                 if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
                     mesh.add_face(SmallVec::from_slice(&tri), 0, Some("imported"));
@@ -989,7 +991,7 @@ fn read_glb_geometry(
                         out.faces[fi].mat_id = slot;
                     }
                     if let Some(ref cols) = local_colors {
-                        out.faces[fi].colors = vec![cols[col_ord[0]], cols[col_ord[1]], cols[col_ord[2]]];
+                        out.faces[fi].colors = vec![cols[col_ord[0]], cols[col_ord[1]], cols[col_ord[2]]].into();
                     }
                 }
             }

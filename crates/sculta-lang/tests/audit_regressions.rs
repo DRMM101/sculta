@@ -317,13 +317,14 @@ fn inset_and_bevel_preserve_materials_and_weld_syncs_uvs() {
     assert!(bev.faces.iter().all(|f| f.mat_id == 0));
 
     let mut m = b.clone();
-    m.faces[0].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    m.faces[0].uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].into();
     m.faces[0].colors = vec![
         [1.0, 0.0, 0.0, 1.0],
         [0.0, 1.0, 0.0, 1.0],
         [0.0, 0.0, 1.0, 1.0],
         [1.0, 1.0, 0.0, 1.0],
-    ];
+    ]
+    .into();
     let expected = m.faces[0].clone();
     let positions: Vec<_> = expected
         .verts
