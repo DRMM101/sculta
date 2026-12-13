@@ -45,6 +45,10 @@ pub fn tools_list_json() -> Value {
                         "type": "boolean",
                         "description": "Fail any gap under the clearance limit (default: only gaps under half the limit fail; the rest warn)."
                     },
+                    "per_part_audit": {
+                        "type": "boolean",
+                        "description": "Audit each part as its own print (build volume, islands, overhangs, walls per part; issues name the part) instead of one merged mesh. Far less memory on big scenes; use when the parts are printed separately."
+                    },
                     "near_miss_max_patches": {
                         "type": "integer",
                         "description": "For each part pair under the clearance limit, list up to this many separate near-miss places (closest first) in stats.clearance_patches. Default 20; 0 turns it off (faster)."
@@ -325,6 +329,7 @@ fn handle_print_check(args: &Value, opts: McpOptions<'_>) -> std::result::Result
         min_clearance_mm: opt_f64_arg(args, "min_clearance_mm")?,
         strict_clearance: opt_bool_arg(args, "strict_clearance", false)?,
         clearance_only: opt_bool_arg(args, "clearance_only", false)?,
+        per_part_audit: opt_bool_arg(args, "per_part_audit", false)?,
         clearance_exemptions,
         near_miss_max_patches: match args.get("near_miss_max_patches") {
             None | Some(Value::Null) => DfmOptions::default().near_miss_max_patches,

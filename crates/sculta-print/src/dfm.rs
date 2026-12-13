@@ -51,6 +51,13 @@ pub struct DfmOptions {
     /// and the rest warn (and leave the part printable).
     #[serde(default)]
     pub strict_clearance: bool,
+    /// Audit every part as its own print instead of the whole scene as one merged mesh. Right when
+    /// the parts are printed separately (their build volume, islands, overhangs and wall checks
+    /// then mean something per part, and a part is never "supported" by another one), and it
+    /// needs far less memory on a big scene because no merged copy is built. Clearance between
+    /// parts is unchanged. Issues name their part; checks report the worst status of any part.
+    #[serde(default)]
+    pub per_part_audit: bool,
     /// For each part pair under the clearance limit, list up to this many separate near-miss
     /// patches (closest first) in `stats.clearance_patches`, with the total count. 0 turns it off.
     #[serde(default = "default_near_miss_max")]
@@ -64,6 +71,145 @@ pub struct DfmOptions {
     /// is reported as `skipped`, so a pass here says nothing about printability.
     #[serde(default)]
     pub clearance_only: bool,
+}
+
+/// Parts at least this big are audited one at a time (each audit holds several arrays per face);
+/// smaller ones run on several threads.
+const PER_PART_BIG_FACES: usize = 400_000;
+
+fn worse_status(a: DfmCheckStatus, b: DfmCheckStatus) -> DfmCheckStatus {
+    let rank = |s: DfmCheckStatus| match s {
+        DfmCheckStatus::Fail => 3,
+        DfmCheckStatus::Warn => 2,
+        DfmCheckStatus::Pass => 1,
+        DfmCheckStatus::Skipped => 0,
+    };
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Runs [`audit_mesh`] on every part by itself and combines the reports: face numbers follow the
+/// parts' order (the same numbering the merged scene would have), issue messages are prefixed
+/// with the part name, each check takes the worst status of any part, and the stats add up.
+fn audit_parts_separately(
+    parts: &[(&str, &PolyMesh, std::ops::Range<usize>, Aabb)],
+    printer: &PrinterProfile,
+    material: &MaterialProfile,
+    options: &DfmOptions,
+) -> DfmReport {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut sub = options.clone();
+    sub.per_part_audit = false;
+    let mut results: Vec<Option<DfmReport>> = (0..parts.len()).map(|_| None).collect();
+    let (big, small): (Vec<usize>, Vec<usize>) = (0..parts.len()).partition(|&i| parts[i].1.faces.len() >= PER_PART_BIG_FACES);
+    for &i in &big {
+        results[i] = Some(audit_mesh(parts[i].1, printer, material, &sub));
+    }
+    let threads = pair_threads().min(small.len());
+    if threads < 2 {
+        for &i in &small {
+            results[i] = Some(audit_mesh(parts[i].1, printer, material, &sub));
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let done: Vec<Vec<(usize, DfmReport)>> = std::thread::scope(|sc| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&i) = small.get(k) else { break };
+                            mine.push((i, audit_mesh(parts[i].1, printer, material, &sub)));
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+        });
+        for (i, r) in done.into_iter().flatten() {
+            results[i] = Some(r);
+        }
+    }
+
+    let total_faces = parts.last().map_or(0, |p| p.2.end);
+    let mut checks: BTreeMap<String, DfmCheckStatus> = BTreeMap::new();
+    let mut issues: Vec<DfmIssue> = Vec::new();
+    let mut face_severities: Vec<FaceSeverity> = Vec::with_capacity(total_faces);
+    let mut stats = PrintStats::default();
+    let (mut printable, mut first) = (true, true);
+    let mut com_weight = 0.0f64;
+    for (i, slot) in results.into_iter().enumerate() {
+        let Some(r) = slot else { continue };
+        let (name, _, range, _) = &parts[i];
+        printable &= r.printable;
+        for (k, v) in r.checks {
+            let e = checks.entry(k).or_insert(DfmCheckStatus::Skipped);
+            *e = worse_status(*e, v);
+        }
+        for mut iss in r.issues {
+            iss.message = format!("[{name}] {}", iss.message);
+            for f in &mut iss.affected_faces {
+                *f += range.start;
+            }
+            issues.push(iss);
+        }
+        face_severities.extend(r.face_severities);
+        let st = r.stats;
+        for k in 0..3 {
+            stats.bbox_min_mm[k] = if first { st.bbox_min_mm[k] } else { stats.bbox_min_mm[k].min(st.bbox_min_mm[k]) };
+            stats.bbox_max_mm[k] = if first { st.bbox_max_mm[k] } else { stats.bbox_max_mm[k].max(st.bbox_max_mm[k]) };
+            stats.com_mm[k] += st.com_mm[k] * st.volume_mm3;
+        }
+        com_weight += st.volume_mm3;
+        stats.volume_mm3 += st.volume_mm3;
+        stats.volume_cm3 += st.volume_cm3;
+        stats.surface_area_mm2 += st.surface_area_mm2;
+        stats.bed_contact_area_mm2 += st.bed_contact_area_mm2;
+        stats.height_to_width_ratio = stats.height_to_width_ratio.max(st.height_to_width_ratio);
+        stats.overhang_face_count += st.overhang_face_count;
+        stats.overhang_area_mm2 += st.overhang_area_mm2;
+        stats.bridge_face_count += st.bridge_face_count;
+        stats.unsupported_ceiling_count += st.unsupported_ceiling_count;
+        stats.thin_wall_face_count += st.thin_wall_face_count;
+        stats.min_wall_measured_mm = match (stats.min_wall_measured_mm, st.min_wall_measured_mm) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        stats.floating_island_count += st.floating_island_count;
+        stats.ams_swap_count += st.ams_swap_count;
+        stats.unique_materials = stats.unique_materials.max(st.unique_materials);
+        stats.part_mass_g += st.part_mass_g;
+        stats.purge_mass_g += st.purge_mass_g;
+        stats.total_mass_g += st.total_mass_g;
+        stats.print_time_min += st.print_time_min;
+        stats.swap_time_min += st.swap_time_min;
+        stats.total_time_min += st.total_time_min;
+        first = false;
+    }
+    if com_weight > 0.0 {
+        for k in 0..3 {
+            stats.com_mm[k] /= com_weight;
+        }
+    } else {
+        stats.com_mm = [0.0; 3];
+    }
+    for k in 0..3 {
+        stats.size_mm[k] = stats.bbox_max_mm[k] - stats.bbox_min_mm[k];
+    }
+    DfmReport {
+        printable,
+        printer_id: printer.id.into(),
+        material_id: material.id.into(),
+        checks,
+        issues,
+        stats,
+        face_severities,
+    }
 }
 
 /// Lets one named part pair sit inside a distance band instead of meeting the clearance limit.
@@ -173,6 +319,7 @@ impl Default for DfmOptions {
             slice_step_mm: None,
             clearance_exemptions: Vec::new(),
             strict_clearance: false,
+            per_part_audit: false,
             near_miss_max_patches: default_near_miss_max(),
             near_miss_merge_mm: default_near_miss_merge(),
             clearance_only: false,
@@ -1282,46 +1429,53 @@ pub fn audit_mesh(
                 dsu_union(&mut dsu, u, v);
             }
         }
-        let mut plateau_verts: HashMap<usize, Vec<usize>> = HashMap::new();
-        for vi in 0..n_verts {
-            let root = dsu_find(&mut dsu, vi);
-            plateau_verts.entry(root).or_default().push(vi);
-        }
-
-        // Build vertex->neighbors adjacency from edge keys
-        let mut vert_neighbors: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
-        for &(u, v) in adj.edge_faces.keys() {
-            if u < n_verts && v < n_verts {
-                vert_neighbors[u].push(v);
-                vert_neighbors[v].push(u);
+        // Plateaus (vertex groups joined by level edges), vertex neighbours and vertex faces are
+        // held as flat index tables: millions of tiny per-vertex `Vec`s cost over a GiB of
+        // headers and allocator slack on a 9M-face scene.
+        let roots: Vec<u32> = (0..n_verts).map(|vi| dsu_find(&mut dsu, vi) as u32).collect();
+        let plateau = Csr::build(n_verts, n_verts, |emit| {
+            for (vi, &r) in roots.iter().enumerate() {
+                emit(r as usize, vi as u32);
             }
-        }
-        let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
-        for (fi, f) in mesh.faces.iter().enumerate() {
-            for &vi in &f.verts {
-                if vi < n_verts {
-                    vert_faces[vi].push(fi);
+        });
+        let vert_neighbors = Csr::build(n_verts, 2 * adj.edge_faces.len(), |emit| {
+            for &(u, v) in adj.edge_faces.keys() {
+                if u < n_verts && v < n_verts {
+                    emit(u, v as u32);
+                    emit(v, u as u32);
                 }
             }
-        }
+        });
+        let vert_faces = Csr::build(n_verts, mesh.faces.iter().map(|f| f.verts.len()).sum(), |emit| {
+            for (fi, f) in mesh.faces.iter().enumerate() {
+                for &vi in &f.verts {
+                    if vi < n_verts {
+                        emit(vi, fi as u32);
+                    }
+                }
+            }
+        });
 
-        // Visit plateaus in a fixed order (by lowest vertex index): the map's order is random, and
-        // it decides which island is reported first.
-        let mut plateaus: Vec<&Vec<usize>> = plateau_verts.values().collect();
-        plateaus.sort_unstable_by_key(|g| g[0]);
-        for p_verts in plateaus {
+        // Visit plateaus in a fixed order (by lowest vertex index), so which island is reported
+        // first never depends on hashing: a group is handled when its first vertex comes up.
+        for vi0 in 0..n_verts {
+            let p_verts = plateau.row(roots[vi0] as usize);
+            if p_verts[0] as usize != vi0 {
+                continue;
+            }
             let z_p = p_verts
                 .iter()
-                .map(|&vi| mesh.verts[vi].z)
+                .map(|&vi| mesh.verts[vi as usize].z)
                 .fold(f64::INFINITY, f64::min);
             if z_p <= z_min + bed_tol {
                 continue;
             }
-            let root_p = dsu_find(&mut dsu, p_verts[0]);
+            let root_p = roots[p_verts[0] as usize] as usize;
             let mut has_lower_neighbor = false;
             for &vi in p_verts {
-                for &nb in &vert_neighbors[vi] {
-                    if dsu_find(&mut dsu, nb) != root_p && mesh.verts[nb].z < z_p - 1e-4 {
+                for &nb in vert_neighbors.row(vi as usize) {
+                    let nb = nb as usize;
+                    if roots[nb] as usize != root_p && mesh.verts[nb].z < z_p - 1e-4 {
                         has_lower_neighbor = true;
                         break;
                     }
@@ -1332,8 +1486,8 @@ pub fn audit_mesh(
             }
             let mut has_downward_face = false;
             for &vi in p_verts {
-                for &fi in &vert_faces[vi] {
-                    if face_normals[fi].z < -1e-3 {
+                for &fi in vert_faces.row(vi as usize) {
+                    if face_normals[fi as usize].z < -1e-3 {
                         has_downward_face = true;
                         break;
                     }
@@ -1347,10 +1501,10 @@ pub fn audit_mesh(
                 let mut sum_x = 0.0;
                 let mut sum_y = 0.0;
                 for &vi in p_verts {
-                    sum_x += mesh.verts[vi].x;
-                    sum_y += mesh.verts[vi].y;
-                    for &fi in &vert_faces[vi] {
-                        island_faces.insert(fi);
+                    sum_x += mesh.verts[vi as usize].x;
+                    sum_y += mesh.verts[vi as usize].y;
+                    for &fi in vert_faces.row(vi as usize) {
+                        island_faces.insert(fi as usize);
                     }
                 }
                 let inv_len = 1.0 / (p_verts.len() as f64);
@@ -2231,6 +2385,8 @@ fn audit_scene_with(
     }
 
     let mut empty_part_names: Vec<String> = Vec::new();
+    // Per-part mode builds no merged copy; it needs at least one part to audit.
+    let per_part = options.per_part_audit && !options.clearance_only && raw_parts.iter().any(|(_, p)| !p.faces.is_empty() && !p.verts.is_empty());
     let mut merged = PolyMesh::new();
     let mut merged_faces = 0usize;
     let mut parts: Vec<(&str, &PolyMesh, std::ops::Range<usize>, Aabb)> =
@@ -2240,7 +2396,7 @@ fn audit_scene_with(
             empty_part_names.push(name.to_owned());
             continue;
         }
-        let (start, end) = if options.clearance_only {
+        let (start, end) = if options.clearance_only || per_part {
             // Face numbering of the (unbuilt) merged scene, for the severity map.
             (merged_faces, merged_faces + part.faces.len())
         } else {
@@ -2254,6 +2410,8 @@ fn audit_scene_with(
 
     let mut report = if options.clearance_only {
         clearance_only_report(printer, material, merged_faces)
+    } else if per_part {
+        audit_parts_separately(&parts, printer, material, options)
     } else {
         audit_mesh(&merged, printer, material, options)
     };
@@ -4338,6 +4496,36 @@ struct SliceSeg {
     face_idx: usize,
 }
 
+/// Rows of `u32` values for `rows` keys in one flat array: `row(i)` is the values emitted for key
+/// `i`, in emission order. Built in two passes over the same emitter (count, then fill).
+struct Csr {
+    off: Vec<u32>,
+    idx: Vec<u32>,
+}
+
+impl Csr {
+    fn build(rows: usize, expected: usize, source: impl Fn(&mut dyn FnMut(usize, u32))) -> Self {
+        let mut off = vec![0u32; rows + 1];
+        source(&mut |k, _| off[k + 1] += 1);
+        for i in 0..rows {
+            off[i + 1] += off[i];
+        }
+        let mut idx = vec![0u32; off[rows] as usize];
+        let mut cursor: Vec<u32> = off[..rows].to_vec();
+        source(&mut |k, v| {
+            idx[cursor[k] as usize] = v;
+            cursor[k] += 1;
+        });
+        debug_assert!(idx.len() <= expected.max(idx.len()));
+        Self { off, idx }
+    }
+
+    #[inline]
+    fn row(&self, i: usize) -> &[u32] {
+        &self.idx[self.off[i] as usize..self.off[i + 1] as usize]
+    }
+}
+
 #[derive(Clone)]
 struct SliceLoop {
     pts: Vec<(f64, f64)>,
@@ -5363,6 +5551,44 @@ mod tests {
         // Clear scenes list nothing.
         let clear = audit_scene(&s, p1s, pla, &DfmOptions { min_clearance_mm: Some(0.1), ..base });
         assert!(clear.stats.clearance_patches.is_empty());
+    }
+
+    #[test]
+    fn test_per_part_audit_judges_each_part_by_itself() {
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        let mut s = Scene::new();
+        let mut a = make_box(100.0, 100.0, 20.0, 1);
+        a.translate(Vec3::new(0.0, 0.0, 10.0));
+        let mut b = make_box(100.0, 100.0, 20.0, 2);
+        b.translate(Vec3::new(300.0, 0.0, 10.0)); // far apart: the pair spans more than the bed
+        s.set_part("a", a).unwrap();
+        s.set_part("b", b).unwrap();
+        let merged = audit_scene(&s, p1s, pla, &DfmOptions::default());
+        let per = audit_scene(&s, p1s, pla, &DfmOptions { per_part_audit: true, ..Default::default() });
+        assert_eq!(merged.checks["build_volume"], DfmCheckStatus::Fail, "one print of both does not fit");
+        assert_eq!(per.checks["build_volume"], DfmCheckStatus::Pass, "each part fits on its own");
+        // Same geometry totals, and the severity map keeps the merged face numbering.
+        assert!((per.stats.volume_mm3 - merged.stats.volume_mm3).abs() < 1e-6 * merged.stats.volume_mm3);
+        assert_eq!(per.face_severities.len(), merged.face_severities.len());
+        assert_eq!(per.stats.size_mm, merged.stats.size_mm);
+
+        // A part that is too big by itself fails and the issue names it, with face numbers
+        // inside its own range (b follows a).
+        let mut big = make_box(300.0, 50.0, 20.0, 3);
+        big.translate(Vec3::new(0.0, 500.0, 10.0));
+        s.set_part("zbig", big).unwrap();
+        let per = audit_scene(&s, p1s, pla, &DfmOptions { per_part_audit: true, ..Default::default() });
+        assert_eq!(per.checks["build_volume"], DfmCheckStatus::Fail);
+        let issue = per.issues.iter().find(|i| i.check == "build_volume").unwrap();
+        assert!(issue.message.starts_with("[zbig] "), "{}", issue.message);
+        assert!(!per.printable);
+        // Clearance between parts is still measured, and a scene with one part works too.
+        assert!(per.checks.contains_key("clearance"));
+        let mut one = Scene::new();
+        one.set_part("only", make_box(20.0, 20.0, 20.0, 1)).unwrap();
+        let r = audit_scene(&one, p1s, pla, &DfmOptions { per_part_audit: true, ..Default::default() });
+        assert!(r.printable, "{:?}", r.issues);
     }
 
     #[test]
