@@ -613,8 +613,17 @@ pub fn near_miss_patches(
                 }
                 None => {
                     for u in dst {
-                        if aabb_dist_sq(&t.aabb, &u.aabb) >= best.0 {
+                        let lb = aabb_dist_sq(&t.aabb, &u.aabb);
+                        if lb >= best.0 {
                             continue;
+                        }
+                        // Crossing triangles are at distance 0 although no vertex or edge
+                        // is: the closest-point routine alone would miss them.
+                        if lb == 0.0 {
+                            if let Some(p) = piercing_point(&t.v, &u.v).or_else(|| piercing_point(&u.v, &t.v)) {
+                                best = (0.0, p, p);
+                                break;
+                            }
                         }
                         let c = tri_tri_closest(&t.v, &u.v);
                         if c.0 < best.0 {
@@ -1303,5 +1312,36 @@ mod prepared_tests {
         let t = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0), Vec3::new(0.0, 4.0, 0.0)];
         let samples = coverage_samples(&t);
         assert!(samples.iter().all(|p| p.x >= 0.0 && p.y >= 0.0 && p.x + p.y <= 4.0));
+    }
+
+    #[test]
+    fn near_miss_patches_finds_crossing_surfaces_as_overlap_places() {
+        use crate::primitives::make_box;
+        // Two posts pushed through a plate, far apart: the surfaces cross in two places. Small
+        // meshes take the linear path, and a larger plate takes the tree path; both must agree.
+        let mut plate = make_box(100.0, 20.0, 2.0, 1);
+        plate.translate(Vec3::new(50.0, 0.0, 0.0));
+        let mut posts = make_box(6.0, 6.0, 10.0, 2);
+        posts.translate(Vec3::new(10.0, 0.0, 0.0));
+        let mut p2 = make_box(6.0, 6.0, 10.0, 3);
+        p2.translate(Vec3::new(90.0, 0.0, 0.0));
+        posts.append_mesh(&p2);
+        let opts = NearMissOptions { limit: 1e-6, merge_radius: 5.0, max_patches: 10 };
+        let rep = near_miss_patches((&plate, None), (&posts, None), &opts, None);
+        assert_eq!(rep.total, 2, "{rep:?}");
+        assert!(rep.patches.iter().all(|p| p.distance < 1e-3));
+        // Same with a plate of ten slabs (over 24 triangles, so the tree path runs).
+        let mut big = PolyMesh::new();
+        for k in 0..10 {
+            let mut slab = make_box(10.0, 20.0, 2.0, 4);
+            slab.translate(Vec3::new(5.0 + 10.0 * k as f64, 0.0, 0.0));
+            big.append_mesh(&slab);
+        }
+        let rep2 = near_miss_patches((&big, None), (&posts, None), &opts, None);
+        assert_eq!(rep2.total, 2, "{rep2:?}");
+        // Clear of each other: nothing found.
+        let mut away = posts.clone();
+        away.translate(Vec3::new(0.0, 50.0, 0.0));
+        assert_eq!(near_miss_patches((&plate, None), (&away, None), &opts, None).total, 0);
     }
 }

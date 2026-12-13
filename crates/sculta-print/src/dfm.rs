@@ -382,6 +382,10 @@ pub struct PairNearMisses {
     pub part_b: String,
     /// Patches found; `patches` lists only the closest `near_miss_max_patches` of them.
     pub total: usize,
+    /// The pair intersects: each patch is a place where the surfaces cross or touch (distance 0)
+    /// instead of a place closer than the limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlap: bool,
     pub patches: Vec<PairNearMissPatch>,
 }
 
@@ -2214,9 +2218,24 @@ const PREPARE_MIN_FACES: usize = 1_000;
 
 /// Near-miss patches for each job, in job order, on up to `pair_threads()` threads. A part is
 /// flattened and indexed once (on first use) and shared by every job that touches it.
+/// One pair that wants its near-miss (or overlap) places listed.
+struct PatchJob<'a> {
+    /// Index of the clearance issue the count is added to.
+    issue: usize,
+    a: usize,
+    b: usize,
+    /// Region of `a` left out (an exempt pad whose band was met).
+    zone: Option<&'a ExemptRegion>,
+    /// The pair intersects: find where the surfaces cross rather than where they are close.
+    overlap: bool,
+}
+
+/// Distance under which two triangles count as touching or crossing for overlap places.
+const OVERLAP_LIMIT_MM: f64 = 1e-6;
+
 fn near_miss_jobs(
     parts: &[(&str, &PolyMesh, std::ops::Range<usize>, Aabb)],
-    jobs: &[(usize, usize, usize, Option<&ExemptRegion>)],
+    jobs: &[PatchJob],
     limit: f64,
     options: &DfmOptions,
     parallel: bool,
@@ -2225,7 +2244,9 @@ fn near_miss_jobs(
     use std::sync::OnceLock;
     let prep: Vec<OnceLock<PreparedMesh>> = parts.iter().map(|_| OnceLock::new()).collect();
     let opts = NearMissOptions { limit, merge_radius: options.near_miss_merge_mm, max_patches: options.near_miss_max_patches };
-    let run = |&(_, i, j, zone): &(usize, usize, usize, Option<&ExemptRegion>)| {
+    let run = |job: &PatchJob| {
+        let (i, j, zone) = (job.a, job.b, job.zone);
+        let opts = if job.overlap { NearMissOptions { limit: OVERLAP_LIMIT_MM, ..opts } } else { opts };
         let pi = prep[i].get_or_init(|| PreparedMesh::new(parts[i].1));
         let pj = prep[j].get_or_init(|| PreparedMesh::new(parts[j].1));
         let pts: Vec<Vec3> = zone.map(|z| z.points.iter().map(|&q| Vec3::from_array(q)).collect()).unwrap_or_default();
@@ -2447,7 +2468,7 @@ fn audit_scene_with(
     let mut clearance_status = DfmCheckStatus::Pass;
     // Pairs under the limit that want near-miss patches; measured together on several threads
     // after this loop. (issue index, part i, part j, exempt region to leave out)
-    let mut patch_jobs: Vec<(usize, usize, usize, Option<&ExemptRegion>)> = Vec::new();
+    let mut patch_jobs: Vec<PatchJob> = Vec::new();
 
     let aabb_gap = |bb_a: &Aabb, bb_b: &Aabb| {
         let gx = (bb_a.min.x - bb_b.max.x).max(bb_b.min.x - bb_a.max.x).max(0.0);
@@ -2658,6 +2679,9 @@ fn audit_scene_with(
                 for &fi in &affected {
                     bump(&mut report.face_severities, fi, FaceSeverity::Critical);
                 }
+                if options.near_miss_max_patches > 0 {
+                    patch_jobs.push(PatchJob { issue: report.issues.len(), a: i, b: j, zone: None, overlap: true });
+                }
                 report.issues.push(DfmIssue {
                     check: "clearance".into(),
                     severity: FaceSeverity::Critical,
@@ -2689,7 +2713,7 @@ fn audit_scene_with(
                     bump(&mut report.face_severities, fi, sev);
                 }
                 if options.near_miss_max_patches > 0 {
-                    patch_jobs.push((report.issues.len(), i, j, exempt_zone));
+                    patch_jobs.push(PatchJob { issue: report.issues.len(), a: i, b: j, zone: exempt_zone, overlap: false });
                 }
                 report.issues.push(DfmIssue {
                     check: "clearance".into(),
@@ -2710,17 +2734,19 @@ fn audit_scene_with(
 
     if !patch_jobs.is_empty() {
         let found = near_miss_jobs(&parts, &patch_jobs, min_clearance, options, parallel_pairs);
-        for (&(issue_ix, i, j, _), nm) in patch_jobs.iter().zip(found) {
+        for (job, nm) in patch_jobs.iter().zip(found) {
             if nm.total == 0 {
                 continue;
             }
             if nm.total > 1 {
-                report.issues[issue_ix].message.push_str(&format!("; {} separate near-miss places", nm.total));
+                let what = if job.overlap { "overlap" } else { "near-miss" };
+                report.issues[job.issue].message.push_str(&format!("; {} separate {what} places", nm.total));
             }
             report.stats.clearance_patches.push(PairNearMisses {
-                part_a: parts[i].0.to_owned(),
-                part_b: parts[j].0.to_owned(),
+                part_a: parts[job.a].0.to_owned(),
+                part_b: parts[job.b].0.to_owned(),
                 total: nm.total,
+                overlap: job.overlap,
                 patches: nm.patches.iter().map(PairNearMissPatch::from).collect(),
             });
         }
@@ -5514,6 +5540,51 @@ mod tests {
         let plain: ExemptRegion = serde_json::from_str("{\"points\":[[0,0,0]],\"radius_mm\":2}").unwrap();
         assert_eq!(plain.rule, RegionRule::Centroid);
         assert!(!serde_json::to_string(&plain).unwrap().contains("rule"));
+    }
+
+    #[test]
+    fn test_intersecting_pairs_list_each_overlap_place() {
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        // A plate with two posts pushed through it, far apart: two separate places where the
+        // parts cross.
+        let mut s = Scene::new();
+        let mut plate = make_box(100.0, 20.0, 2.0, 1);
+        plate.translate(Vec3::new(50.0, 0.0, 0.0));
+        let mut posts = make_box(6.0, 6.0, 10.0, 2);
+        posts.translate(Vec3::new(10.0, 0.0, 0.0));
+        let mut p2 = make_box(6.0, 6.0, 10.0, 3);
+        p2.translate(Vec3::new(90.0, 0.0, 0.0));
+        posts.append_mesh(&p2);
+        s.set_part("plate", plate).unwrap();
+        s.set_part("posts", posts).unwrap();
+        let base = DfmOptions { min_clearance_mm: Some(0.75), clearance_only: true, ..Default::default() };
+        let rep = audit_scene(&s, p1s, pla, &base);
+        let issue = rep.issues.iter().find(|i| i.message.contains("intersect")).expect("collision issue");
+        assert!(issue.message.contains("2 separate overlap places"), "{} / patches {:?}", issue.message, rep.stats.clearance_patches);
+        let pair = &rep.stats.clearance_patches[0];
+        assert!(pair.overlap && pair.total == 2, "{pair:?}");
+        assert!(pair.patches.iter().all(|p| p.distance_mm < 1e-3));
+        let xs: Vec<f64> = pair.patches.iter().map(|p| p.closest_a[0]).collect();
+        let (lo, hi) = (xs.iter().cloned().fold(f64::MAX, f64::min), xs.iter().cloned().fold(f64::MIN, f64::max));
+        assert!(lo < 20.0 && hi > 80.0, "one place near each post: {xs:?}");
+        // One post: no suffix, still one patch. Turned off: none listed, collision still reported.
+        let mut one = Scene::new();
+        let mut plate1 = make_box(100.0, 20.0, 2.0, 1);
+        plate1.translate(Vec3::new(50.0, 0.0, 0.0));
+        let mut post1 = make_box(6.0, 6.0, 10.0, 2);
+        post1.translate(Vec3::new(10.0, 0.0, 0.0));
+        one.set_part("plate", plate1).unwrap();
+        one.set_part("post", post1).unwrap();
+        let r1 = audit_scene(&one, p1s, pla, &base);
+        assert_eq!(r1.stats.clearance_patches.len(), 1);
+        assert!(!r1.issues.iter().any(|i| i.message.contains("overlap places")));
+        let off = audit_scene(&s, p1s, pla, &DfmOptions { near_miss_max_patches: 0, ..base.clone() });
+        assert!(off.stats.clearance_patches.is_empty());
+        assert!(off.issues.iter().any(|i| i.message.contains("intersect")));
+        // Serial and parallel agree.
+        let serial = audit_scene_with(&s, p1s, pla, &base, false);
+        assert_eq!(serde_json::to_value(&rep).unwrap(), serde_json::to_value(&serial).unwrap());
     }
 
     #[test]

@@ -250,6 +250,10 @@ pub type TagList = SmallVec<[Tag; 1]>;
 /// face (about 0.4 GiB across a 9M-face scene). Reads like a slice; `push`, `clear` and the
 /// other editing calls allocate on first use.
 #[derive(Clone, PartialEq, Default)]
+#[expect(
+    clippy::box_collection,
+    reason = "the extra box is the point: Option<Box<Vec<T>>> is one pointer wide while empty (a bare Vec is three words) and nearly every face keeps these lists empty"
+)]
 pub struct SparseVec<T>(Option<Box<Vec<T>>>);
 
 impl<T> SparseVec<T> {
