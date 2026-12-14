@@ -2218,6 +2218,58 @@ const PREPARE_MIN_FACES: usize = 1_000;
 
 /// Near-miss patches for each job, in job order, on up to `pair_threads()` threads. A part is
 /// flattened and indexed once (on first use) and shared by every job that touches it.
+/// Flattened triangles and search trees of parts that several pairs share, built when a pair
+/// first needs them and dropped when the last pair that uses the part is done. Holding every
+/// part's copy for the whole run costs about as much memory as the scene itself.
+struct PrepCache<'a> {
+    parts: &'a [(&'a str, &'a PolyMesh, std::ops::Range<usize>, Aabb)],
+    slots: Vec<Option<PrepSlot>>,
+}
+
+struct PrepSlot {
+    mesh: std::sync::Mutex<Option<std::sync::Arc<PreparedMesh>>>,
+    remaining: std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> PrepCache<'a> {
+    /// `uses[k]` is how many pairs will ask for part `k`; parts for which `keep(k, uses)` is
+    /// false are never prepared (their pairs flatten them locally).
+    fn new(
+        parts: &'a [(&'a str, &'a PolyMesh, std::ops::Range<usize>, Aabb)],
+        uses: &[usize],
+        keep: impl Fn(&PolyMesh, usize) -> bool,
+    ) -> Self {
+        let slots = parts
+            .iter()
+            .zip(uses)
+            .map(|(p, &n)| {
+                keep(p.1, n).then(|| PrepSlot {
+                    mesh: std::sync::Mutex::new(None),
+                    remaining: std::sync::atomic::AtomicUsize::new(n),
+                })
+            })
+            .collect();
+        Self { parts, slots }
+    }
+
+    fn acquire(&self, k: usize) -> Option<std::sync::Arc<PreparedMesh>> {
+        let slot = self.slots[k].as_ref()?;
+        let mut guard = slot.mesh.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = guard.get_or_insert_with(|| std::sync::Arc::new(PreparedMesh::new(self.parts[k].1)));
+        Some(std::sync::Arc::clone(shared))
+    }
+
+    /// One pair is done with part `k`; the last one frees it.
+    fn release(&self, k: usize) {
+        use std::sync::atomic::Ordering;
+        if let Some(slot) = &self.slots[k] {
+            if slot.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                *slot.mesh.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+}
+
 /// One pair that wants its near-miss (or overlap) places listed.
 struct PatchJob<'a> {
     /// Index of the clearance issue the count is added to.
@@ -2241,19 +2293,26 @@ fn near_miss_jobs(
     parallel: bool,
 ) -> Vec<sculta_core::spatial::NearMissReport> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::OnceLock;
-    let prep: Vec<OnceLock<PreparedMesh>> = parts.iter().map(|_| OnceLock::new()).collect();
+    let mut uses = vec![0usize; parts.len()];
+    for job in jobs {
+        uses[job.a] += 1;
+        uses[job.b] += 1;
+    }
+    let prep = PrepCache::new(parts, &uses, |_, n| n > 0);
     let opts = NearMissOptions { limit, merge_radius: options.near_miss_merge_mm, max_patches: options.near_miss_max_patches };
     let run = |job: &PatchJob| {
         let (i, j, zone) = (job.a, job.b, job.zone);
         let opts = if job.overlap { NearMissOptions { limit: OVERLAP_LIMIT_MM, ..opts } } else { opts };
-        let pi = prep[i].get_or_init(|| PreparedMesh::new(parts[i].1));
-        let pj = prep[j].get_or_init(|| PreparedMesh::new(parts[j].1));
+        let (pi, pj) = (prep.acquire(i), prep.acquire(j));
         let pts: Vec<Vec3> = zone.map(|z| z.points.iter().map(|&q| Vec3::from_array(q)).collect()).unwrap_or_default();
         let r2 = zone.map_or(0.0, |z| z.radius_mm * z.radius_mm);
         let in_zone = |q: Vec3| pts.iter().any(|&c| (c - q).len_sq() <= r2);
         let skip: Option<&dyn Fn(Vec3) -> bool> = zone.map(|_| &in_zone as &dyn Fn(Vec3) -> bool);
-        near_miss_patches((parts[i].1, Some(pi)), (parts[j].1, Some(pj)), &opts, skip)
+        let out = near_miss_patches((parts[i].1, pi.as_deref()), (parts[j].1, pj.as_deref()), &opts, skip);
+        drop((pi, pj));
+        prep.release(i);
+        prep.release(j);
+        out
     };
     let threads = if parallel { pair_threads().min(jobs.len()) } else { 1 };
     if threads < 2 {
@@ -2299,11 +2358,7 @@ fn measure_pairs_parallel(
         uses[i] += 1;
         uses[j] += 1;
     }
-    let prepared: Vec<Option<PreparedMesh>> = parts
-        .iter()
-        .zip(&uses)
-        .map(|(p, &n)| (n >= PREPARE_MIN_USES && p.1.faces.len() >= PREPARE_MIN_FACES).then(|| PreparedMesh::new(p.1)))
-        .collect();
+    let prepared = PrepCache::new(parts, &uses, |m, n| n >= PREPARE_MIN_USES && m.faces.len() >= PREPARE_MIN_FACES);
     let next = AtomicUsize::new(0);
     let done: Vec<Vec<((usize, usize), PairMeasure)>> = std::thread::scope(|sc| {
         let workers: Vec<_> = (0..threads)
@@ -2313,8 +2368,12 @@ fn measure_pairs_parallel(
                     loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&(i, j)) = order.get(k) else { break };
-                        let (pi, pj) = (prepared[i].as_ref(), prepared[j].as_ref());
-                        mine.push(((i, j), measure_pair((parts[i].0, parts[i].1, pi), (parts[j].0, parts[j].1, pj), options)));
+                        let (pi, pj) = (prepared.acquire(i), prepared.acquire(j));
+                        let m = measure_pair((parts[i].0, parts[i].1, pi.as_deref()), (parts[j].0, parts[j].1, pj.as_deref()), options);
+                        drop((pi, pj));
+                        prepared.release(i);
+                        prepared.release(j);
+                        mine.push(((i, j), m));
                     }
                     mine
                 })
