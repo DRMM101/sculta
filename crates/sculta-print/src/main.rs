@@ -62,7 +62,7 @@ fn print_help() {
         "sculta-print {} — pure-Rust 3D printing DFM audit, orientation & .3mf/.step export\n\
          \n\
          USAGE:\n\
-           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--per-part] [--near-miss-patches <n>] [--near-miss-merge <mm>] [--clearance-only] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--json] [--detail summary|compact|full] [--include-faces]\n\
+           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--per-part] [--min-fillet <mm>] [--near-miss-patches <n>] [--near-miss-merge <mm>] [--clearance-only] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
            sculta-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
@@ -325,6 +325,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut skip_wall_thickness = false;
     let mut strict_clearance = false;
     let mut per_part_audit = false;
+    let mut min_fillet: Option<f64> = None;
     let mut near_miss_max: Option<usize> = None;
     let mut near_miss_merge: Option<f64> = None;
     let mut clearance_only = false;
@@ -358,6 +359,10 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
                     ex.validate().map_err(|e| CliErr::usage(format!("{flag}: {e}")))?;
                 }
                 clearance_exemptions.extend(list);
+            }
+            "--min-fillet" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                min_fillet = Some(parse_pos_f64(v, flag)?);
             }
             "--per-part" => {
                 if inline.is_some() {
@@ -443,6 +448,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
         strict_clearance,
         clearance_only,
         per_part_audit,
+        min_fillet_mm: min_fillet,
         near_miss_max_patches: near_miss_max.unwrap_or(DfmOptions::default().near_miss_max_patches),
         near_miss_merge_mm: near_miss_merge.unwrap_or(DfmOptions::default().near_miss_merge_mm),
         ..Default::default()

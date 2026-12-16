@@ -45,6 +45,10 @@ pub fn tools_list_json() -> Value {
                         "type": "boolean",
                         "description": "Fail any gap under the clearance limit (default: only gaps under half the limit fail; the rest warn)."
                     },
+                    "min_fillet_mm": {
+                        "type": "number",
+                        "description": "Check that inside corners and narrow slots have a fillet of at least this radius (mm); adds a 'fillets' check and an issue per sharper join (distance-field closing; off by default; use >= ~3 voxels)."
+                    },
                     "per_part_audit": {
                         "type": "boolean",
                         "description": "Audit each part as its own print (build volume, islands, overhangs, walls per part; issues name the part) instead of one merged mesh. Far less memory on big scenes; use when the parts are printed separately."
@@ -330,6 +334,7 @@ fn handle_print_check(args: &Value, opts: McpOptions<'_>) -> std::result::Result
         strict_clearance: opt_bool_arg(args, "strict_clearance", false)?,
         clearance_only: opt_bool_arg(args, "clearance_only", false)?,
         per_part_audit: opt_bool_arg(args, "per_part_audit", false)?,
+        min_fillet_mm: opt_f64_arg(args, "min_fillet_mm")?,
         clearance_exemptions,
         near_miss_max_patches: match args.get("near_miss_max_patches") {
             None | Some(Value::Null) => DfmOptions::default().near_miss_max_patches,

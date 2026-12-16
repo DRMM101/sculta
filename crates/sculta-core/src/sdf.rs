@@ -666,6 +666,75 @@ pub fn fillet_mesh(mesh: &PolyMesh, r: f64, mode: FilletMode, voxel: f64, sharp:
     extract_checked(&f, &grid, op_id, "fillet", mesh, &face, sharp).map_err(|e| format!("fillet: {e}"))
 }
 
+/// A place where a join is sharper than a requested fillet radius.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilletGap {
+    /// Centre of the cluster, in model units.
+    pub location: [f64; 3],
+    /// Material a fillet of the checked radius would add there (mm^3 in mm models).
+    pub volume: f64,
+}
+
+/// Result of [`fillet_gaps`].
+#[derive(Debug, Clone, Default)]
+pub struct FilletReport {
+    /// Everything a closing at the checked radius would add, including clusters too small to list.
+    pub total_volume: f64,
+    /// Number of listed-size clusters found; `gaps` holds the largest few.
+    pub count: usize,
+    /// Largest first.
+    pub gaps: Vec<FilletGap>,
+    pub voxel: f64,
+}
+
+/// Finds the joins of `mesh` that are sharper than radius `r`: the places a closing of that radius
+/// (a fillet of every inside corner and narrow slot) would add material. A join that already has a
+/// fillet of at least `r` adds nothing. Resolution-limited: `r` should be at least ~3 voxels, and
+/// additions thinner than three quarters of a voxel are ignored as grid noise.
+pub fn fillet_gaps(mesh: &PolyMesh, r: f64, voxel: f64, max_gaps: usize) -> Result<FilletReport, String> {
+    if !(r.is_finite() && r > 0.0) {
+        return Err("fillet check: radius must be finite and > 0".into());
+    }
+    let bb = mesh.aabb();
+    let (h, auto) = pick_voxel(&bb, voxel, r, 0.25);
+    let band = r + 4.0 * h;
+    let grid = Grid::covering(&bb, r + 4.0 * h, h, auto).map_err(|e| format!("fillet check: {e}"))?;
+    let f0 = mesh_field(&grid, mesh, band).map_err(|e| format!("fillet check: {e}"))?.f;
+    let mut f = f0.clone();
+    let rf = r as f32;
+    // Grow by r, restore true distances, shrink by r: the closed shape.
+    f.iter_mut().for_each(|v| *v -= rf);
+    redistance(&mut f, &grid, band);
+    f.iter_mut().for_each(|v| *v += rf);
+    let tol = 0.75 * h as f32;
+    let [nx, ny, _] = grid.n;
+    let cell = (2.0 * r).max(2.0 * h);
+    let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
+    let mut clusters: std::collections::HashMap<(i64, i64, i64), (usize, Vec3)> = std::collections::HashMap::new();
+    let mut added = 0usize;
+    for (i, (&a, &c)) in f0.iter().zip(&f).enumerate() {
+        // Outside the original by at least a voxel's worth, but inside the closed shape.
+        if a >= tol && c < 0.0 {
+            added += 1;
+            let p = grid.point(i % nx, (i / nx) % ny, i / (nx * ny));
+            let e = clusters.entry(key(p)).or_insert((0, Vec3::ZERO));
+            e.0 += 1;
+            e.1 += p;
+        }
+    }
+    let vox_vol = h * h * h;
+    let min_cluster = 0.05 * r * r * r;
+    let mut gaps: Vec<FilletGap> = clusters
+        .into_values()
+        .map(|(n, sum)| FilletGap { location: (sum / n as f64).to_array(), volume: n as f64 * vox_vol })
+        .filter(|g| g.volume >= min_cluster)
+        .collect();
+    gaps.sort_by(|a, b| b.volume.total_cmp(&a.volume).then_with(|| a.location.partial_cmp(&b.location).unwrap_or(std::cmp::Ordering::Equal)));
+    let count = gaps.len();
+    gaps.truncate(max_gaps);
+    Ok(FilletReport { total_volume: added as f64 * vox_vol, count, gaps, voxel: h })
+}
+
 /// Smooth union (`cut = false`) or smooth subtraction (`cut = true`) of `b` with `a`: the two
 /// surfaces meet through a blend of radius about `k`, like fused clay.
 pub fn smooth_blend(a: &PolyMesh, b: &PolyMesh, k: f64, cut: bool, voxel: f64, sharp: bool, op_id: u32) -> Result<PolyMesh, String> {
@@ -1230,6 +1299,31 @@ mod tests {
         let (lo, hi) = (plate.aabb().min, plate.aabb().max);
         assert!((hi.y - 22.0).abs() < 0.2 && (lo.y - 19.7).abs() < 0.2, "thickness band {}..{}", lo.y, hi.y);
         assert!((hi.x - lo.x - 10.0).abs() < 0.6 && (hi.z - lo.z - 10.0).abs() < 0.6, "footprint {:?} {:?}", lo, hi);
+    }
+
+    #[test]
+    fn fillet_gaps_finds_sharp_joins_and_clears_after_a_fillet() {
+        // A post on a plate with a sharp join, then the same part with a 3 mm fillet at the join.
+        let mut plate = make_box(60.0, 60.0, 6.0, 1);
+        plate.translate(Vec3::new(0.0, 0.0, 3.0));
+        let mut post = crate::primitives::make_cylinder(6.0, 30.0, 64, 2);
+        post.translate(Vec3::new(0.0, 0.0, 6.0 + 15.0 - 1.0));
+        let sharp = crate::boolean::boolean_op(&plate, &post, crate::boolean::BoolOp::Union, None, 3).unwrap();
+        let r = 3.0;
+        let rep = fillet_gaps(&sharp, r, 0.0, 10).unwrap();
+        assert!(rep.count >= 1 && !rep.gaps.is_empty(), "{rep:?}");
+        // A ring (1 - pi/4) r^2 around the post: about 0.215 * 9 * 2 pi * 6 = 73 mm^3.
+        assert!(rep.total_volume > 30.0 && rep.total_volume < 160.0, "{rep:?}");
+        let g = &rep.gaps[0];
+        assert!(g.location[2] > 5.0 && g.location[2] < 9.5, "at the join height: {g:?}");
+        assert!(((g.location[0].powi(2) + g.location[1].powi(2)).sqrt() - 7.5).abs() < 3.0, "next to the post: {g:?}");
+        // After a fillet of that radius the join passes; a smooth sphere has no gaps at all.
+        let filleted = fillet_mesh(&sharp, r, FilletMode::Concave, 0.0, true, 4).unwrap();
+        let after = fillet_gaps(&filleted, r, 0.0, 10).unwrap();
+        assert!(after.total_volume < 0.35 * rep.total_volume, "before {} after {}", rep.total_volume, after.total_volume);
+        let ball = make_sphere(15.0, 64, 32, 5);
+        assert_eq!(fillet_gaps(&ball, 2.0, 0.0, 10).unwrap().count, 0);
+        assert!(fillet_gaps(&ball, 0.0, 0.0, 10).is_err());
     }
 }
 

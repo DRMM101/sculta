@@ -58,6 +58,12 @@ pub struct DfmOptions {
     /// parts is unchanged. Issues name their part; checks report the worst status of any part.
     #[serde(default)]
     pub per_part_audit: bool,
+    /// Check that joins (inside corners and narrow slots) have a fillet of at least this radius:
+    /// adds a `fillets` check and an issue per sharper join, found by closing each part at that
+    /// radius on a distance field (about as costly as a fillet; off by default). Resolution-limited,
+    /// so use a radius of at least ~3 voxels (a quarter of the radius sets the grid).
+    #[serde(default)]
+    pub min_fillet_mm: Option<f64>,
     /// For each part pair under the clearance limit, list up to this many separate near-miss
     /// patches (closest first) in `stats.clearance_patches`, with the total count. 0 turns it off.
     #[serde(default = "default_near_miss_max")]
@@ -106,12 +112,12 @@ fn audit_parts_separately(
     let mut results: Vec<Option<DfmReport>> = (0..parts.len()).map(|_| None).collect();
     let (big, small): (Vec<usize>, Vec<usize>) = (0..parts.len()).partition(|&i| parts[i].1.faces.len() >= PER_PART_BIG_FACES);
     for &i in &big {
-        results[i] = Some(audit_mesh(parts[i].1, printer, material, &sub));
+        results[i] = Some(audit_mesh_core(parts[i].1, printer, material, &sub));
     }
     let threads = pair_threads().min(small.len());
     if threads < 2 {
         for &i in &small {
-            results[i] = Some(audit_mesh(parts[i].1, printer, material, &sub));
+            results[i] = Some(audit_mesh_core(parts[i].1, printer, material, &sub));
         }
     } else {
         let next = AtomicUsize::new(0);
@@ -123,7 +129,7 @@ fn audit_parts_separately(
                         loop {
                             let k = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&i) = small.get(k) else { break };
-                            mine.push((i, audit_mesh(parts[i].1, printer, material, &sub)));
+                            mine.push((i, audit_mesh_core(parts[i].1, printer, material, &sub)));
                         }
                         mine
                     })
@@ -320,6 +326,7 @@ impl Default for DfmOptions {
             clearance_exemptions: Vec::new(),
             strict_clearance: false,
             per_part_audit: false,
+            min_fillet_mm: None,
             near_miss_max_patches: default_near_miss_max(),
             near_miss_merge_mm: default_near_miss_merge(),
             clearance_only: false,
@@ -561,7 +568,65 @@ fn finite_or_zero(v: f64) -> f64 {
     }
 }
 
+/// Fillet check of `parts` at radius `r` (see [`DfmOptions::min_fillet_mm`]): one `fillets`
+/// status for the report and an issue for each of a part's sharpest joins.
+fn fillet_check(report: &mut DfmReport, parts: &[(&str, &PolyMesh)], r: f64, named: bool) {
+    const SHOWN_PER_PART: usize = 5;
+    let mut status = DfmCheckStatus::Skipped;
+    for &(name, mesh) in parts {
+        if mesh.faces.is_empty() || mesh.verts.is_empty() {
+            continue;
+        }
+        let who = if named { format!("[{name}] ") } else { String::new() };
+        match sculta_core::sdf::fillet_gaps(mesh, r, 0.0, SHOWN_PER_PART) {
+            Err(e) => report.issues.push(DfmIssue {
+                check: "fillets".into(),
+                severity: FaceSeverity::Warning,
+                message: format!("{who}fillet check skipped: {e}"),
+                count: 1,
+                affected_faces: Vec::new(),
+                location_mm: None,
+                measured_value: None,
+                threshold_value: Some(r),
+            }),
+            Ok(rep) if rep.count == 0 => status = worse_status(status, DfmCheckStatus::Pass),
+            Ok(rep) => {
+                status = worse_status(status, DfmCheckStatus::Warn);
+                for (k, g) in rep.gaps.iter().enumerate() {
+                    report.issues.push(DfmIssue {
+                        check: "fillets".into(),
+                        severity: FaceSeverity::Warning,
+                        message: format!(
+                            "{who}join sharper than a {r:.2} mm fillet near ({:.1}, {:.1}, {:.1}): a fillet would add {:.1} mm^3 ({} of {} sharp joins, voxel {:.2} mm)",
+                            g.location[0], g.location[1], g.location[2], g.volume, k + 1, rep.count, rep.voxel
+                        ),
+                        count: 1,
+                        affected_faces: Vec::new(),
+                        location_mm: Some(g.location),
+                        measured_value: Some(g.volume),
+                        threshold_value: Some(r),
+                    });
+                }
+            }
+        }
+    }
+    report.checks.insert("fillets".into(), status);
+}
+
 pub fn audit_mesh(
+    mesh: &PolyMesh,
+    printer: &PrinterProfile,
+    material: &MaterialProfile,
+    options: &DfmOptions,
+) -> DfmReport {
+    let mut report = audit_mesh_core(mesh, printer, material, options);
+    if let (Some(r), false) = (options.min_fillet_mm, options.clearance_only) {
+        fillet_check(&mut report, &[("mesh", mesh)], r, false);
+    }
+    report
+}
+
+fn audit_mesh_core(
     mesh: &PolyMesh,
     printer: &PrinterProfile,
     material: &MaterialProfile,
@@ -2493,8 +2558,12 @@ fn audit_scene_with(
     } else if per_part {
         audit_parts_separately(&parts, printer, material, options)
     } else {
-        audit_mesh(&merged, printer, material, options)
+        audit_mesh_core(&merged, printer, material, options)
     };
+    if let (Some(r), false) = (options.min_fillet_mm, options.clearance_only) {
+        let named: Vec<(&str, &PolyMesh)> = parts.iter().map(|p| (p.0, p.1)).collect();
+        fillet_check(&mut report, &named, r, true);
+    }
     if !empty_part_names.is_empty() {
         report.checks.insert("watertight".into(), DfmCheckStatus::Fail);
         report.issues.push(DfmIssue {
@@ -5599,6 +5668,48 @@ mod tests {
         let plain: ExemptRegion = serde_json::from_str("{\"points\":[[0,0,0]],\"radius_mm\":2}").unwrap();
         assert_eq!(plain.rule, RegionRule::Centroid);
         assert!(!serde_json::to_string(&plain).unwrap().contains("rule"));
+    }
+
+    #[test]
+    fn test_min_fillet_check_flags_sharp_joins_and_passes_after_a_fillet() {
+        use sculta_core::boolean::{boolean_op, BoolOp};
+        use sculta_core::primitives::make_cylinder;
+        use sculta_core::sdf::{fillet_mesh, FilletMode};
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        // A post on a plate with a sharp join.
+        let mut plate = make_box(60.0, 60.0, 6.0, 1);
+        plate.translate(Vec3::new(0.0, 0.0, 3.0));
+        let mut post = make_cylinder(6.0, 30.0, 64, 2);
+        post.translate(Vec3::new(0.0, 0.0, 20.0));
+        let sharp = boolean_op(&plate, &post, BoolOp::Union, None, 3).unwrap();
+        let mut s = Scene::new();
+        s.set_part("bracket", sharp.clone()).unwrap();
+        // Off by default: no `fillets` key and nothing else changes.
+        let base = DfmOptions::default();
+        assert!(!audit_scene(&s, p1s, pla, &base).checks.contains_key("fillets"));
+        let opts = DfmOptions { min_fillet_mm: Some(3.0), ..Default::default() };
+        let rep = audit_scene(&s, p1s, pla, &opts);
+        assert_eq!(rep.checks["fillets"], DfmCheckStatus::Warn, "{:?}", rep.issues);
+        let issue = rep.issues.iter().find(|i| i.check == "fillets").unwrap();
+        assert!(issue.message.starts_with("[bracket] join sharper than a 3.00 mm fillet"), "{}", issue.message);
+        assert!(issue.location_mm.unwrap()[2] > 5.0 && issue.location_mm.unwrap()[2] < 9.5, "{issue:?}");
+        // The same part with a 3 mm fillet passes at that radius; a single mesh is not prefixed.
+        let filleted = fillet_mesh(&sharp, 3.0, FilletMode::Concave, 0.0, true, 4).unwrap();
+        let mut s2 = Scene::new();
+        s2.set_part("bracket", filleted).unwrap();
+        let ok = audit_scene(&s2, p1s, pla, &opts);
+        let before = issue.measured_value.unwrap();
+        let after = ok.issues.iter().filter(|i| i.check == "fillets").map(|i| i.measured_value.unwrap_or(0.0)).fold(0.0, f64::max);
+        assert!(after < 0.35 * before, "sharpest gap {before} -> {after}");
+        let single = audit_mesh(&sharp, p1s, pla, &opts);
+        let i1 = single.issues.iter().find(|i| i.check == "fillets").unwrap();
+        assert!(i1.message.starts_with("join sharper"), "{}", i1.message);
+        // Per-part mode and clearance-only mode behave: per-part checks each part, clearance-only skips it.
+        let per = audit_scene(&s, p1s, pla, &DfmOptions { per_part_audit: true, ..opts.clone() });
+        assert_eq!(per.checks["fillets"], DfmCheckStatus::Warn);
+        let co = audit_scene(&s, p1s, pla, &DfmOptions { clearance_only: true, ..opts });
+        assert!(!co.checks.contains_key("fillets"));
     }
 
     #[test]
