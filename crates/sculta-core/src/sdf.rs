@@ -42,10 +42,12 @@ impl Grid {
         let size = bb.size() + Vec3::splat(2.0 * margin);
         let mut h = voxel;
         loop {
+            // Saturating: a tiny voxel makes the cast saturate to usize::MAX, and `+ 1` on that
+            // wrapped to 0 in release builds, which slipped past the MAX_VOXELS check.
             let n = [
-                (size.x / h).ceil() as usize + 1,
-                (size.y / h).ceil() as usize + 1,
-                (size.z / h).ceil() as usize + 1,
+                ((size.x / h).ceil() as usize).saturating_add(1),
+                ((size.y / h).ceil() as usize).saturating_add(1),
+                ((size.z / h).ceil() as usize).saturating_add(1),
             ];
             let total = n[0].saturating_mul(n[1]).saturating_mul(n[2]);
             if total <= MAX_VOXELS {
@@ -697,6 +699,15 @@ pub fn fillet_gaps(mesh: &PolyMesh, r: f64, voxel: f64, max_gaps: usize) -> Resu
     }
     let bb = mesh.aabb();
     let (h, auto) = pick_voxel(&bb, voxel, r, 0.25);
+    // A grid that cannot resolve the radius sees no gap at all, which reads as a pass. Refuse
+    // instead: either the caller's voxel is too coarse, or the part is so large that the
+    // auto spacing (never finer than 1/220 of the longest side) is.
+    if h > r / 3.0 * (1.0 + 1e-9) {
+        return Err(format!(
+            "fillet check: radius {r:.3} is under 3 grid cells (voxel {h:.3}); use a radius of at least {:.3} or check the part in smaller pieces",
+            3.0 * h
+        ));
+    }
     let band = r + 4.0 * h;
     let grid = Grid::covering(&bb, r + 4.0 * h, h, auto).map_err(|e| format!("fillet check: {e}"))?;
     let f0 = mesh_field(&grid, mesh, band).map_err(|e| format!("fillet check: {e}"))?.f;
@@ -722,11 +733,45 @@ pub fn fillet_gaps(mesh: &PolyMesh, r: f64, voxel: f64, max_gaps: usize) -> Resu
             e.1 += p;
         }
     }
+    // One gap that straddles a cell boundary must not split into pieces that each fall below the
+    // size filter: merge cells that touch (26-neighbourhood) before filtering.
+    let keys: Vec<(i64, i64, i64)> = clusters.keys().copied().collect();
+    let index: std::collections::HashMap<(i64, i64, i64), usize> = keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+    let mut parent: Vec<usize> = (0..keys.len()).collect();
+    fn root(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for (i, k) in keys.iter().enumerate() {
+        for (dx, dy, dz) in (-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| (x, y, z)))) {
+            if let Some(&j) = index.get(&(k.0 + dx, k.1 + dy, k.2 + dz)) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                if a != b {
+                    parent[a] = b;
+                }
+            }
+        }
+    }
+    // Volume is the whole merged gap; the location is the densest cell's centroid, so it is a point
+    // on the join (the centroid of a ring-shaped gap would sit on the post's axis, in empty space).
+    let mut merged: std::collections::HashMap<usize, (usize, usize, Vec3)> = std::collections::HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        let (n, sum) = clusters[k];
+        let e = merged.entry(root(&mut parent, i)).or_insert((0, 0, Vec3::ZERO));
+        e.0 += n;
+        if n > e.1 {
+            e.1 = n;
+            e.2 = sum / n as f64;
+        }
+    }
     let vox_vol = h * h * h;
     let min_cluster = 0.05 * r * r * r;
-    let mut gaps: Vec<FilletGap> = clusters
+    let mut gaps: Vec<FilletGap> = merged
         .into_values()
-        .map(|(n, sum)| FilletGap { location: (sum / n as f64).to_array(), volume: n as f64 * vox_vol })
+        .map(|(n, _, at)| FilletGap { location: at.to_array(), volume: n as f64 * vox_vol })
         .filter(|g| g.volume >= min_cluster)
         .collect();
     gaps.sort_by(|a, b| b.volume.total_cmp(&a.volume).then_with(|| a.location.partial_cmp(&b.location).unwrap_or(std::cmp::Ordering::Equal)));
@@ -1299,6 +1344,40 @@ mod tests {
         let (lo, hi) = (plate.aabb().min, plate.aabb().max);
         assert!((hi.y - 22.0).abs() < 0.2 && (lo.y - 19.7).abs() < 0.2, "thickness band {}..{}", lo.y, hi.y);
         assert!((hi.x - lo.x - 10.0).abs() < 0.6 && (hi.z - lo.z - 10.0).abs() < 0.6, "footprint {:?} {:?}", lo, hi);
+    }
+
+    #[test]
+    fn fillet_gaps_refuses_a_grid_too_coarse_for_the_radius_and_survives_tiny_voxels() {
+        // 400 mm plate: auto spacing is capped at longest/220 (~1.8 mm), too coarse for r = 1.
+        let plate = make_box(400.0, 400.0, 6.0, 1);
+        let e = fillet_gaps(&plate, 1.0, 0.0, 5).unwrap_err();
+        assert!(e.contains("under 3 grid cells"), "{e}");
+        // An explicit voxel coarser than r/3 is refused too, not silently reported as clean.
+        assert!(fillet_gaps(&make_box(20.0, 20.0, 6.0, 1), 1.0, 0.8, 5).is_err());
+        // A voxel so small that size/h overflows usize must be an error, not a wrapped grid.
+        assert!(offset_mesh(&make_box(10.0, 10.0, 10.0, 1), 1.0, 1e-18, false, 1).is_err());
+    }
+
+    #[test]
+    fn fillet_gaps_merges_a_gap_that_straddles_a_cluster_cell_boundary() {
+        // The same post-on-plate join, slid along x so the world-aligned cluster cells (2r wide)
+        // cut it at different places: the reported total must not change with the offset.
+        let counts: Vec<(usize, f64)> = [0.0, 1.1, 2.3, 3.7]
+            .iter()
+            .map(|dx| {
+                let mut plate = make_box(60.0, 60.0, 6.0, 1);
+                plate.translate(Vec3::new(*dx, 0.0, 3.0));
+                let mut post = crate::primitives::make_cylinder(6.0, 30.0, 64, 2);
+                post.translate(Vec3::new(*dx, 0.0, 20.0));
+                let m = crate::boolean::boolean_op(&plate, &post, crate::boolean::BoolOp::Union, None, 3).unwrap();
+                let r = fillet_gaps(&m, 3.0, 0.0, 5).unwrap();
+                (r.count, r.gaps.iter().map(|g| g.volume).sum::<f64>())
+            })
+            .collect();
+        for (c, v) in &counts {
+            assert_eq!(*c, 1, "one join, one gap: {counts:?}");
+            assert!((v - counts[0].1).abs() < 0.25 * counts[0].1, "{counts:?}");
+        }
     }
 
     #[test]

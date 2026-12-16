@@ -82,13 +82,21 @@ A JSON list. Names are scene part names, in either order.
 The rules differ only for coarse triangles at the region's edge. Pairs that passed only because of an exemption
 are listed in `stats.exempt_clearance_pairs`.
 
+The file is checked strictly: an unknown field (a misspelt `region`, say) is an error rather than ignored, because
+a dropped `region` would turn a local exemption into a pair-wide one. A pair may appear only once, in either order;
+list every glue pad of that pair in the one `region.points`.
+
+Clearance-only, per-part, strict-clearance and exemptions need a scene of several parts. On a single STL/OBJ they
+are ignored, and the report says so in a `single mesh input` warning instead of passing silently.
+
 ## Fillet radius at joins (`--min-fillet`)
 
 Reports every inside corner or narrow slot sharper than the given radius. A join with a fillet of at least that
 radius passes; elsewhere the check finds what a fillet of that radius would add and where. It builds a distance
 field of each part (grid spacing a quarter of the radius, never finer than 1/220 of the part's longest side), so
-use a radius of at least about three grid cells. A part too large for the grid reports `fillet check skipped` with
-the voxel size to use instead.
+use a radius of at least three grid cells. When the grid cannot resolve the radius (a very large part, or a radius
+under three cells) or the part is not watertight, the check reports `fillet check skipped` and says why, rather than
+passing.
 
 ```text
 join sharper than a 1.50 mm fillet near (46.5, 46.6, 1010.9): a fillet would add 4.1 mm^3 (1 of 74 sharp joins, voxel 0.57 mm)

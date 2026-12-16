@@ -227,7 +227,10 @@ fn audit_parts_separately(
 /// Without a `region` the check measures one closest distance per pair, so a near miss elsewhere
 /// on an exempt pair is hidden while the closest point is inside the band. With a `region` the
 /// band applies only to faces of `part_a` inside it; the rest of `part_a` must meet the normal limit.
+// `deny_unknown_fields`: a typo such as "regions" would otherwise drop the region and silently
+// turn a local glue-pad exemption into a pair-wide one that hides every near miss on the pair.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClearanceExemption {
     pub part_a: String,
     pub part_b: String,
@@ -241,6 +244,7 @@ pub struct ClearanceExemption {
 /// `radius_mm` of any point (by default, when its centroid does). Points are in scene
 /// coordinates (mm), e.g. a glue pad's patch points.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExemptRegion {
     pub points: Vec<[f64; 3]>,
     pub radius_mm: f64,
@@ -286,6 +290,22 @@ impl ClearanceExemption {
 
     fn matches(&self, a: &str, b: &str) -> bool {
         (self.part_a == a && self.part_b == b) || (self.part_a == b && self.part_b == a)
+    }
+
+    /// Validates every exemption and rejects a part pair named twice (in either order). Only the
+    /// first match for a pair is ever applied, so a second entry would be silently ignored; put
+    /// all of a pair's glue pads into one exemption's `region.points` instead.
+    pub fn validate_all(list: &[ClearanceExemption]) -> Result<(), String> {
+        for (i, ex) in list.iter().enumerate() {
+            ex.validate()?;
+            if let Some(prev) = list[..i].iter().find(|o| o.matches(&ex.part_a, &ex.part_b)) {
+                return Err(format!(
+                    "clearance exemption for '{}'/'{}' appears twice (also '{}'/'{}'); only one per pair is used, so merge them and list every pad in region.points",
+                    ex.part_a, ex.part_b, prev.part_a, prev.part_b
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -578,6 +598,21 @@ fn fillet_check(report: &mut DfmReport, parts: &[(&str, &PolyMesh)], r: f64, nam
             continue;
         }
         let who = if named { format!("[{name}] ") } else { String::new() };
+        // The distance field signs inside/outside by ray parity, so an open mesh gives wrong
+        // answers (a plate missing a face reported no sharp joins at all). Say so, don't guess.
+        if !sculta_core::invariants::MeshInvariants::compute(mesh).watertight {
+            report.issues.push(DfmIssue {
+                check: "fillets".into(),
+                severity: FaceSeverity::Warning,
+                message: format!("{who}fillet check skipped: part is not watertight"),
+                count: 1,
+                affected_faces: Vec::new(),
+                location_mm: None,
+                measured_value: None,
+                threshold_value: Some(r),
+            });
+            continue;
+        }
         match sculta_core::sdf::fillet_gaps(mesh, r, 0.0, SHOWN_PER_PART) {
             Err(e) => report.issues.push(DfmIssue {
                 check: "fillets".into(),
@@ -622,6 +657,33 @@ pub fn audit_mesh(
     let mut report = audit_mesh_core(mesh, printer, material, options);
     if let (Some(r), false) = (options.min_fillet_mm, options.clearance_only) {
         fillet_check(&mut report, &[("mesh", mesh)], r, false);
+    }
+    // Options that only mean something for a scene of several parts: say so rather than dropping
+    // them, or a CI gate reads a clean report for a check that never ran.
+    let mut ignored: Vec<&str> = Vec::new();
+    if options.clearance_only {
+        ignored.push("clearance-only (a single mesh has no part pairs, so nothing was checked)");
+    }
+    if options.per_part_audit {
+        ignored.push("per-part audit");
+    }
+    if options.strict_clearance {
+        ignored.push("strict clearance");
+    }
+    if !options.clearance_exemptions.is_empty() {
+        ignored.push("clearance exemptions");
+    }
+    if !ignored.is_empty() {
+        report.issues.push(DfmIssue {
+            check: "clearance".into(),
+            severity: FaceSeverity::Warning,
+            message: format!("single mesh input: ignored {}; load a multi-part scene (GLB or script) to use these", ignored.join(", ")),
+            count: 1,
+            affected_faces: Vec::new(),
+            location_mm: None,
+            measured_value: None,
+            threshold_value: None,
+        });
     }
     report
 }
@@ -2896,7 +2958,9 @@ fn audit_scene_with(
     report.checks.insert("clearance".into(), clearance_status);
 
     // Per-part FDM bed adhesion & CoM stability check so one wide part cannot mask another tipping part
-    if printer.tech == Tech::Fdm && !options.clearance_only {
+    // In per-part mode `audit_mesh_core` already ran bed adhesion on every part; this block would
+    // report each tipping part a second time.
+    if printer.tech == Tech::Fdm && !options.clearance_only && !per_part {
         let layer_h = options
             .layer_height_mm
             .unwrap_or(printer.default_layer_height_mm)
@@ -5772,6 +5836,84 @@ mod tests {
                 rep.stats.min_wall_measured_mm
             );
         }
+    }
+
+    #[test]
+    fn test_per_part_audit_reports_a_tipping_part_once_and_single_mesh_warns_about_ignored_flags() {
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        let mut s = Scene::new();
+        let mut ball = sculta_core::primitives::make_sphere(10.0, 32, 16, 1);
+        ball.translate(Vec3::new(0.0, 0.0, 10.0));
+        s.set_part("ball", ball.clone()).unwrap();
+        let opts = DfmOptions { per_part_audit: true, ..Default::default() };
+        let rep = audit_scene(&s, p1s, pla, &opts);
+        let tips = rep.issues.iter().filter(|i| i.check == "bed_adhesion" && i.message.contains("will tip")).count();
+        assert_eq!(tips, 1, "each tipping part is reported once: {:?}", rep.issues);
+        // A single mesh with scene-only flags: one explicit warning, not a silent clean report.
+        let one = audit_mesh(&ball, p1s, pla, &DfmOptions { clearance_only: true, per_part_audit: true, ..Default::default() });
+        let w = one.issues.iter().find(|i| i.message.contains("single mesh input")).expect("warning");
+        assert!(w.message.contains("clearance-only") && w.message.contains("per-part audit"), "{}", w.message);
+        let plain = audit_mesh(&ball, p1s, pla, &DfmOptions::default());
+        assert!(!plain.issues.iter().any(|i| i.message.contains("single mesh input")));
+    }
+
+    #[test]
+    fn test_exemption_json_rejects_typos_and_duplicate_pairs() {
+        // A misspelt "region" must fail, not become a pair-wide exemption.
+        let typo = r#"[{"part_a":"pad","part_b":"bone","min_mm":0.1,"max_mm":0.5,"regions":{"points":[[0,0,0]],"radius_mm":3}}]"#;
+        assert!(serde_json::from_str::<Vec<ClearanceExemption>>(typo).is_err());
+        let typo2 = r#"[{"part_a":"pad","part_b":"bone","min_mm":0.1,"max_mm":0.5,"region":{"points":[[0,0,0]],"radius_mm":3,"rules":"any_vertex"}}]"#;
+        assert!(serde_json::from_str::<Vec<ClearanceExemption>>(typo2).is_err());
+        let ok = r#"[{"part_a":"pad","part_b":"bone","min_mm":0.1,"max_mm":0.5,"region":{"points":[[0,0,0]],"radius_mm":3,"rule":"any_vertex"}}]"#;
+        let list = serde_json::from_str::<Vec<ClearanceExemption>>(ok).unwrap();
+        assert!(ClearanceExemption::validate_all(&list).is_ok());
+        // The same pair twice, in either order, would silently use only the first.
+        let mut dup = list.clone();
+        let mut flipped = list[0].clone();
+        std::mem::swap(&mut flipped.part_a, &mut flipped.part_b);
+        dup.push(flipped);
+        let err = ClearanceExemption::validate_all(&dup).unwrap_err();
+        assert!(err.contains("appears twice"), "{err}");
+    }
+
+    #[test]
+    fn test_rim_guard_still_flags_a_genuinely_thin_voxel_meshed_plate() {
+        use sculta_core::sdf::offset_mesh;
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        // Negative control for the rim self-hit guard: a 0.4 mm plate (limit 0.84 mm) re-meshed at
+        // 0.1 mm is thin on its whole face, not just at the rim, and must still be flagged, flat
+        // and tilted.
+        for tilt in [false, true] {
+            let mut plate = make_box(15.0, 15.0, 0.4, 1);
+            plate.translate(Vec3::new(0.0, 0.0, 0.2));
+            if tilt {
+                plate.rotate_deg(17.0, 9.0, 23.0);
+            }
+            let vox = offset_mesh(&plate, 0.001, 0.1, false, 2).unwrap();
+            let rep = audit_mesh(&vox, p1s, pla, &DfmOptions::default());
+            assert!(rep.stats.thin_wall_face_count > 100, "tilt={tilt}: only {} thin faces", rep.stats.thin_wall_face_count);
+            assert!(rep.stats.min_wall_measured_mm.unwrap() < 0.5, "tilt={tilt}: {:?}", rep.stats.min_wall_measured_mm);
+        }
+    }
+
+    #[test]
+    fn test_min_fillet_check_skips_open_meshes_and_coarse_grids_instead_of_passing() {
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        let opts = DfmOptions { min_fillet_mm: Some(3.0), ..Default::default() };
+        // Open mesh: drop one face of a box.
+        let mut open = make_box(20.0, 20.0, 6.0, 1);
+        open.faces.pop();
+        let rep = audit_mesh(&open, p1s, pla, &opts);
+        assert!(rep.issues.iter().any(|i| i.check == "fillets" && i.message.contains("not watertight")), "{:?}", rep.issues);
+        assert_ne!(rep.checks["fillets"], DfmCheckStatus::Pass);
+        // Too large for the radius: reports a skip, never a pass.
+        let big = make_box(400.0, 400.0, 6.0, 1);
+        let rep = audit_mesh(&big, p1s, pla, &DfmOptions { min_fillet_mm: Some(1.0), ..Default::default() });
+        assert!(rep.issues.iter().any(|i| i.check == "fillets" && i.message.contains("under 3 grid cells")), "{:?}", rep.issues);
+        assert_ne!(rep.checks["fillets"], DfmCheckStatus::Pass);
     }
 
     #[test]

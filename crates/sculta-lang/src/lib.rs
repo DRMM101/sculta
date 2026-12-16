@@ -161,10 +161,12 @@ fn scan_import_calls(src: &str) -> Vec<(String, Option<bool>)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        let rest = &src[i..];
-        let kw_len = if rest.starts_with("load(") {
+        // Byte-wise: `i` advances one byte at a time, so slicing `src` here would panic inside a
+        // multi-byte character (a comment like "# 5 µm" in any script).
+        let rest = &bytes[i..];
+        let kw_len = if rest.starts_with(b"load(") {
             4
-        } else if rest.starts_with("import(") {
+        } else if rest.starts_with(b"import(") {
             6
         } else {
             0
@@ -335,6 +337,13 @@ Notes: centered unless `@ x y z` or `z0 z`. `cyl` 6 segs vertices at k*60deg. `r
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scan_import_calls_survives_non_ascii_text() {
+        use super::scan_import_calls;
+        let src = "# 5 µm tolerance, Ä text3d\nx = load(\"/m/µ.stl\")\n# ünïcode tail ✓";
+        assert_eq!(scan_import_calls(src), vec![("/m/µ.stl".to_string(), None)]);
+    }
+
     #[test]
     fn scan_import_calls_finds_literal_paths_and_yup_flags() {
         use super::scan_import_calls;

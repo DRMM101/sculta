@@ -326,9 +326,7 @@ fn handle_print_check(args: &Value, opts: McpOptions<'_>) -> std::result::Result
         Some(v) => serde_json::from_value(v.clone())
             .map_err(|e| format!("'clearance_exemptions' is invalid: {e}"))?,
     };
-    for ex in &clearance_exemptions {
-        ex.validate()?;
-    }
+    ClearanceExemption::validate_all(&clearance_exemptions)?;
     let opts = DfmOptions {
         min_clearance_mm: opt_f64_arg(args, "min_clearance_mm")?,
         strict_clearance: opt_bool_arg(args, "strict_clearance", false)?,

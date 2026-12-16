@@ -355,10 +355,9 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
                 let list: Vec<ClearanceExemption> = serde_json::from_str(&raw).map_err(|e| {
                     CliErr::usage(format!("{flag}: '{path}' is not a JSON list of exemptions: {e}"))
                 })?;
-                for ex in &list {
-                    ex.validate().map_err(|e| CliErr::usage(format!("{flag}: {e}")))?;
-                }
                 clearance_exemptions.extend(list);
+                ClearanceExemption::validate_all(&clearance_exemptions)
+                    .map_err(|e| CliErr::usage(format!("{flag}: {e}")))?;
             }
             "--min-fillet" => {
                 let v = next_value(args, &mut i, inline, flag)?;
