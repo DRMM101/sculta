@@ -8,6 +8,7 @@ pub mod bvh;
 pub mod dfm;
 pub mod export_3mf;
 pub mod heatmap;
+pub mod mass_report;
 pub mod mcp;
 pub mod orient;
 pub mod profiles;

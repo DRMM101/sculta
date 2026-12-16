@@ -63,6 +63,7 @@ fn print_help() {
          \n\
          USAGE:\n\
            sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--per-part] [--min-fillet <mm>] [--near-miss-patches <n>] [--near-miss-merge <mm>] [--clearance-only] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--json] [--detail summary|compact|full] [--include-faces]\n\
+           sculta-print mass <input|-> [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>] [--json]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
            sculta-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
@@ -524,6 +525,71 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     }
 }
 
+fn run_mass(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut common = CommonFlags::default();
+    let mut density: Option<f64> = None;
+    let mut part_density: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        if parse_common_flag(flag, inline, args, &mut i, &mut common)? {
+            continue;
+        }
+        match flag {
+            "--density" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                density = Some(parse_pos_f64(v, flag)?);
+            }
+            "--part-density" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                let (name, d) = v
+                    .rsplit_once('=')
+                    .ok_or_else(|| CliErr::usage(format!("{flag} expects name=g/cm3, got '{v}'")))?;
+                part_density.insert(name.to_string(), parse_pos_f64(d, flag)?);
+            }
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!("unknown flag '{raw}' for mass")));
+            }
+            _ => {
+                if common.input.is_some() {
+                    return Err(CliErr::usage(format!("unexpected positional argument '{raw}'")));
+                }
+                common.input = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+    let input_arg = common
+        .input
+        .as_deref()
+        .ok_or_else(|| CliErr::usage("missing <input> path (or '-' for stdin)"))?;
+    let (_, material) = resolve_printer_and_material(&common.printer, common.material.as_deref())?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
+    let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
+    let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
+    let report = mm_input
+        .mass_report(density.unwrap_or(material.density_g_cm3), &part_density)
+        .map_err(CliErr::usage)?;
+    if common.json {
+        let s = serde_json::to_string_pretty(&report)
+            .map_err(|e| PrintError::Export(format!("json serialization failed: {e}")))?;
+        println!("{s}");
+    } else {
+        for p in report.parts.iter().chain(report.total.iter()) {
+            println!(
+                "{}: {:.3} cm3 x {:.3} g/cm3 = {:.2} g, centre ({:.2}, {:.2}, {:.2}) mm, inertia diag ({:.1}, {:.1}, {:.1}) g*mm2",
+                p.name, p.volume_cm3, p.density_g_cm3, p.mass_g, p.com_mm[0], p.com_mm[1], p.com_mm[2],
+                p.inertia_g_mm2[0][0], p.inertia_g_mm2[1][1], p.inertia_g_mm2[2][2]
+            );
+        }
+        for w in &report.warnings {
+            println!("  warning: {w}");
+        }
+    }
+    Ok(ExitCode::Ok)
+}
+
 fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut out_path: Option<String> = None;
@@ -901,6 +967,7 @@ fn run() -> Result<ExitCode, CliErr> {
             Ok(ExitCode::Ok)
         }
         "check" => run_check(&args[1..]),
+        "mass" => run_mass(&args[1..]),
         "orient" => run_orient(&args[1..]),
         "export" => run_export(&args[1..]),
         "profiles" => run_profiles(&args[1..]),

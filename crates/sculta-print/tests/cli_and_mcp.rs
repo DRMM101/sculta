@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (4 tools)
+    // 3. tools/list (5 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -1800,4 +1800,43 @@ fn test_max_faces_cli_script_and_mcp() {
     let call = || ("print_check", json!({"input": s, "unit": "mm"}));
     assert!(run_mcp_calls(&["--max-faces", "10"], &[call()])[0].0, "capped server must refuse");
     assert!(!run_mcp_calls(&["--max-faces", "0"], &[call()])[0].0, "uncapped server must load");
+}
+
+#[test]
+fn test_mass_cli_and_mcp_report_parts_total_and_density_overrides() {
+    let dir = TempDirGuard::new("mass");
+    let path = dir.join("two.sculta");
+    // Two 40 x 40 x 10 mm boxes (16 cm3 each) side by side, written in metres.
+    std::fs::write(
+        &path,
+        "a = box(0.04, 0.04, 0.01, at=(-0.03, 0, 0), z0=0)\nb = box(0.04, 0.04, 0.01, at=(0.03, 0, 0), z0=0)",
+    )
+    .unwrap();
+    let p = path.to_str().unwrap();
+    let out = run_cli(&["mass", p, "--density", "1.0", "--part-density", "b=2.0", "--json"], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let parts = v["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    let by = |n: &str| parts.iter().find(|x| x["name"] == n).unwrap();
+    assert!((by("a")["mass_g"].as_f64().unwrap() - 16.0).abs() < 1e-6, "{v}");
+    assert!((by("b")["mass_g"].as_f64().unwrap() - 32.0).abs() < 1e-6, "{v}");
+    assert!((by("a")["volume_cm3"].as_f64().unwrap() - 16.0).abs() < 1e-6);
+    // Assembly centre of mass is mass-weighted toward the denser box at x = +30 mm.
+    let total = &v["total"];
+    assert!((total["mass_g"].as_f64().unwrap() - 48.0).abs() < 1e-6);
+    let cx = total["com_mm"][0].as_f64().unwrap();
+    assert!((cx - (16.0 * -30.0 + 32.0 * 30.0) / 48.0).abs() < 1e-6, "{cx}");
+    // A part density naming no part is flagged, a bad density is a usage error.
+    let out = run_cli(&["mass", p, "--part-density", "ghost=1.0", "--json"], None);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ghost"));
+    let bad = run_cli(&["mass", p, "--density", "-1"], None);
+    assert!(!bad.status.success());
+    // Same numbers through MCP.
+    let r = run_mcp_calls(&[], &[("print_mass", json!({"input": p, "density_g_cm3": 1.0, "part_density": {"b": 2.0}}))]);
+    assert!(!r[0].0, "{}", r[0].1);
+    let m: Value = serde_json::from_str(&r[0].1).unwrap();
+    assert!((m["total"]["mass_g"].as_f64().unwrap() - 48.0).abs() < 1e-6, "{m}");
+    let bad = run_mcp_calls(&[], &[("print_mass", json!({"input": p, "part_density": {"b": "heavy"}}))]);
+    assert!(bad[0].0);
 }

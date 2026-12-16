@@ -90,6 +90,22 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_mass",
+            "description": "Mass, centre of mass and inertia tensor of every part of a scene (and of the assembly), from the closed meshes: exact, no sampling. Output in cm^3, grams, mm and g*mm^2 about each body's own centre of mass. Open or empty parts are skipped with a warning. Use before building a robot or any moving design to get link masses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Path to a mesh/scene file, or an inline Sculta script." },
+                    "material": { "type": "string", "description": "Material id; its density is the default for every part." },
+                    "density_g_cm3": { "type": "number", "description": "Default density in g/cm^3; overrides the material's." },
+                    "part_density": { "type": "object", "description": "Per-part densities in g/cm^3, keyed by part name.", "additionalProperties": { "type": "number" } },
+                    "unit": { "type": "string", "description": "m, mm or auto (default)." },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input"]
+            }
+        },
+        {
             "name": "print_prep",
             "description": "Auto-orient part for minimal overhangs/islands and bed stability; optional oriented mesh or heatmap PNG.",
             "inputSchema": {
@@ -476,6 +492,24 @@ fn handle_print_export(args: &Value, opts: McpOptions<'_>) -> std::result::Resul
     serde_json::to_string_pretty(&out).map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_mass(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let common = resolve_common(args, opts)?;
+    let density = opt_f64_arg(args, "density_g_cm3")?.unwrap_or(common.material.density_g_cm3);
+    let mut part_density = std::collections::BTreeMap::new();
+    match args.get("part_density") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(m)) => {
+            for (k, v) in m {
+                let d = v.as_f64().ok_or_else(|| format!("'part_density.{k}' must be a number"))?;
+                part_density.insert(k.clone(), d);
+            }
+        }
+        Some(_) => return Err("'part_density' must be an object of name -> g/cm3".into()),
+    }
+    let report = common.loaded_mm.mass_report(density, &part_density)?;
+    serde_json::to_string_pretty(&report).map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
     let tech = match opt_str_arg(args, &["tech", "technology"])? {
         Some(t) => Some(parse_tech(t).map_err(|e| e.to_string())?),
@@ -499,6 +533,7 @@ fn handle_tool_call(
     }
     match name {
         "print_check" => handle_print_check(args, opts),
+        "print_mass" => handle_print_mass(args, opts),
         "print_prep" => handle_print_prep(args, opts),
         "print_export" => handle_print_export(args, opts),
         "print_profiles" => handle_print_profiles(args),
