@@ -1912,6 +1912,14 @@ fn audit_mesh_core(
                                 origin,
                                 &hit,
                                 min_wall,
+                            ) || is_convex_rim_self_hit(
+                                mesh,
+                                &adj,
+                                &face_normals,
+                                &face_areas,
+                                owner_fi,
+                                hit.face_idx,
+                                min_wall,
                             ))
                         {
                             continue;
@@ -3950,6 +3958,76 @@ fn hit_patch_inward_span(
     }
 }
 
+/// True when `hit_fi` is reachable from `owner_fi` by walking only across convex edges within
+/// `max_geo` of surface distance: the ray left the part through a rounded or staircase rim of the
+/// same convex corner (voxel-meshed 90 degree rims are made of many tiny facets, so the patch-based
+/// corner tests above never see two big adjacent patches). Real wedge tips narrower than 20 degrees
+/// are excluded by the caller, and a ray that crosses a concave edge first is a real opposing wall.
+fn is_convex_rim_self_hit(
+    mesh: &PolyMesh,
+    adj: &sculta_core::mesh::EdgeAdjacency,
+    face_normals: &[Vec3],
+    face_areas: &[f64],
+    owner_fi: usize,
+    hit_fi: usize,
+    min_wall: f64,
+) -> bool {
+    if owner_fi == hit_fi {
+        return true;
+    }
+    // Only tiny facets (voxel-mesh / marching-cubes scale). Big facets meeting at a convex edge are
+    // a real wedge or needle tip, which the other checks own.
+    let tiny = 0.25 * min_wall * min_wall;
+    if face_areas[owner_fi] > tiny || face_areas[hit_fi] > tiny {
+        return false;
+    }
+    let max_geo = 3.0 * min_wall;
+    const MAX_VISITED: usize = 2048;
+    let mut dist: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    dist.insert(owner_fi, 0.0);
+    queue.push_back(owner_fi);
+    while let Some(fi) = queue.pop_front() {
+        let d0 = dist[&fi];
+        let f = &mesh.faces[fi];
+        let n = f.verts.len();
+        let c0 = mesh.face_centroid(fi);
+        for k in 0..n {
+            let (u, v) = (f.verts[k], f.verts[(k + 1) % n]);
+            let Some(nbrs) = adj.edge_faces.get(&sculta_core::mesh::edge_key(u, v)) else {
+                continue;
+            };
+            for &nf in nbrs {
+                if nf == fi || dist.contains_key(&nf) {
+                    continue;
+                }
+                if face_areas[nf] > tiny {
+                    continue;
+                }
+                let c1 = mesh.face_centroid(nf);
+                // Convex edge: the neighbour's centroid lies behind this face's plane.
+                // Small tolerance: marching-cubes staircases have tiny concave notches along a rim.
+                if (c1 - c0).dot(face_normals[fi]) > max_geo / 30.0 {
+                    continue;
+                }
+                let d1 = d0 + (c1 - c0).len();
+                if d1 > max_geo {
+                    continue;
+                }
+                if nf == hit_fi {
+                    return true;
+                }
+                if dist.len() >= MAX_VISITED {
+                    return false;
+                }
+                dist.insert(nf, d1);
+                queue.push_back(nf);
+            }
+        }
+    }
+    false
+}
+
 fn is_convex_corner_self_hit(
     mesh: &PolyMesh,
     patches: &[PlanarPatch],
@@ -5668,6 +5746,32 @@ mod tests {
         let plain: ExemptRegion = serde_json::from_str("{\"points\":[[0,0,0]],\"radius_mm\":2}").unwrap();
         assert_eq!(plain.rule, RegionRule::Centroid);
         assert!(!serde_json::to_string(&plain).unwrap().contains("rule"));
+    }
+
+    #[test]
+    fn test_wall_check_ignores_rim_facets_of_voxel_meshed_plate() {
+        use sculta_core::sdf::offset_mesh;
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        // A clean 2.3 mm plate re-meshed from the distance field has 90 degree rims made of small
+        // staircase/chamfer facets. Rays from rim samples hit those neighbouring facets at ~0 mm;
+        // that is not a thin wall.
+        let mut plate = make_box(40.0, 40.0, 2.3, 1);
+        plate.translate(Vec3::new(0.0, 0.0, 1.15));
+        for (sharp, tilt) in [(false, 0.0), (true, 0.0), (false, 1.0), (true, 1.0)] {
+            let mut p = plate.clone();
+            if tilt > 0.5 {
+                p.rotate_deg(17.0, 9.0, 23.0);
+            }
+            let vox = offset_mesh(&p, 0.001, 0.25, sharp, 2).unwrap();
+            let rep = audit_mesh(&vox, p1s, pla, &DfmOptions::default());
+            assert_eq!(rep.stats.thin_wall_face_count, 0, "sharp={sharp} tilt={tilt}: min={:?}", rep.stats.min_wall_measured_mm);
+            assert!(
+                rep.stats.min_wall_measured_mm.is_none_or(|m| m >= 0.84),
+                "sharp={sharp} tilt={tilt}: {:?}",
+                rep.stats.min_wall_measured_mm
+            );
+        }
     }
 
     #[test]
