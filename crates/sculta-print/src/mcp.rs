@@ -124,6 +124,28 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_robot",
+            "description": "Export a multi-part scene and a joint tree as a URDF or MJCF robot model: a link per part with mass and inertia from the closed mesh, joints with limits, and one STL per link, written under out_dir (model file plus meshes/). Parts not in the tree are fixed to the root. Open parts are refused.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Path to a multi-part scene or an inline Sculta script." },
+                    "joints": { "type": "object", "description": "Joint tree, as for print_sweep." },
+                    "out_dir": { "type": "string", "description": "Directory to write into (created; must be inside the server's roots)." },
+                    "format": { "type": "string", "enum": ["urdf", "mjcf"], "description": "Default urdf." },
+                    "name": { "type": "string", "description": "Robot/model name and file stem; letters, digits, _ - . only." },
+                    "material": { "type": "string" },
+                    "density_g_cm3": { "type": "number" },
+                    "part_density": { "type": "object", "additionalProperties": { "type": "number" } },
+                    "effort": { "type": "number", "description": "URDF joint effort limit (default 100)." },
+                    "velocity": { "type": "number", "description": "URDF joint velocity limit (default 10)." },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input", "joints", "out_dir"]
+            }
+        },
+        {
             "name": "print_prep",
             "description": "Auto-orient part for minimal overhangs/islands and bed stability; optional oriented mesh or heatmap PNG.",
             "inputSchema": {
@@ -559,6 +581,47 @@ fn handle_print_sweep(args: &Value, opts: McpOptions<'_>) -> std::result::Result
         .map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_robot(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    use crate::robot_export::{write_robot_export, RobotFormat, RobotOptions};
+    let out_dir = opt_str_arg(args, &["out_dir"])?.ok_or_else(|| "missing 'out_dir'".to_string())?;
+    sculta_core::fs_roots::check_inside_roots(opts.roots, out_dir, "output path")?;
+    let common = resolve_common(args, opts)?;
+    let tree: sculta_core::kinematics::KinematicTree = serde_json::from_value(
+        args.get("joints").cloned().ok_or_else(|| "missing 'joints'".to_string())?,
+    )
+    .map_err(|e| format!("'joints' is invalid: {e}"))?;
+    let format = match opt_str_arg(args, &["format"])? {
+        None | Some("urdf") => RobotFormat::Urdf,
+        Some("mjcf") => RobotFormat::Mjcf,
+        Some(other) => return Err(format!("'format' must be urdf or mjcf, got '{other}'")),
+    };
+    let mut part_density = std::collections::BTreeMap::new();
+    match args.get("part_density") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(m)) => {
+            for (k, v) in m {
+                part_density.insert(k.clone(), v.as_f64().ok_or_else(|| format!("'part_density.{k}' must be a number"))?);
+            }
+        }
+        Some(_) => return Err("'part_density' must be an object of name -> g/cm3".into()),
+    }
+    let ro = RobotOptions {
+        name: opt_str_arg(args, &["name"])?.unwrap_or("robot").to_string(),
+        format,
+        default_density: opt_f64_arg(args, "density_g_cm3")?.unwrap_or(common.material.density_g_cm3),
+        part_density,
+        effort: opt_f64_arg(args, "effort")?.unwrap_or(100.0),
+        velocity: opt_f64_arg(args, "velocity")?.unwrap_or(10.0),
+    };
+    let export = common.loaded_mm.export_robot(&tree, &ro)?;
+    let model = write_robot_export(&export, std::path::Path::new(out_dir))?;
+    serde_json::to_string_pretty(&json!({
+        "model": model.display().to_string(),
+        "meshes": export.meshes.iter().map(|(n, _)| format!("meshes/{n}")).collect::<Vec<_>>(),
+    }))
+    .map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
     let tech = match opt_str_arg(args, &["tech", "technology"])? {
         Some(t) => Some(parse_tech(t).map_err(|e| e.to_string())?),
@@ -584,6 +647,7 @@ fn handle_tool_call(
         "print_check" => handle_print_check(args, opts),
         "print_mass" => handle_print_mass(args, opts),
         "print_sweep" => handle_print_sweep(args, opts),
+        "print_robot" => handle_print_robot(args, opts),
         "print_prep" => handle_print_prep(args, opts),
         "print_export" => handle_print_export(args, opts),
         "print_profiles" => handle_print_profiles(args),

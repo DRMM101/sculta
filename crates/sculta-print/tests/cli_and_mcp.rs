@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (6 tools)
+    // 3. tools/list (7 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -1882,4 +1882,41 @@ fn test_sweep_cli_and_mcp_find_the_collision_angle_and_exit_nonzero() {
     assert_eq!(m["collision_free"], false);
     let bad = run_mcp_calls(&[], &[("print_sweep", json!({"input": s, "joints": {"joints": [], "extra": 1}}))]);
     assert!(bad[0].0);
+}
+
+#[test]
+fn test_robot_export_cli_and_mcp_write_model_and_meshes_inside_roots() {
+    let dir = TempDirGuard::new("robot");
+    let scene = dir.join("arm.sculta");
+    std::fs::write(
+        &scene,
+        "base = box(0.02, 0.02, 0.02, at=(-0.01, 0, 0), z0=-0.01)\n\
+         upper = box(0.1, 0.01, 0.01, at=(0.05, 0, 0), z0=-0.005)",
+    )
+    .unwrap();
+    let joints = dir.join("joints.json");
+    std::fs::write(&joints, r#"{"joints":[{"name":"shoulder","type":"revolute","parent":"base","child":"upper","origin":[0,0,0],"axis":[0,0,1],"lower":-30,"upper":90}]}"#).unwrap();
+    let (s, j) = (scene.to_str().unwrap(), joints.to_str().unwrap());
+    let out = dir.join("out");
+    let o = out.to_str().unwrap();
+    let r = run_cli(&["robot", s, "--joints", j, "--out-dir", o, "--name", "arm", "--density", "1.0"], None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let urdf = std::fs::read_to_string(out.join("arm.urdf")).unwrap();
+    assert!(urdf.contains("<mass value=\"0.01\"/>"), "{urdf}");
+    assert!(out.join("meshes/upper.stl").exists() && out.join("meshes/base.stl").exists());
+    let r = run_cli(&["robot", s, "--joints", j, "--out-dir", o, "--name", "arm2", "--format", "mjcf"], None);
+    assert!(r.status.success());
+    assert!(std::fs::read_to_string(out.join("arm2.xml")).unwrap().contains("<mujoco model=\"arm2\">"));
+    assert!(!run_cli(&["robot", s, "--joints", j, "--out-dir", o, "--name", "../x"], None).status.success());
+    // MCP writes only inside its roots.
+    let tree: Value = serde_json::from_str(&std::fs::read_to_string(&joints).unwrap()).unwrap();
+    let root = dir.path.to_str().unwrap().to_string();
+    let inside = dir.join("mcp_out");
+    let ok = run_mcp_calls(&["--root", &root], &[("print_robot", json!({"input": s, "joints": tree, "out_dir": inside.to_str().unwrap(), "name": "m"}))]);
+    assert!(!ok[0].0, "{}", ok[0].1);
+    assert!(inside.join("m.urdf").exists());
+    let outside = std::env::temp_dir().join("sculta_robot_outside_root");
+    let bad = run_mcp_calls(&["--root", &root], &[("print_robot", json!({"input": s, "joints": tree, "out_dir": outside.to_str().unwrap()}))]);
+    assert!(bad[0].0, "{}", bad[0].1);
+    assert!(!outside.exists());
 }

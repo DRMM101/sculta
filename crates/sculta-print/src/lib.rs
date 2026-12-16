@@ -13,6 +13,7 @@ pub mod sweep;
 pub mod mcp;
 pub mod orient;
 pub mod profiles;
+pub mod robot_export;
 pub mod units;
 
 pub use bvh::{BvhTri, ClosestPointHit, RayHit, TriBvh};
