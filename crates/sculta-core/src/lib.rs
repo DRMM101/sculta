@@ -25,6 +25,7 @@ pub mod import;
 pub mod instancing;
 pub mod mass;
 pub mod invariants;
+pub mod kinematics;
 pub mod math;
 pub mod mesh;
 pub mod ops;
