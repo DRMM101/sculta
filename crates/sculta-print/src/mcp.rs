@@ -106,6 +106,24 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_sweep",
+            "description": "Swept-motion clearance: move a joint (or every joint) of a scene through its range and report which parts collide, the first angle on each side of rest where they do, and the closest approach. The scene is the rest pose; the joint tree gives named joints between named parts (revolute in degrees, prismatic in mm), with origin and axis in world coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Path to a multi-part scene or an inline Sculta script." },
+                    "joints": { "type": "object", "description": "{\"joints\":[{\"name\",\"type\":\"revolute|continuous|prismatic|fixed\",\"parent\",\"child\",\"origin\":[x,y,z],\"axis\":[x,y,z],\"lower\",\"upper\"}]}" },
+                    "joint": { "type": "string", "description": "Sweep only this joint; default every non-fixed joint." },
+                    "steps": { "type": "integer", "description": "Samples across the range (default 36)." },
+                    "min_gap_mm": { "type": "number", "description": "Also flag pairs closer than this (default 0: overlap only)." },
+                    "ignore_pairs": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 }, "description": "Part pairs to skip, e.g. two links that overlap by design." },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input", "joints"]
+            }
+        },
+        {
             "name": "print_prep",
             "description": "Auto-orient part for minimal overhangs/islands and bed stability; optional oriented mesh or heatmap PNG.",
             "inputSchema": {
@@ -510,6 +528,37 @@ fn handle_print_mass(args: &Value, opts: McpOptions<'_>) -> std::result::Result<
     serde_json::to_string_pretty(&report).map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_sweep(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let common = resolve_common(args, opts)?;
+    let tree: sculta_core::kinematics::KinematicTree = serde_json::from_value(
+        args.get("joints").cloned().ok_or_else(|| "missing 'joints'".to_string())?,
+    )
+    .map_err(|e| format!("'joints' is invalid: {e}"))?;
+    let mut so = crate::sweep::SweepOptions::default();
+    if let Some(v) = args.get("steps").filter(|v| !v.is_null()) {
+        so.steps = v.as_u64().ok_or_else(|| "'steps' must be a whole number".to_string())? as usize;
+    }
+    if let Some(g) = opt_f64_arg(args, "min_gap_mm")? {
+        so.min_gap_mm = g;
+    }
+    if let Some(v) = args.get("ignore_pairs").filter(|v| !v.is_null()) {
+        let list = v.as_array().ok_or_else(|| "'ignore_pairs' must be a list of [a, b]".to_string())?;
+        for p in list {
+            let pair = p.as_array().filter(|a| a.len() == 2).ok_or_else(|| "each ignore pair must be [a, b]".to_string())?;
+            let (a, b) = (pair[0].as_str(), pair[1].as_str());
+            so.ignore_pairs.push((
+                a.ok_or_else(|| "ignore pair names must be strings".to_string())?.to_string(),
+                b.ok_or_else(|| "ignore pair names must be strings".to_string())?.to_string(),
+            ));
+        }
+    }
+    let joint = opt_str_arg(args, &["joint"])?;
+    let reports = common.loaded_mm.sweep_joints(&tree, joint, &so)?;
+    let clean = reports.iter().all(|r| r.collision_free);
+    serde_json::to_string_pretty(&json!({ "collision_free": clean, "sweeps": reports }))
+        .map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
     let tech = match opt_str_arg(args, &["tech", "technology"])? {
         Some(t) => Some(parse_tech(t).map_err(|e| e.to_string())?),
@@ -534,6 +583,7 @@ fn handle_tool_call(
     match name {
         "print_check" => handle_print_check(args, opts),
         "print_mass" => handle_print_mass(args, opts),
+        "print_sweep" => handle_print_sweep(args, opts),
         "print_prep" => handle_print_prep(args, opts),
         "print_export" => handle_print_export(args, opts),
         "print_profiles" => handle_print_profiles(args),

@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (5 tools)
+    // 3. tools/list (6 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -1838,5 +1838,48 @@ fn test_mass_cli_and_mcp_report_parts_total_and_density_overrides() {
     let m: Value = serde_json::from_str(&r[0].1).unwrap();
     assert!((m["total"]["mass_g"].as_f64().unwrap() - 48.0).abs() < 1e-6, "{m}");
     let bad = run_mcp_calls(&[], &[("print_mass", json!({"input": p, "part_density": {"b": "heavy"}}))]);
+    assert!(bad[0].0);
+}
+
+#[test]
+fn test_sweep_cli_and_mcp_find_the_collision_angle_and_exit_nonzero() {
+    let dir = TempDirGuard::new("sweep");
+    let scene = dir.join("arm.sculta");
+    // Metres: a 100 mm arm hinged at x = 0 and a wall whose near face is at y = 28 mm.
+    std::fs::write(
+        &scene,
+        "base = box(0.01, 0.01, 0.01, at=(-0.01, 0, 0), z0=-0.005)\n\
+         arm = box(0.1, 0.006, 0.006, at=(0.05, 0, 0), z0=-0.003)\n\
+         wall = box(0.2, 0.004, 0.02, at=(0.05, 0.03, 0), z0=-0.01)",
+    )
+    .unwrap();
+    let joints = dir.join("joints.json");
+    let tree = r#"{"joints":[{"name":"shoulder","type":"revolute","parent":"base","child":"arm","origin":[0,0,0],"axis":[0,0,1],"lower":-90,"upper":90}]}"#;
+    std::fs::write(&joints, tree).unwrap();
+    let (s, j) = (scene.to_str().unwrap(), joints.to_str().unwrap());
+    let out = run_cli(&["sweep", s, "--joints", j, "--ignore", "base:arm", "--json"], None);
+    assert_eq!(out.status.code(), Some(3), "a collision exits 3 like a failed check: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["collision_free"], false);
+    let hit = v["sweeps"][0]["violations"].as_array().unwrap().iter().find(|p| p["other"] == "wall").expect("wall hit");
+    let onset = hit["first_violation_above"].as_f64().unwrap();
+    assert!((onset - 14.5).abs() < 0.5, "onset {onset}");
+    // Limiting the range below the onset is clear and exits 0.
+    let narrow = tree.replace("\"upper\":90", "\"upper\":10");
+    std::fs::write(&joints, narrow).unwrap();
+    let ok = run_cli(&["sweep", s, "--joints", j, "--ignore", "base:arm"], None);
+    assert_eq!(ok.status.code(), Some(0), "{}", String::from_utf8_lossy(&ok.stdout));
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("CLEAR"));
+    // Typos and unknown joints are usage errors, not silent passes.
+    std::fs::write(&joints, tree.replace("\"axis\"", "\"axes\"")).unwrap();
+    assert!(!run_cli(&["sweep", s, "--joints", j], None).status.success());
+    std::fs::write(&joints, tree).unwrap();
+    assert!(!run_cli(&["sweep", s, "--joints", j, "--joint", "ghost"], None).status.success());
+    // Same through MCP.
+    let r = run_mcp_calls(&[], &[("print_sweep", json!({"input": s, "joints": serde_json::from_str::<Value>(tree).unwrap(), "ignore_pairs": [["base", "arm"]]}))]);
+    assert!(!r[0].0, "{}", r[0].1);
+    let m: Value = serde_json::from_str(&r[0].1).unwrap();
+    assert_eq!(m["collision_free"], false);
+    let bad = run_mcp_calls(&[], &[("print_sweep", json!({"input": s, "joints": {"joints": [], "extra": 1}}))]);
     assert!(bad[0].0);
 }
