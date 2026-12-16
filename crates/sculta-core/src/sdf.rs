@@ -754,9 +754,37 @@ impl LatticeKind {
     }
 }
 
-/// A plate that follows the surface of `bone`: the part of `outline` (a prism that runs through
-/// the surface along the direction it should be projected) lying between `embed` under the
-/// surface and `thickness` above it. The result is the plate alone, a closed solid of constant
+/// Trilinear value of the node field `f` at world point `p` (clamped to the grid).
+fn sample_field(f: &[f32], grid: &Grid, p: Vec3) -> f64 {
+    let [nx, ny, nz] = grid.n;
+    let g = (p - grid.origin) * (1.0 / grid.h);
+    let cl = |v: f64, n: usize| v.clamp(0.0, (n - 1) as f64 - 1e-9);
+    let (gx, gy, gz) = (cl(g.x, nx), cl(g.y, ny), cl(g.z, nz));
+    let (x0, y0, z0) = (gx.floor() as usize, gy.floor() as usize, gz.floor() as usize);
+    let (u, v, w) = (gx - x0 as f64, gy - y0 as f64, gz - z0 as f64);
+    let at = |x: usize, y: usize, z: usize| f[(z * ny + y) * nx + x] as f64;
+    let c = |dz: usize, dy: usize| at(x0, y0 + dy, z0 + dz) * (1.0 - u) + at(x0 + 1, y0 + dy, z0 + dz) * u;
+    let lo = c(0, 0) * (1.0 - v) + c(0, 1) * v;
+    let hi = c(1, 0) * (1.0 - v) + c(1, 1) * v;
+    lo * (1.0 - w) + hi * w
+}
+
+/// Unit direction of increasing `f` at node `(x, y, z)` by central differences.
+fn node_direction(f: &[f32], grid: &Grid, x: usize, y: usize, z: usize) -> Option<Vec3> {
+    let [nx, ny, nz] = grid.n;
+    let at = |x: usize, y: usize, z: usize| f[(z * ny + y) * nx + x] as f64;
+    let g = Vec3::new(
+        at((x + 1).min(nx - 1), y, z) - at(x.saturating_sub(1), y, z),
+        at(x, (y + 1).min(ny - 1), z) - at(x, y.saturating_sub(1), z),
+        at(x, y, (z + 1).min(nz - 1)) - at(x, y, z.saturating_sub(1)),
+    );
+    let len = g.len();
+    (len > 1e-9).then(|| g * (1.0 / len))
+}
+
+/// A plate that follows the surface of `bone`: the part of the bone's skin, between `embed` under
+/// the surface and `thickness` above it, whose nearest surface point lies inside `outline` (a
+/// prism that runs through the surface; its footprint on the surface is what counts). The result is the plate alone, a closed solid of constant
 /// thickness conforming to the bone; add it to the bone's part or print it separately. `embed`
 /// sinks the underside a little into the bone so the two overlap and fuse instead of just
 /// touching. Faces take the nearest bone face's tags (plus `glue_plate`).
@@ -771,10 +799,29 @@ pub fn glue_plate(bone: &PolyMesh, outline: &PolyMesh, thickness: f64, embed: f6
     let fa = mesh_field(&grid, bone, band).map_err(|e| format!("glue_plate: {e}"))?;
     let ft = mesh_field(&grid, outline, 2.5 * h).map_err(|e| format!("glue_plate: outline: {e}"))?.f;
     let (t, e) = (thickness as f32, embed as f32);
-    let mut f = fa.f;
-    for (x, &o) in f.iter_mut().zip(&ft) {
-        // Inside the outline prism, under `thickness` above the surface and over `embed` below it.
-        *x = o.max((-*x - e).max(*x - t));
+    let [nx, ny, _] = grid.n;
+    let fav = fa.f;
+    let mut f = vec![0.0f32; fav.len()];
+    for (i, out) in f.iter_mut().enumerate() {
+        // Between `embed` under and `thickness` over the surface.
+        let shell = (-fav[i] - e).max(fav[i] - t);
+        if shell >= 2.0 * grid.h as f32 {
+            *out = shell; // well outside the plate: only the sign matters
+            continue;
+        }
+        // The outline is projected along the surface normal, not along the prism: a point is in
+        // the plate when the nearest surface point is inside the outline. The plate's edges are
+        // then perpendicular to the bone, at constant thickness, even where the surface is steep
+        // (a straight cut slices a steep surface at a glancing angle and leaves slivers).
+        let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+        let inside = match node_direction(&fav, &grid, x, y, z) {
+            Some(dir) => {
+                let q = grid.point(x, y, z) - dir * fav[i] as f64;
+                sample_field(&ft, &grid, q) as f32
+            }
+            None => ft[i],
+        };
+        *out = inside.max(shell);
     }
     extract_checked(&f, &grid, op_id, "glue_plate", bone, &fa.face, sharp).map_err(|e| format!("glue_plate: {e}"))
 }
@@ -1122,7 +1169,9 @@ mod tests {
         for v in &plate.verts {
             let r = v.len();
             assert!(r > 19.95 - e - 0.35 && r < 19.95 + t + 0.35, "radius {r} at {v:?}");
-            assert!(v.x.abs() < 5.35 && v.y.abs() < 5.35, "outside the outline: {v:?}");
+            // Edges are normal to the surface, so on a convex bone the outer face is wider than
+            // the footprint on the bone by (R + thickness) / R.
+            assert!(v.x.abs() < 5.0 * (20.0 + t) / 20.0 + 0.35 && v.y.abs() < 5.0 * (20.0 + t) / 20.0 + 0.35, "outside the outline: {v:?}");
         }
         // About (footprint area) x (thickness + embed); the surface curves away, so a little more.
         assert!(inv.signed_volume > 0.8 * 100.0 * (t + e) && inv.signed_volume < 1.3 * 100.0 * (t + e), "{}", inv.signed_volume);
@@ -1160,6 +1209,27 @@ mod tests {
         let same = setback_mesh(&part, &[&far], 0.75, None, 0.5, true, 6).unwrap();
         assert_eq!(same.faces.len(), part.faces.len());
         assert!(setback_mesh(&part, &[&nb], 0.0, None, 0.0, true, 1).is_err());
+    }
+
+    #[test]
+    fn glue_plate_edges_stay_normal_to_a_steep_surface() {
+        // A box "bone" with a vertical wall at y = 20. An outline prism whose near wall is at
+        // y = 21 does not touch the wall's surface (y = 20), so there is no plate. A straight cut
+        // would leave a 1 mm sliver of the 2.3 mm skin there.
+        let bone = make_box(40.0, 40.0, 40.0, 1);
+        let mut away = make_box(10.0, 4.0, 60.0, 2);
+        away.translate(Vec3::new(0.0, 23.0, 0.0));
+        let none = glue_plate(&bone, &away, 2.0, 0.3, 0.25, true, 3);
+        assert!(none.is_err(), "no surface point is inside the outline, so no plate: {:?}", none.map(|m| m.faces.len()));
+        // An outline that does cover part of the wall gives a plate of the full thickness
+        // right up to its edges (every wall point is within 2.3 of the surface band).
+        let mut on = make_box(10.0, 20.0, 10.0, 2);
+        on.translate(Vec3::new(0.0, 20.0, 0.0));
+        let plate = glue_plate(&bone, &on, 2.0, 0.3, 0.25, true, 4).unwrap();
+        assert!(MeshInvariants::compute(&plate).is_valid_solid());
+        let (lo, hi) = (plate.aabb().min, plate.aabb().max);
+        assert!((hi.y - 22.0).abs() < 0.2 && (lo.y - 19.7).abs() < 0.2, "thickness band {}..{}", lo.y, hi.y);
+        assert!((hi.x - lo.x - 10.0).abs() < 0.6 && (hi.z - lo.z - 10.0).abs() < 0.6, "footprint {:?} {:?}", lo, hi);
     }
 }
 
