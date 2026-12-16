@@ -228,7 +228,7 @@ add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
 mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate,vcolor) remesh(remesh,bisect,load) field(fillet,offset,smooth_add,smooth_cut,lattice,engrave,emboss,hull) scene(group,inst)"#;
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate,vcolor) remesh(remesh,bisect,load) field(fillet,offset,smooth_add,smooth_cut,lattice,engrave,emboss,glue_plate,setback,hull) scene(group,inst)"#;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -250,6 +250,8 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "lattice" => Some("lattice(cell, strut, shell=0, kind=\"cubic\"|\"gyroid\", voxel=0)"),
         "engrave" => Some("engrave(tool, depth, voxel=0)"),
         "emboss" => Some("emboss(tool, height, voxel=0)"),
+        "glue_plate" => Some("glue_plate(outline_prism, thickness, embed=0, voxel=0)"),
+        "setback" => Some("setback(neighbours, distance, keep=mesh, voxel=0)"),
         "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),
         "load_scene" => Some("load_scene(\"path.glb\", yup=)"),
         "load_solid" => Some("load_solid(\"path.glb\", yup=)"),
@@ -299,6 +301,8 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `smooth_add(other, k, voxel=0)` / `smooth_cut(other, k, voxel=0)` — union / subtraction with a blend of radius ~k where the surfaces meet (organic joins, rounded pockets)\n\
              - `lattice(cell, strut, shell=0, kind=\"cubic\"|\"gyroid\", voxel=0)` — replace the inside with a lattice of strut thickness `strut` per `cell`, keeping an unbroken skin `shell` thick (0 = cut open at the surface)\n\
              - `engrave(tool, depth, voxel=0)` / `emboss(tool, height, voxel=0)` — cut, or build up, only the part of `tool` within `depth` of the surface: text or a pattern on a curved part. Pass a long prism that runs through the surface, e.g. `body | engrave(text3d(\"EVE\", height=10, depth=80) | move(-12, -5, -40), 1)`; use a `voxel` of about a third of the thinnest stroke\n\
+             - `glue_plate(outline, thickness, embed=0, voxel=0)` — on a bone (or any surface): returns only the plate, the part of the `outline` prism between `embed` under and `thickness` over the surface, so it follows the bone at constant thickness; add it to the bone or print it apart. Make the outline with `extrude2d` along the projection direction, e.g. `bone | glue_plate(extrude2d([...], 0, 80) | move(x, y, z), 2.0, embed=0.3)`\n\
+             - `setback(neighbours, distance, keep=mesh, voxel=0)` — cut the part back so nothing of it is within `distance` of any neighbour (a mesh or a list of meshes), except inside `keep` (a mesh region, e.g. a glue band) which stays as it was; the 0.75 mm rule is `part | setback([n1, n2], 0.75, keep=band)`; `voxel` defaults to a third of `distance`\n\
              - `hull()`, `hull(other, ...)`, `hull([a, b, c])` — convex hull of the meshes' points (capsules, tapered blocks); flat input is an error\n\
              - `voxel` is the grid spacing in model units (0 = automatic: about 1/7 of r, d, strut or k, never finer than 1/220 of the longest side). Results are resolution-limited: use r, k and strut of at least ~2 voxels, and pass a smaller `voxel` for finer detail. An oversized grid errors with the voxel size to use. The result is a new closed mesh; each face takes the tags and material of the nearest source face (plus the op name as a tag). `sharp=false` skips corner fitting (default fits creases and corners so they stay crisp to about 15% of a voxel)."
         ),

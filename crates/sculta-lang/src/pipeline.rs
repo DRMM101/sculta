@@ -538,6 +538,8 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "smooth_add" | "smooth_cut" | "fillet" => 3,
         "lattice" => 5,
         "engrave" | "emboss" => 3,
+        "glue_plate" => 4,
+        "setback" => 3,
         "flat" => 0,
         "pivot" => 1,
         "smooth" | "unwrap" | "uv" => 2,
@@ -584,7 +586,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
     "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
     "solidify", "deform", "unwrap", "uv", "vcolor", "bake_color", "remesh", "bisect", "pivot", "group",
-    "hull", "offset", "smooth_add", "smooth_cut", "fillet", "lattice", "engrave", "emboss",
+    "hull", "offset", "smooth_add", "smooth_cut", "fillet", "lattice", "engrave", "emboss", "glue_plate", "setback",
 ];
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
@@ -741,6 +743,8 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "fillet" => &["r", "radius", "mode", "voxel", "size", "sharp"],
         "lattice" => &["cell", "strut", "shell", "kind", "voxel", "size", "sharp"],
         "engrave" | "emboss" => &["tool", "other", "depth", "height", "voxel", "size", "sharp"],
+        "glue_plate" => &["outline", "other", "thickness", "t", "embed", "voxel", "size", "sharp"],
+        "setback" => &["neighbours", "neighbors", "distance", "d", "keep", "voxel", "size", "sharp"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name"],
         _ => return None,
@@ -815,6 +819,8 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "lattice"
             | "engrave"
             | "emboss"
+            | "glue_plate"
+            | "setback"
     )
 }
 
@@ -2103,7 +2109,8 @@ impl<'a> Parser<'a> {
             | "mat" | "material" | "color"
             | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "vcolor" | "bake_color" | "remesh" | "bisect" | "pivot"
-            | "hull" | "offset" | "smooth_add" | "smooth_cut" | "fillet" | "lattice" | "engrave" | "emboss" => {
+            | "hull" | "offset" | "smooth_add" | "smooth_cut" | "fillet" | "lattice" | "engrave" | "emboss"
+            | "glue_plate" | "setback" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -3161,6 +3168,31 @@ impl<'a> Parser<'a> {
                 let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
                 sculta_core::sdf::surface_feature(&mesh, &tool, depth, op_name == "emboss", voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "glue_plate" => {
+                let operand = pos.first().or_else(|| kw.get("outline")).or_else(|| kw.get("other")).ok_or(format!("{ctx}: missing outline prism (e.g. bone | glue_plate(extrude2d([...], 0, 60), 2.0))"))?.clone();
+                let outline = self.mesh_or_union(operand, &ctx)?;
+                let thickness = kw.get("thickness").or_else(|| kw.get("t")).or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing plate thickness"))?.as_num(&ctx)?;
+                let embed = kw.get("embed").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(3)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                sculta_core::sdf::glue_plate(&mesh, &outline, thickness, embed, voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "setback" => {
+                let operand = pos.first().or_else(|| kw.get("neighbours")).or_else(|| kw.get("neighbors")).ok_or(format!("{ctx}: missing neighbours (a mesh or a list of meshes)"))?.clone();
+                let neighbours: Vec<PolyMesh> = match &operand {
+                    Val::List(items) => mesh_list(items.clone(), &ctx)?,
+                    v => vec![v.as_mesh(&ctx)?],
+                };
+                let distance = kw.get("distance").or_else(|| kw.get("d")).or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing setback distance (e.g. | setback(neighbours, 0.75))"))?.as_num(&ctx)?;
+                let keep = match kw.get("keep").or_else(|| pos.get(2)) {
+                    Some(v) => Some(self.mesh_or_union(v.clone(), &ctx)?),
+                    None => None,
+                };
+                let voxel = kw.get("voxel").or_else(|| kw.get("size")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                let refs: Vec<&PolyMesh> = neighbours.iter().collect();
+                sculta_core::sdf::setback_mesh(&mesh, &refs, distance, keep.as_deref(), voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "lattice" => {
                 let cell = kw.get("cell").or_else(|| pos.first()).ok_or(format!("{ctx}: missing cell size"))?.as_num(&ctx)?;

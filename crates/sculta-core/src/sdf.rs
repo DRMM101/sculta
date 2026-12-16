@@ -147,10 +147,20 @@ fn mesh_field(grid: &Grid, mesh: &PolyMesh, band: f64) -> Result<Field, String> 
     let [nx, ny, nz] = grid.n;
     let h = grid.h;
     // Triangles with the face they came from.
+    // A triangle only matters if it overlaps the grid's y-z range: that decides which x-lines it
+    // crosses (and so inside/outside), and the distance pass reads only the nodes near it. Every
+    // x position is kept for those, since dropping one crossing of a line would break its pairs.
+    // A neighbour part many times larger than the grid then contributes only a slab of triangles.
+    let gmax = grid.origin + Vec3::new((nx - 1) as f64, (ny - 1) as f64, (nz - 1) as f64) * h;
+    let (glo, ghi) = (grid.origin - Vec3::splat(band), gmax + Vec3::splat(band));
     let tri_faces: Vec<([Vec3; 3], u32)> = (0..mesh.faces.len())
         .flat_map(|fi| mesh.triangulate_face(fi).into_iter().map(move |t| (fi, t)))
         .filter(|&(_, [a, b, c])| a < mesh.verts.len() && b < mesh.verts.len() && c < mesh.verts.len())
         .map(|(fi, [a, b, c])| ([mesh.verts[a], mesh.verts[b], mesh.verts[c]], fi as u32))
+        .filter(|(t, _)| {
+            let (lo, hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+            hi.y >= glo.y && lo.y <= ghi.y && hi.z >= glo.z && lo.z <= ghi.z
+        })
         .collect();
     let tris: Vec<[Vec3; 3]> = tri_faces.iter().map(|t| t.0).collect();
 
@@ -744,6 +754,91 @@ impl LatticeKind {
     }
 }
 
+/// A plate that follows the surface of `bone`: the part of `outline` (a prism that runs through
+/// the surface along the direction it should be projected) lying between `embed` under the
+/// surface and `thickness` above it. The result is the plate alone, a closed solid of constant
+/// thickness conforming to the bone; add it to the bone's part or print it separately. `embed`
+/// sinks the underside a little into the bone so the two overlap and fuse instead of just
+/// touching. Faces take the nearest bone face's tags (plus `glue_plate`).
+pub fn glue_plate(bone: &PolyMesh, outline: &PolyMesh, thickness: f64, embed: f64, voxel: f64, sharp: bool, op_id: u32) -> Result<PolyMesh, String> {
+    if !(thickness.is_finite() && thickness > 0.0 && embed.is_finite() && embed >= 0.0) {
+        return Err("glue_plate: thickness must be > 0 and embed >= 0".into());
+    }
+    let bb = bone.aabb();
+    let (h, auto) = pick_voxel(&bb, voxel, thickness, 0.2);
+    let band = thickness + embed + 3.0 * h;
+    let grid = Grid::covering(&bb, thickness + 3.0 * h, h, auto).map_err(|e| format!("glue_plate: {e}"))?;
+    let fa = mesh_field(&grid, bone, band).map_err(|e| format!("glue_plate: {e}"))?;
+    let ft = mesh_field(&grid, outline, 2.5 * h).map_err(|e| format!("glue_plate: outline: {e}"))?.f;
+    let (t, e) = (thickness as f32, embed as f32);
+    let mut f = fa.f;
+    for (x, &o) in f.iter_mut().zip(&ft) {
+        // Inside the outline prism, under `thickness` above the surface and over `embed` below it.
+        *x = o.max((-*x - e).max(*x - t));
+    }
+    extract_checked(&f, &grid, op_id, "glue_plate", bone, &fa.face, sharp).map_err(|e| format!("glue_plate: {e}"))
+}
+
+/// Cuts `part` back so that nothing of it comes within `distance` of any of `neighbours`, except
+/// inside `keep` (a region where contact is wanted, such as a glue band), which is left as it was.
+/// Resolution-limited like the other field operations: the gap is met to about a voxel.
+pub fn setback_mesh(
+    part: &PolyMesh,
+    neighbours: &[&PolyMesh],
+    distance: f64,
+    keep: Option<&PolyMesh>,
+    voxel: f64,
+    sharp: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err("setback: distance must be finite and > 0".into());
+    }
+    let bb = part.aabb();
+    let (h, auto) = pick_voxel(&bb, voxel, distance, 1.0 / 3.0);
+    let band = distance + 3.0 * h;
+    let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("setback: {e}"))?;
+    let fa = mesh_field(&grid, part, band).map_err(|e| format!("setback: {e}"))?;
+    // Nearest signed distance over the neighbours, folded one at a time to hold one field at once.
+    let reach = {
+        let mut r = bb;
+        r.min = r.min - Vec3::splat(band);
+        r.max += Vec3::splat(band);
+        r
+    };
+    let mut near = vec![band as f32; grid.len()];
+    let mut used = 0usize;
+    for nb in neighbours {
+        let nbb = nb.aabb();
+        if !nbb.is_valid() || !reach.overlaps(&nbb, 0.0) {
+            continue;
+        }
+        let nf = mesh_field(&grid, nb, band).map_err(|e| format!("setback: neighbour: {e}"))?.f;
+        for (m, &v) in near.iter_mut().zip(&nf) {
+            *m = m.min(v);
+        }
+        used += 1;
+    }
+    if used == 0 {
+        return Ok(part.clone());
+    }
+    let keepf = match keep {
+        Some(k) => Some(mesh_field(&grid, k, 2.5 * h).map_err(|e| format!("setback: keep region: {e}"))?.f),
+        None => None,
+    };
+    let d = distance as f32;
+    let mut f = fa.f;
+    for (i, x) in f.iter_mut().enumerate() {
+        // The part minus {within `distance` of a neighbour} outside the kept region.
+        let mut remove = near[i] - d;
+        if let Some(kf) = &keepf {
+            remove = remove.max(-kf[i]);
+        }
+        *x = x.max(-remove);
+    }
+    extract_checked(&f, &grid, op_id, "setback", part, &fa.face, sharp).map_err(|e| format!("setback: {e}"))
+}
+
 /// Shape of a lattice: unit `cell`, `strut` thickness, outer skin `shell` (0 = none) and pattern.
 #[derive(Clone, Copy, Debug)]
 pub struct LatticeSpec {
@@ -1009,6 +1104,62 @@ mod tests {
         let (removed, removed_soft) = (vol(&plate) - vol(&sharp), vol(&plate) - vol(&soft));
         assert!((removed - 200.0).abs() < 8.0, "removed {removed}");
         assert!((removed_soft - 200.0).abs() < 8.0, "plain removed {removed_soft}");
+    }
+
+    #[test]
+    fn glue_plate_follows_the_bone_surface_at_constant_thickness() {
+        // A "bone" sphere and a 10 x 10 outline prism over its top (z 0 to 60).
+        let mut bone = make_sphere(20.0, 64, 32, 1);
+        bone.tag_all_faces("bone");
+        let mut outline = make_box(10.0, 10.0, 60.0, 2);
+        outline.translate(Vec3::new(0.0, 0.0, 30.0));
+        let (t, e) = (2.0, 0.3);
+        let plate = glue_plate(&bone, &outline, t, e, 0.25, true, 3).unwrap();
+        let inv = MeshInvariants::compute(&plate);
+        assert!(inv.is_valid_solid(), "{inv:?}");
+        // Every vertex lies between `embed` under and `thickness` over the bone surface, and inside
+        // the outline's footprint (a voxel of tolerance).
+        for v in &plate.verts {
+            let r = v.len();
+            assert!(r > 19.95 - e - 0.35 && r < 19.95 + t + 0.35, "radius {r} at {v:?}");
+            assert!(v.x.abs() < 5.35 && v.y.abs() < 5.35, "outside the outline: {v:?}");
+        }
+        // About (footprint area) x (thickness + embed); the surface curves away, so a little more.
+        assert!(inv.signed_volume > 0.8 * 100.0 * (t + e) && inv.signed_volume < 1.3 * 100.0 * (t + e), "{}", inv.signed_volume);
+        let hist = plate.tag_histogram();
+        assert!(hist.contains_key("bone") && hist.contains_key("glue_plate"), "{hist:?}");
+        assert!(glue_plate(&bone, &outline, 0.0, 0.0, 0.0, true, 1).is_err());
+    }
+
+    #[test]
+    fn setback_keeps_the_gap_except_inside_the_kept_region() {
+        use crate::spatial::clearance;
+        // A 40 x 40 x 10 part and a neighbour 0.3 mm above its top (z = 5).
+        let part = make_box(40.0, 40.0, 10.0, 1);
+        let mut nb = make_box(40.0, 40.0, 10.0, 2);
+        nb.translate(Vec3::new(0.0, 0.0, 10.3));
+        let cut = setback_mesh(&part, &[&nb], 0.75, None, 0.15, true, 3).unwrap();
+        assert!(MeshInvariants::compute(&cut).is_valid_solid());
+        let gap = clearance(&cut, &nb).min_distance;
+        assert!((0.65..0.95).contains(&gap), "gap {gap}");
+        assert!((cut.aabb().max.z - 4.55).abs() < 0.2, "top at {}", cut.aabb().max.z);
+
+        // A glue band left as it was: the part keeps contact (0.3 mm) there and is set back elsewhere.
+        let mut band = make_box(10.0, 10.0, 40.0, 4);
+        band.translate(Vec3::new(0.0, 0.0, 0.0));
+        let kept = setback_mesh(&part, &[&nb], 0.75, Some(&band), 0.15, true, 5).unwrap();
+        assert!(MeshInvariants::compute(&kept).is_valid_solid());
+        let gap = clearance(&kept, &nb).min_distance;
+        assert!((0.15..0.45).contains(&gap), "gap in the kept band {gap}");
+        let top_at = |lo: f64, hi: f64| kept.verts.iter().filter(|v| v.x.abs() >= lo && v.x.abs() < hi && v.y.abs() < 3.0).map(|v| v.z).fold(f64::MIN, f64::max);
+        assert!((top_at(0.0, 3.0) - 5.0).abs() < 0.2, "inside the band the top stays at 5: {}", top_at(0.0, 3.0));
+        assert!((top_at(8.0, 15.0) - 4.55).abs() < 0.2, "outside it is set back: {}", top_at(8.0, 15.0));
+        // A neighbour that is nowhere near changes nothing; a bad distance is refused.
+        let mut far = nb.clone();
+        far.translate(Vec3::new(0.0, 0.0, 100.0));
+        let same = setback_mesh(&part, &[&far], 0.75, None, 0.5, true, 6).unwrap();
+        assert_eq!(same.faces.len(), part.faces.len());
+        assert!(setback_mesh(&part, &[&nb], 0.0, None, 0.0, true, 1).is_err());
     }
 }
 

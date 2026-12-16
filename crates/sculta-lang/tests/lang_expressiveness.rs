@@ -944,6 +944,51 @@ fn test_hull_offset_fillet_smooth_blend_and_lattice_ops() {
 }
 
 #[test]
+fn test_glue_plate_and_setback_ops() {
+    // glue_plate: a 10 x 10 plate, 2 mm thick, on top of a sphere "bone", sunk 0.3 mm into it.
+    let (s, _) = eval_strict(
+        "bone = sphere(20, segs=64)\n\
+         outline = extrude2d([(-5, -5), (5, -5), (5, 5), (-5, 5)], 0, 60)\n\
+         plate = bone | glue_plate(outline, 2.0, embed=0.3, voxel=0.3)\n\
+         both = bone | add(plate)\n",
+    );
+    let plate = s.get_part("plate").unwrap();
+    let inv = MeshInvariants::compute(plate);
+    assert!(inv.is_valid_solid(), "{inv:?}");
+    assert!(inv.signed_volume > 150.0 && inv.signed_volume < 330.0, "plate volume {}", inv.signed_volume);
+    for v in &plate.verts {
+        let r = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+        assert!(r > 19.3 && r < 22.3, "plate vertex at radius {r}");
+    }
+    // The plate overlaps the bone by the embed, so the two fuse into one solid.
+    let both = MeshInvariants::compute(s.get_part("both").unwrap());
+    assert!(both.is_valid_solid() && both.components == 1, "{both:?}");
+
+    // setback: 0.75 mm off a neighbour 0.3 mm away, with a kept glue band, and a neighbour list.
+    let (s, _) = eval_strict(
+        "a = box(40, 40, 10)\n\
+         n1 = box(40, 40, 10) | move(0, 0, 10.3)\n\
+         n2 = box(5, 5, 5) | move(100, 0, 0)\n\
+         band = box(10, 10, 40)\n\
+         plain = a | setback([n1, n2], 0.75, voxel=0.2)\n\
+         glued = a | setback(n1, 0.75, keep=band, voxel=0.2)\n",
+    );
+    let plain = s.get_part("plain").unwrap();
+    assert!(MeshInvariants::compute(plain).is_valid_solid());
+    assert!((plain.aabb().max.z - 4.55).abs() < 0.25, "set back to {}", plain.aabb().max.z);
+    let glued = s.get_part("glued").unwrap();
+    assert!(MeshInvariants::compute(glued).is_valid_solid());
+    assert!((glued.aabb().max.z - 5.0).abs() < 0.2, "the kept band keeps the surface: {}", glued.aabb().max.z);
+
+    // Clear errors.
+    let mut sc = Scene::new();
+    let e = eval_script(&mut sc, Dialect::Pipe, "m = box(10, 10, 10) | setback(box(2, 2, 2))").unwrap_err();
+    assert!(e.contains("distance"), "{e}");
+    let e = eval_script(&mut sc, Dialect::Pipe, "m = box(10, 10, 10) | glue_plate(box(2, 2, 2), 0)").unwrap_err();
+    assert!(e.contains("thickness"), "{e}");
+}
+
+#[test]
 fn test_loft_between_is_smooth_through_rings_without_overshoot() {
     // Circles of radius r at heights z; `between` rings are inserted along the height.
     let circle = |r: f64, z: f64| {
