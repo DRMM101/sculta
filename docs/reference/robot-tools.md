@@ -1,0 +1,66 @@
+# Robot design tools
+
+Four commands in `sculta-print` (and matching MCP tools) for articulated designs: mass properties, a joint tree,
+swept-motion clearance, and URDF/MJCF export. They all work on a multi-part scene (a GLB or a Sculta script) in
+which the parts sit in their **rest pose**.
+
+## Joint file
+
+```json
+{
+  "joints": [
+    { "name": "shoulder", "type": "revolute", "parent": "base", "child": "upper",
+      "origin": [0, 0, 0], "axis": [0, 0, 1], "lower": -30, "upper": 90 },
+    { "name": "slide", "type": "prismatic", "parent": "upper", "child": "cart",
+      "origin": [0, 0, 0], "axis": [1, 0, 0], "lower": 0, "upper": 20 }
+  ]
+}
+```
+
+* `type`: `revolute` (degrees, limits required), `continuous` (degrees, no limits), `prismatic` (mm, limits
+  required) or `fixed`.
+* `parent` and `child` are part names. `origin` and `axis` are in **world coordinates at the rest pose** (mm).
+* Each part may be the child of one joint only, there must be no cycles, and unknown fields are rejected.
+* A joint moves its child and everything below it. Moving joint `j` to value `q` rotates (or slides) the child
+  subtree about the rest-pose joint axis, then carries it along with its parent's own motion.
+
+## `mass`
+
+```bash
+sculta-print mass scene.sculta --density 1.24 --part-density bone=1.9 --json
+```
+
+Exact volume, centre of mass and inertia tensor of each closed part, and of the assembly, from the meshes (no
+sampling). Units in the output: cm³, grams, mm, g·mm², inertia about each body's own centre of mass in the model axes.
+Density comes from `--material`, `--density`, or `--part-density name=value` (g/cm³). Open or empty parts are skipped
+with a warning, and the report warns when parts' bounding boxes overlap (overlapping solids are summed, not
+unioned). MCP: `print_mass`.
+
+## `sweep`
+
+```bash
+sculta-print sweep scene.sculta --joints joints.json [--joint elbow] [--steps 36] [--min-gap 0.5] \
+    [--ignore base:upper] [--json]
+```
+
+Moves one joint (or every non-fixed joint) through its range and checks the moving parts against all static parts.
+For each pair that collides, or comes closer than `--min-gap`, it reports the closest approach and the first joint
+value above and below rest where the violation starts (refined by bisection to about 1% of a step). A pair that
+already violates at rest is marked `violates_at_rest` and given no onset value; pass `--ignore a:b` for parts that
+overlap by design. Exit code `0` if every sweep is clear, `3` if any collides. MCP: `print_sweep`.
+
+Cost: static parts are prepared once; each sample flattens the moving parts. About 1M faces in three parts, 37
+samples plus bisection: 4.3 s and 0.57 GiB including load.
+
+## `robot`
+
+```bash
+sculta-print robot scene.sculta --joints joints.json --out-dir out --format urdf --name arm --density 1.24
+```
+
+Writes `out/<name>.urdf` (or `.xml` for `--format mjcf`) and `out/meshes/<part>.stl`. One link per part with mass,
+centre of mass and inertia from the closed mesh; one joint per entry. Each link's frame is at its parent joint's
+origin with the world axes (the root is at the world origin), and its STL holds the geometry in that frame, in mm
+(the model scales it by 0.001). Units are SI; URDF limits are radians and metres, MJCF angles are degrees. Parts no
+joint mentions are fixed to the root. URDF needs effort and velocity limits: `--effort` (default 100) and
+`--velocity` (default 10). Open parts are refused. MCP: `print_robot` (writes only inside the server's roots).

@@ -46,6 +46,7 @@ flowchart LR
 | Model in millimeters/inches or clean up existing meshes | [How to work with units and process existing meshes](how-to/units-and-mesh-processing.md) |
 | Look up CLI flags, exit codes, and native vs WASM parity | [Reference: CLI (sculta and sculta)](reference/cli.md) |
 | Look up `sculta-print check` options: clearance, exemptions, per-part audit, fillet check | [Reference: print check](reference/print-check.md) |
+| Mass properties, joint trees, swept-motion clearance, URDF/MJCF export | [Reference: robot tools](reference/robot-tools.md) |
 | Look up `Sculta-Pipe`, `Sculta-DSL`, spec topics, and formats | [Reference: Language, units, and formats](reference/language-and-formats.md) |
 | Look up MCP tool schemas, JS/TS/Edge API, and HTTP endpoints | [Reference: MCP, JS/TS, and HTTP APIs](reference/apis.md) |
 | Understand why Sculta uses polyhedral invariants and strict budgets | [Explanation: Why Sculta exists](explanation/why-sculta.md) |

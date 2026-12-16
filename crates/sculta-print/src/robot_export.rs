@@ -127,7 +127,7 @@ pub fn export_robot(
     let mut links: Vec<Link> = Vec::new();
     let mut meshes: Vec<(String, Vec<u8>)> = Vec::new();
     let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
-    let mut emit_order: Vec<(String, Option<usize>)> = vec![(root.clone(), None)];
+    let mut emit_order: Vec<(String, Option<usize>)> = vec![(root, None)];
     emit_order.extend(order.iter().map(|&i| (tree.joints[i].child.clone(), Some(i))));
     emit_order.extend(loose.iter().map(|l| (l.clone(), None)));
     for (name, joint) in emit_order {

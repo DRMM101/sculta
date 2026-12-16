@@ -151,7 +151,7 @@ impl KinematicTree {
                 return Err(format!("joint '{}' joins '{}' to itself", j.name, j.parent));
             }
             let a = Vec3::new(j.axis[0], j.axis[1], j.axis[2]);
-            if !j.origin.iter().chain(j.axis.iter()).all(|v| v.is_finite()) || !(a.len() > 1e-9) {
+            if !j.origin.iter().chain(j.axis.iter()).all(|v| v.is_finite()) || a.len() <= 1e-9 {
                 return Err(format!("joint '{}' needs a finite origin and a non-zero axis", j.name));
             }
             match j.kind {

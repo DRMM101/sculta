@@ -24,6 +24,8 @@ Requirements that apply to every phase:
 | 7 | **Compliant and graded structure**: variable-thickness shells, density-graded lattices, flexure and living-hinge generators, thickness map | `lattice_mesh`, `offset_mesh`, wall check | Lattice stiffness grades monotonically with the field; the thickness map matches the wall check on a box |
 | 8 | **Fit helpers**: auto-clearance for pin and hole pairs, print compensation, conforming shell wrap | `setback_mesh`, `glue_plate` | A pin and hole pair gets exactly the requested clearance after compensation |
 
+**Status:** phases 1 to 4 are built (see `reference/robot-tools.md`); 5 to 8 are open.
+
 Phases 1 to 4 are the spine: they make a design simulatable. Phases 5 to 8 can be done in any order after that.
 
 ## Surfaces

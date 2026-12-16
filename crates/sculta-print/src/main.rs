@@ -726,7 +726,7 @@ fn run_robot(args: &[String]) -> Result<ExitCode, CliErr> {
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
     let opts = RobotOptions { name, format, default_density: density.unwrap_or(material.density_g_cm3), part_density, effort, velocity };
     let export = mm_input.export_robot(&tree, &opts).map_err(CliErr::usage)?;
-    let model = write_robot_export(&export, std::path::Path::new(&dir)).map_err(|e| CliErr::usage(e))?;
+    let model = write_robot_export(&export, std::path::Path::new(&dir)).map_err(CliErr::usage)?;
     println!("wrote {} and {} mesh files under {}/meshes", model.display(), export.meshes.len(), dir);
     Ok(ExitCode::Ok)
 }
