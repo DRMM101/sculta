@@ -2441,7 +2441,13 @@ fn near_miss_jobs(
         let (pi, pj) = (prep.acquire(i), prep.acquire(j));
         let pts: Vec<Vec3> = zone.map(|z| z.points.iter().map(|&q| Vec3::from_array(q)).collect()).unwrap_or_default();
         let r2 = zone.map_or(0.0, |z| z.radius_mm * z.radius_mm);
-        let in_zone = |q: Vec3| pts.iter().any(|&c| (c - q).len_sq() <= r2);
+        // Most candidates are far from every region point: reject on the points' bounding box first.
+        let (zlo, zhi) = pts.iter().fold((Vec3::splat(f64::INFINITY), Vec3::splat(f64::NEG_INFINITY)), |(lo, hi), &c| (lo.min(c), hi.max(c)));
+        let r = r2.sqrt();
+        let in_zone = |q: Vec3| {
+            q.x >= zlo.x - r && q.x <= zhi.x + r && q.y >= zlo.y - r && q.y <= zhi.y + r && q.z >= zlo.z - r && q.z <= zhi.z + r
+                && pts.iter().any(|&c| (c - q).len_sq() <= r2)
+        };
         let skip: Option<&dyn Fn(Vec3) -> bool> = zone.map(|_| &in_zone as &dyn Fn(Vec3) -> bool);
         let out = near_miss_patches((parts[i].1, pi.as_deref()), (parts[j].1, pj.as_deref()), &opts, skip);
         drop((pi, pj));
@@ -2782,6 +2788,8 @@ fn audit_scene_with(
             let mut judged_note = String::new();
             // Points on part_a inside an exempt region whose band was met: not near misses.
             let mut exempt_zone: Option<&ExemptRegion> = None;
+            // The region is on the exemption's part_a, which may be either part of this pair.
+            let mut zone_on_b = false;
             if let (Some(ex), Some(region), false) =
                 (exemption, exemption.and_then(|ex| ex.region.as_ref()), rep.intersecting)
             {
@@ -2827,6 +2835,7 @@ fn audit_scene_with(
                 // Outside the region the normal limit applies; inside it, only gaps above the band do.
                 if inside.distance <= ex.max_mm {
                     exempt_zone = Some(region);
+                    zone_on_b = ex.part_a != *name_a;
                 }
                 judged = f64::INFINITY;
                 if let Some(out) = &split.outside {
@@ -2933,7 +2942,9 @@ fn audit_scene_with(
                     bump(&mut report.face_severities, fi, sev);
                 }
                 if options.near_miss_max_patches > 0 {
-                    patch_jobs.push(PatchJob { issue: report.issues.len(), a: i, b: j, zone: exempt_zone, overlap: false });
+                    // Near-miss points are skipped on the job's first part, so put the region's part first.
+                    let (ja, jb) = if zone_on_b { (j, i) } else { (i, j) };
+                    patch_jobs.push(PatchJob { issue: report.issues.len(), a: ja, b: jb, zone: exempt_zone, overlap: false });
                 }
                 report.issues.push(DfmIssue {
                     check: "clearance".into(),
@@ -5690,6 +5701,15 @@ mod tests {
         let issue = rep.issues.iter().find(|i| i.check == "clearance").unwrap();
         assert!(issue.message.contains("outside its exempt region"), "{}", issue.message);
         assert!((issue.measured_value.unwrap() - 0.65).abs() < 1e-3);
+
+        // The near-miss places skip the region on the exemption's part_a even when that part
+        // comes second in the pair: only the body (0.65 mm) is listed, not the exempt pad.
+        let rep = audit_scene(&scene(0.36, 0.65), p1s, pla, &opts(pad_center, true));
+        let pair = rep.stats.clearance_patches.iter().find(|p| !p.overlap);
+        if let Some(pair) = pair {
+            assert_eq!(pair.part_a, "muscle");
+            assert!(pair.patches.iter().all(|pt| pt.distance_mm > 0.5), "{:?}", pair.patches);
+        }
 
         // Body clear of the limit: the pair passes and reports both gaps.
         let rep = audit_scene(&scene(0.36, 1.0), p1s, pla, &opts(pad_center, true));

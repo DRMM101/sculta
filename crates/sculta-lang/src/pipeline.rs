@@ -537,6 +537,8 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "offset" => 2,
         "smooth_add" | "smooth_cut" | "fillet" => 3,
         "lattice" => 5,
+        "hollow" => 4,
+        "wrap" | "channel" => 3,
         "engrave" | "emboss" => 3,
         "glue_plate" => 4,
         "setback" => 3,
@@ -586,7 +588,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
     "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
     "solidify", "deform", "unwrap", "uv", "vcolor", "bake_color", "remesh", "bisect", "pivot", "group",
-    "hull", "offset", "smooth_add", "smooth_cut", "fillet", "lattice", "engrave", "emboss", "glue_plate", "setback",
+    "hull", "offset", "smooth_add", "smooth_cut", "fillet", "lattice", "engrave", "emboss", "glue_plate", "setback", "hollow", "wrap", "channel",
 ];
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
@@ -741,7 +743,10 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "offset" => &["d", "distance", "voxel", "size", "sharp"],
         "smooth_add" | "smooth_cut" => &["other", "k", "r", "radius", "voxel", "size", "sharp"],
         "fillet" => &["r", "radius", "mode", "voxel", "size", "sharp"],
-        "lattice" => &["cell", "strut", "shell", "kind", "voxel", "size", "sharp"],
+        "lattice" => &["cell", "strut", "shell", "kind", "voxel", "size", "sharp", "strut_end", "axis"],
+        "hollow" => &["t", "t_end", "axis", "voxel", "size", "sharp"],
+        "wrap" => &["thickness", "t", "gap", "voxel", "size", "sharp"],
+        "channel" => &["points", "radius", "r", "bend"],
         "engrave" | "emboss" => &["tool", "other", "depth", "height", "voxel", "size", "sharp"],
         "glue_plate" => &["outline", "other", "thickness", "t", "embed", "voxel", "size", "sharp"],
         "setback" => &["neighbours", "neighbors", "distance", "d", "keep", "voxel", "size", "sharp"],
@@ -817,6 +822,9 @@ fn is_inplace_refinement_op(name: &str) -> bool {
             | "smooth_cut"
             | "fillet"
             | "lattice"
+            | "hollow"
+            | "wrap"
+            | "channel"
             | "engrave"
             | "emboss"
             | "glue_plate"
@@ -2110,7 +2118,7 @@ impl<'a> Parser<'a> {
             | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "vcolor" | "bake_color" | "remesh" | "bisect" | "pivot"
             | "hull" | "offset" | "smooth_add" | "smooth_cut" | "fillet" | "lattice" | "engrave" | "emboss"
-            | "glue_plate" | "setback" => {
+            | "hollow" | "wrap" | "channel" | "glue_plate" | "setback" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -3204,7 +3212,48 @@ impl<'a> Parser<'a> {
                 };
                 let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(4)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
-                sculta_core::sdf::lattice_mesh(&mesh, &sculta_core::sdf::LatticeSpec { cell, strut, shell, kind }, voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let spec = sculta_core::sdf::LatticeSpec { cell, strut, shell, kind };
+                match kw.get("strut_end") {
+                    Some(end) => {
+                        let end = end.as_num(&ctx)?;
+                        let axis = kw.get("axis").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(2.0);
+                        if axis.fract() != 0.0 || !(0.0..=2.0).contains(&axis) {
+                            return Err(format!("{ctx}: axis must be 0, 1 or 2"));
+                        }
+                        sculta_core::sdf::graded_lattice_mesh(&mesh, &spec, axis as usize, end, voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
+                    }
+                    None => sculta_core::sdf::lattice_mesh(&mesh, &spec, voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}")),
+                }
+            }
+            "hollow" => {
+                let t = kw.get("t").or_else(|| pos.first()).ok_or(format!("{ctx}: missing wall thickness"))?.as_num(&ctx)?;
+                let t_end = kw.get("t_end").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(t);
+                let axis = kw.get("axis").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(2.0);
+                if axis.fract() != 0.0 || !(0.0..=2.0).contains(&axis) {
+                    return Err(format!("{ctx}: axis must be 0, 1 or 2"));
+                }
+                let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(3)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                sculta_core::sdf::shell_mesh(&mesh, t, t_end, axis as usize, voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "wrap" => {
+                let thickness = kw.get("thickness").or_else(|| kw.get("t")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing thickness"))?.as_num(&ctx)?;
+                let gap = kw.get("gap").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let voxel = kw.get("voxel").or_else(|| kw.get("size")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let sharp = kw.get("sharp").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                sculta_core::sdf::wrap_mesh(&mesh, gap, thickness, voxel, sharp, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "channel" => {
+                let pts = kw.get("points").or_else(|| pos.first()).ok_or(format!("{ctx}: missing point list"))?.as_vec3_list(&ctx)?;
+                let radius = kw.get("radius").or_else(|| kw.get("r")).or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing radius"))?.as_num(&ctx)?;
+                let bend = kw.get("bend").or_else(|| pos.get(2)).ok_or(format!("{ctx}: missing bend radius"))?.as_num(&ctx)?;
+                let route = sculta_core::routing::Route {
+                    name: "channel".into(),
+                    points: pts.iter().map(|p| [p.x, p.y, p.z]).collect(),
+                    radius,
+                    min_bend_radius: bend,
+                };
+                sculta_core::routing::cut_channels(&mesh, &[route], op_id).map(|(m, _)| m).map_err(|e| format!("{ctx}: {e}"))
             }
             "group" => {
                 let path = kw.get("path").or_else(|| kw.get("name")).or_else(|| pos.first())

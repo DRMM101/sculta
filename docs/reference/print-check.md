@@ -123,3 +123,5 @@ Results do not depend on the number of threads.
 
 
 A clearance exemption that names a part not in the scene adds a clearance warning ("no part named ...; it exempts nothing") instead of passing silently. MCP tool calls with an argument the tool does not list are refused with the list of known arguments.
+
+When an exemption region lies on a part that comes second in the pair, the near-miss places skip the region on the right part.

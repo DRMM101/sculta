@@ -164,13 +164,12 @@ fn mesh_field(grid: &Grid, mesh: &PolyMesh, band: f64) -> Result<Field, String> 
             hi.y >= glo.y && lo.y <= ghi.y && hi.z >= glo.z && lo.z <= ghi.z
         })
         .collect();
-    let tris: Vec<[Vec3; 3]> = tri_faces.iter().map(|t| t.0).collect();
 
     // Inside/outside: parity of triangle crossings along each x-line. The sample lines are nudged
     // by a tiny irrational offset so none runs exactly along a vertex or edge.
     let (ey, ez) = (1.137e-7 * h, 2.713e-7 * h);
     let mut cols: Vec<Vec<f64>> = vec![Vec::new(); ny * nz];
-    for t in &tris {
+    for (t, _) in &tri_faces {
         let (y0, z0) = (t[0].y, t[0].z);
         let (d1y, d1z, d2y, d2z) = (t[1].y - y0, t[1].z - z0, t[2].y - y0, t[2].z - z0);
         let det = d1y * d2z - d1z * d2y;

@@ -144,3 +144,17 @@ sculta-print thickness part.stl --cap 20 --below 1.2 [--voxel 0.2] [--part <name
 ```
 
 For every face, measures how far the material runs inward along the normal before it ends, and reports min, max, mean, a 10-bin histogram up to `--cap`, the ten thinnest spots with positions, and how many faces are under `--below`. Readings are good to about half a voxel; the report gives `voxel_mm`, and thin walls on large parts need a smaller `--voxel`. Walls thicker than the cap read as the cap and are counted in `capped`.
+
+
+## In the pipe language
+
+Four of these are also pipeline operators, so a script can build them directly:
+
+```
+shelled = box(20, 20, 20) | hollow(2)                    # wall 2; hollow(1, 3) grades 1 -> 3 along z (axis=2)
+cover   = sphere(10)      | wrap(2, gap=1)               # a sleeve 1 off the part, 2 thick
+graded  = box(24, 24, 24) | lattice(6, 1, strut_end=2.4) # strut grades along axis (default 2)
+tendon  = box(40, 20, 20) | channel([(-30,0,0), (0,3,0), (30,0,0)], 1.5, 6)   # points, radius, tightest bend
+```
+
+`channel` refuses a path tighter than the bend radius, as `route` does. Units are the script's own units; the CLI and MCP tools work in mm.

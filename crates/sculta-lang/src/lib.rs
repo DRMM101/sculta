@@ -249,7 +249,10 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "smooth_add" => Some("smooth_add(other, k, voxel=0)"),
         "smooth_cut" => Some("smooth_cut(other, k, voxel=0)"),
         "fillet" => Some("fillet(r, mode=\"all\"|\"concave\"|\"convex\", voxel=0)"),
-        "lattice" => Some("lattice(cell, strut, shell=0, kind=\"cubic\"|\"gyroid\", voxel=0)"),
+        "lattice" => Some("lattice(cell, strut, shell=0, kind=\"cubic\"|\"gyroid\", voxel=0, strut_end=, axis=2)"),
+        "hollow" => Some("hollow(t, t_end=t, axis=2, voxel=0) (wall t, grading to t_end along axis 0-2)"),
+        "wrap" => Some("wrap(thickness, gap=0, voxel=0) (a sleeve around the part)"),
+        "channel" => Some("channel([(x,y,z), ...], radius, bend) (cut a cable channel; bend = tightest bend radius)"),
         "engrave" => Some("engrave(tool, depth, voxel=0)"),
         "emboss" => Some("emboss(tool, height, voxel=0)"),
         "glue_plate" => Some("glue_plate(outline_prism, thickness, embed=0, voxel=0)"),
@@ -301,7 +304,8 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `fillet(r, mode=\"all\"|\"concave\"|\"convex\", voxel=0)` — round the shape with radius r: `concave` fills inside corners with a quarter-round (joins, grooves), `convex` rounds outside edges and corners, `all` does both; features smaller than r on the rounded side are removed\n\
              - `offset(d, voxel=0)` — grow (d > 0) or shrink (d < 0) the solid by d, rounding outside corners\n\
              - `smooth_add(other, k, voxel=0)` / `smooth_cut(other, k, voxel=0)` — union / subtraction with a blend of radius ~k where the surfaces meet (organic joins, rounded pockets)\n\
-             - `lattice(cell, strut, shell=0, kind=\"cubic\"|\"gyroid\", voxel=0)` — replace the inside with a lattice of strut thickness `strut` per `cell`, keeping an unbroken skin `shell` thick (0 = cut open at the surface)\n\
+             - `lattice(cell, strut, shell=0, kind=\"cubic\"|\"gyroid\", voxel=0)` — replace the inside with a lattice of strut thickness `strut` per `cell`, keeping an unbroken skin `shell` thick (0 = cut open at the surface); add `strut_end=` and `axis=` (0-2) to grade the strut thickness along an axis\n\
+             - `hollow(t, t_end=t, axis=2, voxel=0)` — hollow the solid to a wall of thickness t (grading to t_end along the axis); `wrap(thickness, gap=0, voxel=0)` — a sleeve around the solid; `channel([(x,y,z), ...], radius, bend)` — cut a smooth cable channel through the solid (refused if tighter than the bend radius)\n\
              - `engrave(tool, depth, voxel=0)` / `emboss(tool, height, voxel=0)` — cut, or build up, only the part of `tool` within `depth` of the surface: text or a pattern on a curved part. Pass a long prism that runs through the surface, e.g. `body | engrave(text3d(\"EVE\", height=10, depth=80) | move(-12, -5, -40), 1)`; use a `voxel` of about a third of the thinnest stroke\n\
              - `glue_plate(outline, thickness, embed=0, voxel=0)` — on a bone (or any surface): returns only the plate, the part of the `outline` prism between `embed` under and `thickness` over the surface, so it follows the bone at constant thickness; add it to the bone or print it apart. Make the outline with `extrude2d` along the projection direction, e.g. `bone | glue_plate(extrude2d([...], 0, 80) | move(x, y, z), 2.0, embed=0.3)`\n\
              - `setback(neighbours, distance, keep=mesh, voxel=0)` — cut the part back so nothing of it is within `distance` of any neighbour (a mesh or a list of meshes), except inside `keep` (a mesh region, e.g. a glue band) which stays as it was; the 0.75 mm rule is `part | setback([n1, n2], 0.75, keep=band)`; `voxel` defaults to a third of `distance`\n\

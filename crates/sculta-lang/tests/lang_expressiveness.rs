@@ -1034,3 +1034,33 @@ fn test_loft_between_is_smooth_through_rings_without_overshoot() {
     let (lo, _) = radius_at(s.get_part("m").unwrap(), 6.0);
     assert!(lo > 10.0 + 0.6 * 4.0 + 0.05, "z=6 radius {lo} is not above the straight chord (12.4)");
 }
+
+#[test]
+fn robot_ops_hollow_wrap_channel_and_graded_lattice_work_in_the_pipe_language() {
+    let (s, _) = eval_strict(
+        "solid = box(20, 20, 20)
+         hollowed = solid | hollow(2)
+         graded = solid | hollow(1, 3)
+         sleeve = sphere(10, segs=48) | wrap(2, gap=1)
+         held = box(24, 24, 24) | lattice(6, 1, strut_end=2.4)
+         cut = box(40, 20, 20) | channel([(-30, 0, 0), (0, 3, 0), (30, 0, 0)], 1.5, 6)
+",
+    );
+    let v = |n: &str| MeshInvariants::compute(s.get_part(n).unwrap());
+    for n in ["hollowed", "graded", "sleeve", "held", "cut"] {
+        assert!(v(n).is_valid_solid(), "{n}: {:?}", v(n));
+    }
+    let (solid, h, g) = (v("solid").signed_volume, v("hollowed").signed_volume, v("graded").signed_volume);
+    assert!(h < solid * 0.6 && h > solid * 0.3, "{h} of {solid}");
+    assert!(g > 0.0 && g != h);
+    assert!(v("cut").signed_volume < 16_000.0);
+
+    // Clear errors.
+    let mut sc = Scene::new();
+    let e = eval_script(&mut sc, Dialect::Pipe, "m = box(20, 20, 20) | hollow(2, axis=7)").unwrap_err();
+    assert!(e.contains("axis must be 0, 1 or 2"), "{e}");
+    let e = eval_script(&mut sc, Dialect::Pipe, "m = box(40, 20, 20) | channel([(-30, 0, 0), (10, 0, 0), (10, 2, 0), (-30, 2, 0)], 1.5, 6)").unwrap_err();
+    assert!(e.contains("tighter than the minimum"), "{e}");
+    let e = eval_script(&mut sc, Dialect::Pipe, "m = box(20, 20, 20) | wrap(0)").unwrap_err();
+    assert!(e.contains("thickness"), "{e}");
+}
