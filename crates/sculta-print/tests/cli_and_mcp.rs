@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (12 tools)
+    // 3. tools/list (13 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -2113,6 +2113,55 @@ fn test_layers_cli_and_mcp_split_a_body_into_nested_solids_with_materials() {
     let m = run_mcp_calls(&[], &[("print_layers", json!({"input": p, "unit": "mm", "layers": [{"name": "skin", "t_start": 1.5}], "out_dir": out3.to_str().unwrap(), "voxel": 0.5}))]);
     assert!(!m[0].0, "{}", m[0].1);
     assert!(out3.join("layers.3mf").exists());
+}
+
+#[test]
+fn test_interface_cli_and_mcp_warn_on_an_unlocked_pair_and_accept_anchors() {
+    let dir = TempDirGuard::new("interface");
+    let scene = dir.join("pair.sculta");
+    std::fs::write(&scene, "frame = box(40, 40, 10, at=(0, 0, 0), z0=-10)\nskin = box(40, 40, 10, at=(0, 0, 0), z0=0)").unwrap();
+    let spec = dir.join("spec.json");
+    let (p, sp) = (scene.to_str().unwrap(), spec.to_str().unwrap());
+    let site = r#"{"point":[0,0,0],"normal":[0,0,1]}"#;
+    let run = |body: &str, out: &str| {
+        std::fs::write(&spec, body).unwrap();
+        let o = dir.join(out);
+        let r = run_cli(&["interface", p, "--spec", sp, "--out-dir", o.to_str().unwrap(), "--unit", "mm"], None);
+        (r, o)
+    };
+    // No locks and no bond: the contact is reported and the join is flagged.
+    let (r, _) = run(r#"{"rigid":"frame","soft":"skin"}"#, "a");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["report"]["status"], "unbonded");
+    assert!((v["report"]["contact_area_mm2"].as_f64().unwrap() - 1600.0).abs() < 80.0, "{v}");
+    assert!(!v["report"]["warnings"].as_array().unwrap().is_empty());
+    // Two anchors clear it.
+    let anchors = format!(r#""anchors":[{{"kind":"post","at":{site},"shaft_radius":1,"head_radius":2,"length":4,"head_length":1}},{{"kind":"rail","at":{{"point":[10,0,0],"normal":[0,0,1]}},"along":[0,1,0],"neck":2,"head":4,"depth":3,"length":20}}]"#);
+    let (r, out) = run(&format!(r#"{{"rigid":"frame","soft":"skin",{anchors}}}"#), "b");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["report"]["status"], "locked");
+    assert_eq!(v["report"]["anchors"].as_array().unwrap().len(), 2);
+    assert!(v["report"]["warnings"].as_array().unwrap().is_empty(), "{v}");
+    assert!(out.join("rigid.stl").exists() && out.join("soft.stl").exists());
+    // A pair listed as bonding needs no lock; a lock below the printer's minimum feature is flagged.
+    let (r, _) = run(r#"{"rigid":"frame","soft":"skin","bonds":true}"#, "c");
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["report"]["status"], "bonded");
+    let (r, _) = run(&format!(r#"{{"rigid":"frame","soft":"skin","min_feature":1.5,{anchors}}}"#), "d");
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert!(!v["report"]["warnings"].as_array().unwrap().is_empty(), "{v}");
+    // A lock off the rigid surface is refused; so is the same part twice.
+    let (r, _) = run(r#"{"rigid":"frame","soft":"skin","anchors":[{"kind":"post","at":{"point":[0,0,5],"normal":[0,0,1]},"shaft_radius":1,"head_radius":2,"length":4,"head_length":1}]}"#, "e");
+    assert!(!r.status.success());
+    let (r, _) = run(r#"{"rigid":"frame","soft":"frame"}"#, "f");
+    assert!(!r.status.success());
+    // MCP
+    let o = dir.join("m");
+    let m = run_mcp_calls(&[], &[("print_interface", json!({"input": p, "unit": "mm", "rigid": "frame", "soft": "skin", "out_dir": o.to_str().unwrap()}))]);
+    assert!(!m[0].0, "{}", m[0].1);
+    assert!(m[0].1.contains("unbonded"));
 }
 
 #[test]

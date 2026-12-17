@@ -20,6 +20,7 @@ pub mod deform;
 pub mod export;
 pub mod component;
 pub mod fit;
+pub mod interface;
 pub mod export_opts;
 pub mod features;
 pub mod fs_roots;

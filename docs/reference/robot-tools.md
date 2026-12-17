@@ -181,6 +181,27 @@ sculta-print layers body.sculta --spec layers.json --out-dir out --unit mm
 - Writes `<n>_<name>.stl` for each layer (outermost first, then the core) and `layers.3mf` with every layer as its own object and material. Names are reduced to plain file-name characters.
 - Limits: layers follow the outer surface, so a layer follows the part's shape rather than a separate internal structure; the outer layers are hollow shells, so print them as shells or bond them to what is inside (see the roadmap, B5); voxel size sets the accuracy (a layer thinner than about three voxels comes out rough).
 
+## Rigid-to-soft interfaces (`sculta-print interface`, MCP `print_interface`)
+
+Two solids of different materials that are printed touching (for example a rigid frame and a soft skin, two parts of one scene) need something to hold them together. This command adds mechanical locks and checks the join.
+
+```json
+{ "rigid": "frame", "soft": "skin", "bonds": false, "min_feature": 0.4,
+  "anchors": [
+    { "kind": "post", "at": { "point": [0,0,0], "normal": [0,0,1] }, "shaft_radius": 1, "head_radius": 2, "length": 4, "head_length": 1 },
+    { "kind": "rail", "at": { "point": [10,0,0], "normal": [0,0,1] }, "along": [0,1,0], "neck": 2, "head": 4, "depth": 3, "length": 20 } ] }
+```
+
+```
+sculta-print interface pair.sculta --spec interface.json --out-dir out --unit mm
+```
+
+- The site is a point on the rigid solid's surface with the normal pointing into the soft solid. A `post` is a mushroom (wider head); a `rail` is a dovetail running along `along`.
+- The lock grows out of the rigid solid and the same shape is taken out of the soft one, so the two still meet exactly. A head not wider than its shaft, a site off the rigid surface, or a soft solid too thin to receive the lock is refused.
+- The report gives `contact_area_mm2` and a `status`: `no_contact`, `bonded` (the pair is listed as bonding with `bonds: true`), `locked`, or `unbonded` (touching, not bonding and no lock: it warns). Locks smaller than `min_feature` are flagged.
+- Unknown material pairs are treated as not bonding. Writes `rigid.stl` and `soft.stl`.
+- Limits: contact is sampled (three points per triangle) within `touch_tol`; the check does not test how strong a lock is; blended material zones and perforations through a thin rigid wall are not built yet.
+
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 
 ```

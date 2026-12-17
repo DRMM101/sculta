@@ -189,6 +189,26 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_interface",
+            "description": "Lock two touching solids of different materials (a rigid part and a soft one, two parts of one scene) and check the join. anchors: post {at:{point,normal},shaft_radius,head_radius,length,head_length} (a mushroom post) and rail {at,along,neck,head,depth,length} (a dovetail); the site is on the rigid solid's surface and the normal points into the soft one. The same shape is taken out of the soft solid so the two still meet exactly. bonds? says the material pair bonds on its own (unknown pairs do not). Reports the contact area, a status (no_contact, bonded, locked, unbonded) and warnings for an unlocked non-bonding join or a lock smaller than min_feature (default 0.4 mm). Writes rigid.stl and soft.stl under out_dir.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "rigid": { "type": "string", "description": "Part name of the rigid solid." },
+                    "soft": { "type": "string", "description": "Part name of the soft solid." },
+                    "anchors": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string", "enum": ["post", "rail"] } }, "required": ["kind"] } },
+                    "bonds": { "type": "boolean" },
+                    "min_feature": { "type": "number" },
+                    "touch_tol": { "type": "number" },
+                    "out_dir": { "type": "string", "description": "Directory to write into (must be inside the server's roots)." },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input", "rigid", "soft", "out_dir"]
+            }
+        },
+        {
             "name": "print_split",
             "description": "Split a part along a plane for printing in pieces. Half a is on the side the normal points to. keys: pin (a round pin on half a with a socket of radius + clearance in half b) and bolt (a hole through both halves). A key that is not inside the part, or a result that is not a closed solid, is refused. Writes half_a.stl and half_b.stl under out_dir.",
             "inputSchema": {
@@ -763,6 +783,23 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
     .map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_interface(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let out_dir = opt_str_arg(args, &["out_dir"])?.ok_or_else(|| "missing 'out_dir'".to_string())?;
+    sculta_core::fs_roots::check_inside_roots(opts.roots, out_dir, "output path")?;
+    let common = resolve_common(args, opts)?;
+    let mut spec = serde_json::Map::new();
+    for k in ["rigid", "soft", "anchors", "bonds", "min_feature", "touch_tol"] {
+        if let Some(v) = args.get(k) {
+            spec.insert(k.to_string(), v.clone());
+        }
+    }
+    let spec: crate::interface::InterfaceSpec = serde_json::from_value(Value::Object(spec)).map_err(|e| format!("interface spec is invalid: {e}"))?;
+    let res = common.loaded_mm.interface(&spec)?;
+    let files = res.write_into(std::path::Path::new(out_dir))?;
+    serde_json::to_string_pretty(&json!({ "report": res.report, "out_dir": out_dir, "files": files }))
+        .map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_layers(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let out_dir = opt_str_arg(args, &["out_dir"])?.ok_or_else(|| "missing 'out_dir'".to_string())?;
     sculta_core::fs_roots::check_inside_roots(opts.roots, out_dir, "output path")?;
@@ -851,6 +888,7 @@ fn handle_tool_call(
         "print_route" => handle_print_route(args, opts),
         "print_split" => handle_print_split(args, opts),
         "print_layers" => handle_print_layers(args, opts),
+        "print_interface" => handle_print_interface(args, opts),
         "print_features" => handle_print_features(args, opts),
         "print_thickness" => handle_print_thickness(args, opts),
         "print_prep" => handle_print_prep(args, opts),
