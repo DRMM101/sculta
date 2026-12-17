@@ -1357,7 +1357,10 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(Pol
 /// (`0..depth`) and is unioned into the rigid solid; `soft_net` fills the rigid side (`-back..0`) and is unioned into the
 /// soft solid. Both come from the same field and meet on the interface plane. Subtract `rigid_net` from the soft solid
 /// and `soft_net` from the rigid one. `spec.reach` and `spec.end_cut` are not used.
-pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u32) -> Result<(PolyMesh, PolyMesh, f64), String> {
+///
+/// With `follow` (the rigid solid) the depth is measured from that solid's actual surface instead of the flat plane
+/// through `origin`, so the weave hugs a curved bone; the patch outline is still the flat footprint along the normal.
+pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u32, follow: Option<&PolyMesh>) -> Result<(PolyMesh, PolyMesh, f64), String> {
     let PatchSpec { origin, frame: (fu, fv, fn_), shape, cell, depth, phase, .. } = *spec;
     let (hx, hy) = match shape {
         PatchShape::Rect { half } => (half[0], half[1]),
@@ -1372,10 +1375,12 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
     if hx.min(hy) < cell * 0.5 {
         return Err("blend: the patch must be at least one cell across".into());
     }
+    // A curved surface can sit above or below the plane across the footprint, so the box gets that much slack.
+    let slack = if follow.is_some() { depth.max(back) } else { 0.0 };
     let mut bb = Aabb::empty();
     for &x in &[-hx, hx] {
         for &y in &[-hy, hy] {
-            for &z in &[-back, depth] {
+            for &z in &[-back - slack, depth + slack] {
                 bb.include(origin + fu * x + fv * y + fn_ * z);
             }
         }
@@ -1383,18 +1388,38 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
     let (h, auto) = pick_voxel(&bb, voxel, cell, 0.1);
     let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("blend: {e}"))?;
     let [nx, ny, nz] = grid.n;
+    // Signed distance to the rigid surface (negative inside it), clamped past the reach on both sides.
+    let sdf = match follow {
+        Some(m) => Some(mesh_field(&grid, m, depth.max(back) + 3.0 * h).map_err(|e| format!("blend: {e}"))?.f),
+        None => None,
+    };
     let mut fr = vec![0f32; nx * ny * nz];
     let mut fs = vec![0f32; nx * ny * nz];
     let two_pi = std::f64::consts::TAU;
     for i in 0..fr.len() {
         let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
         let q = grid.point(x, y, z) - origin;
-        let (lx, ly, lz) = (q.dot(fu), q.dot(fv), q.dot(fn_));
+        let (lx, ly, plane_z) = (q.dot(fu), q.dot(fv), q.dot(fn_));
+        // Depth into the soft side: from the plane, or from the rigid surface when following it.
+        // Nodes that sit on the surface (a flat face on the grid) are snapped to exactly zero, as the flat path has them:
+        // float noise of either sign there would leave the two nets with a ragged, non-manifold meeting plane.
+        let lz = sdf.as_ref().map_or(plane_z, |f| {
+            let d = f64::from(f[i]);
+            // Far on the wrong side of the plane (more than the slack), the distance to some other face of the rigid
+            // solid must not read as depth: fall back to the plane there, which puts those nodes outside the zone.
+            if d.abs() < 1e-3 * h {
+                0.0
+            } else if (d > 0.0 && plane_z < -slack) || (d < 0.0 && plane_z > slack) {
+                plane_z
+            } else {
+                d
+            }
+        });
         let foot = match shape {
             PatchShape::Rect { .. } => (lx.abs() - hx).max(ly.abs() - hy),
             PatchShape::Round { radius } => lx.hypot(ly) - radius,
         };
-        let pw = phase.map_or(Vec3::new(lx, ly, lz), |o| grid.point(x, y, z) - o);
+        let pw = phase.map_or(Vec3::new(lx, ly, plane_z), |o| grid.point(x, y, z) - o);
         let (a, b, c) = (two_pi * pw.x / cell, two_pi * pw.y / cell, two_pi * pw.z / cell);
         let g = a.sin() * b.cos() + b.sin() * c.cos() + c.sin() * a.cos();
         // One ramp across the whole zone: rigid wherever g is above the cut, and the cut climbs from below every value
