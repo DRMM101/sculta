@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (14 tools)
+    // 3. tools/list (15 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -2297,6 +2297,76 @@ fn test_harness_cli_and_mcp_route_branch_check_fill_and_report_slack_across_a_jo
     let m = run_mcp_calls(&[], &[("print_harness", args)]);
     assert!(!m[0].0, "{}", m[0].1);
     assert!(m[0].1.contains("fill_pct"));
+}
+
+#[test]
+fn test_inserts_shift_the_centre_of_mass_by_the_exact_amount_and_reach_the_robot_model() {
+    let dir = TempDirGuard::new("inserts");
+    let path = dir.join("two.sculta");
+    std::fs::write(&path, "a = box(0.04, 0.04, 0.01, at=(-0.03, 0, 0), z0=0)\nb = box(0.04, 0.04, 0.01, at=(0.03, 0, 0), z0=0)").unwrap();
+    let p = path.to_str().unwrap();
+    let ins = dir.join("inserts.json");
+    let servo = r#"{"name":"servo","envelope":{"kind":"box","size":[10,6,4]},"mass_g":12}"#;
+    std::fs::write(&ins, format!(r#"[{{"part":"a","component":{servo},"centre":[-20,5,8]}}]"#)).unwrap();
+    let i = ins.to_str().unwrap();
+    let out = run_cli(&["mass", p, "--density", "1.0", "--part-density", "b=2.0", "--inserts", i, "--json"], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let a = v["parts"].as_array().unwrap().iter().find(|x| x["name"] == "a").unwrap();
+    // Part a is 16 g centred at (-30, 0, 5); the 12 g servo at (-20, 5, 8) shifts the centre by m_i (c_i - c) / (M + m_i).
+    assert!((a["mass_g"].as_f64().unwrap() - 28.0).abs() < 1e-6 && (a["insert_mass_g"].as_f64().unwrap() - 12.0).abs() < 1e-9, "{v}");
+    let c = &a["com_mm"];
+    for (got, want) in [(c[0].as_f64().unwrap(), -30.0 + 12.0 * 10.0 / 28.0), (c[1].as_f64().unwrap(), 12.0 * 5.0 / 28.0), (c[2].as_f64().unwrap(), 5.0 + 12.0 * 3.0 / 28.0)] {
+        assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    }
+    assert_eq!(a["inserts"][0], "servo");
+    // The assembly includes it: (16 * -30 + 12 * -20 + 32 * 30) / 60 = 4.
+    assert!((v["total"]["mass_g"].as_f64().unwrap() - 60.0).abs() < 1e-6, "{v}");
+    assert!((v["total"]["com_mm"][0].as_f64().unwrap() - 4.0).abs() < 1e-6, "{v}");
+    // An insert naming a part that is not there is refused; so is a massless one.
+    std::fs::write(&ins, format!(r#"[{{"part":"ghost","component":{servo},"centre":[0,0,0]}}]"#)).unwrap();
+    assert!(!run_cli(&["mass", p, "--inserts", i, "--json"], None).status.success());
+    std::fs::write(&ins, r#"[{"part":"a","component":{"name":"x","envelope":{"kind":"box","size":[1,1,1]}},"centre":[0,0,0]}]"#).unwrap();
+    assert!(!run_cli(&["mass", p, "--inserts", i, "--json"], None).status.success());
+    // MCP carries the same field.
+    let m = run_mcp_calls(&[], &[("print_mass", json!({"input": p, "density_g_cm3": 1.0, "inserts": [{"part":"a","component":{"name":"servo","envelope":{"kind":"box","size":[10,6,4]},"mass_g":12},"centre":[-20,5,8]}]}))]);
+    assert!(!m[0].0, "{}", m[0].1);
+    assert!(m[0].1.contains("insert_mass_g"));
+
+    // The robot model's link carries it too: upper is 10 g, plus a 5 g insert.
+    let scene = dir.join("arm.sculta");
+    std::fs::write(&scene, "base = box(0.02, 0.02, 0.02, at=(-0.01, 0, 0), z0=-0.01)\nupper = box(0.1, 0.01, 0.01, at=(0.05, 0, 0), z0=-0.005)").unwrap();
+    let joints = dir.join("joints.json");
+    std::fs::write(&joints, r#"{"joints":[{"name":"shoulder","type":"revolute","parent":"base","child":"upper","origin":[0,0,0],"axis":[0,0,1],"lower":-30,"upper":90}]}"#).unwrap();
+    std::fs::write(&ins, r#"[{"part":"upper","component":{"name":"battery","envelope":{"kind":"box","size":[20,8,6]},"mass_g":5},"centre":[80,0,0]}]"#).unwrap();
+    let out_dir = dir.join("out");
+    let r = run_cli(&["robot", scene.to_str().unwrap(), "--joints", joints.to_str().unwrap(), "--out-dir", out_dir.to_str().unwrap(), "--name", "arm", "--density", "1.0", "--inserts", i], None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let urdf = std::fs::read_to_string(out_dir.join("arm.urdf")).unwrap();
+    assert!(urdf.contains("<mass value=\"0.015\"/>"), "{urdf}");
+}
+
+#[test]
+fn test_stiffness_cli_and_mcp_grade_monotonically_and_match_a_layer_stack() {
+    let dir = TempDirGuard::new("stiffness");
+    let spec = dir.join("spec.json");
+    std::fs::write(&spec, r#"{"lattices":[{"name":"muscle","kind":"gyroid","cell":6,"strut":0.8,"strut_end":2.0,"e_solid_mpa":2000}],
+        "layers":[{"name":"bone","thickness":2,"e_mpa":1000},{"name":"fat","thickness":4,"e_mpa":10}]}"#).unwrap();
+    let r = run_cli(&["stiffness", "--spec", spec.to_str().unwrap()], None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["lattices"][0]["monotonic"], true);
+    let e: Vec<f64> = v["lattices"][0]["points"].as_array().unwrap().iter().map(|p| p["e_mpa"].as_f64().unwrap()).collect();
+    assert!(e.windows(2).all(|w| w[1] > w[0]), "{e:?}");
+    assert!((v["stack"]["e_through_thickness_mpa"].as_f64().unwrap() - 6.0 / (2.0 / 1000.0 + 4.0 / 10.0)).abs() < 1e-6);
+    // A strut as thick as the cell is refused, and an empty spec says what to give.
+    std::fs::write(&spec, r#"{"lattices":[{"name":"x","kind":"gyroid","cell":6,"strut":6,"e_solid_mpa":2000}]}"#).unwrap();
+    assert!(!run_cli(&["stiffness", "--spec", spec.to_str().unwrap()], None).status.success());
+    std::fs::write(&spec, "{}").unwrap();
+    assert!(!run_cli(&["stiffness", "--spec", spec.to_str().unwrap()], None).status.success());
+    let m = run_mcp_calls(&[], &[("print_stiffness", json!({"layers": [{"name":"a","thickness":3,"e_mpa":200}]}))]);
+    assert!(!m[0].0, "{}", m[0].1);
+    assert!(m[0].1.contains("flexural_rigidity"));
 }
 
 #[test]

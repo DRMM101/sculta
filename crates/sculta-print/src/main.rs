@@ -63,7 +63,7 @@ fn print_help() {
          \n\
          USAGE:\n\
            sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--per-part] [--min-fillet <mm>] [--near-miss-patches <n>] [--near-miss-merge <mm>] [--clearance-only] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--json] [--detail summary|compact|full] [--include-faces]\n\
-           sculta-print mass <input|-> [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>] [--json]\n\
+           sculta-print mass <input|-> [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--inserts <file.json>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>] [--json]\n\
            sculta-print sweep <input|-> --joints <file.json> [--joint <name>] [--steps <n>] [--min-gap <mm>] [--ignore <partA:partB>]... [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>] [--json]\n\
            sculta-print route <input|-> --routes <file.json> --out <file.stl> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print split <input|-> --spec <file.json> --out-dir <dir> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
@@ -71,8 +71,9 @@ fn print_help() {
            sculta-print layers <input|-> --spec <file.json> --out-dir <dir> [--part <name>] [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print interface <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print harness <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print stiffness --spec <file.json>\n\
            sculta-print thickness <input|-> [--part <name>] [--cap <mm>] [--voxel <mm>] [--below <mm>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
-           sculta-print robot <input|-> --joints <file.json> --out-dir <dir> [--format urdf|mjcf] [--name <id>] [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--effort <N*m>] [--velocity <rad/s>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print robot <input|-> --joints <file.json> --out-dir <dir> [--format urdf|mjcf] [--name <id>] [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--inserts <file.json>] [--effort <N*m>] [--velocity <rad/s>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
            sculta-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
@@ -534,10 +535,17 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     }
 }
 
+/// Reads a JSON array of components seated in parts (see `Insert`).
+fn read_inserts(path: &str) -> Result<Vec<sculta_core::component::Insert>, CliErr> {
+    let raw = std::fs::read_to_string(path).map_err(|e| CliErr::usage(format!("--inserts: cannot read '{path}': {e}")))?;
+    serde_json::from_str(&raw).map_err(|e| CliErr::usage(format!("--inserts: '{path}' is not a list of inserts: {e}")))
+}
+
 fn run_mass(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut density: Option<f64> = None;
     let mut part_density: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    let mut inserts = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let raw = args[i].as_str();
@@ -546,6 +554,7 @@ fn run_mass(args: &[String]) -> Result<ExitCode, CliErr> {
             continue;
         }
         match flag {
+            "--inserts" => inserts = read_inserts(next_value(args, &mut i, inline, flag)?)?,
             "--density" => {
                 let v = next_value(args, &mut i, inline, flag)?;
                 density = Some(parse_pos_f64(v, flag)?);
@@ -578,7 +587,7 @@ fn run_mass(args: &[String]) -> Result<ExitCode, CliErr> {
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
     let report = mm_input
-        .mass_report(density.unwrap_or(material.density_g_cm3), &part_density)
+        .mass_report_with(density.unwrap_or(material.density_g_cm3), &part_density, &inserts)
         .map_err(CliErr::usage)?;
     if common.json {
         let s = serde_json::to_string_pretty(&report)
@@ -683,6 +692,7 @@ fn run_robot(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut density: Option<f64> = None;
     let mut part_density: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
     let (mut effort, mut velocity) = (100.0, 10.0);
+    let mut inserts = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let raw = args[i].as_str();
@@ -692,6 +702,7 @@ fn run_robot(args: &[String]) -> Result<ExitCode, CliErr> {
         }
         match flag {
             "--joints" => joints_path = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            "--inserts" => inserts = read_inserts(next_value(args, &mut i, inline, flag)?)?,
             "--out-dir" => out_dir = Some(next_value(args, &mut i, inline, flag)?.to_string()),
             "--name" => name = next_value(args, &mut i, inline, flag)?.to_string(),
             "--format" => {
@@ -731,7 +742,7 @@ fn run_robot(args: &[String]) -> Result<ExitCode, CliErr> {
     let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
-    let opts = RobotOptions { name, format, default_density: density.unwrap_or(material.density_g_cm3), part_density, effort, velocity };
+    let opts = RobotOptions { name, format, default_density: density.unwrap_or(material.density_g_cm3), part_density, inserts, effort, velocity };
     let export = mm_input.export_robot(&tree, &opts).map_err(CliErr::usage)?;
     let model = write_robot_export(&export, std::path::Path::new(&dir)).map_err(CliErr::usage)?;
     println!("wrote {} and {} mesh files under {}/meshes", model.display(), export.meshes.len(), dir);
@@ -906,6 +917,26 @@ fn run_interface(args: &[String]) -> Result<ExitCode, CliErr> {
     let files = res.write_into(std::path::Path::new(&dir)).map_err(CliErr::usage)?;
     let report = serde_json::json!({ "report": res.report, "files": files });
     println!("{}", serde_json::to_string_pretty(&report).map_err(|e| CliErr::usage(format!("json serialization failed: {e}")))?);
+    Ok(ExitCode::Ok)
+}
+
+fn run_stiffness(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut spec_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--spec" => spec_path = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            _ => return Err(CliErr::usage(format!("unexpected argument '{raw}' for stiffness"))),
+        }
+    }
+    let sp = spec_path.ok_or_else(|| CliErr::usage("--spec <file.json> is required"))?;
+    let raw = std::fs::read_to_string(&sp).map_err(|e| CliErr::usage(format!("--spec: cannot read '{sp}': {e}")))?;
+    let spec: sculta_print::stiffness::StiffnessSpec =
+        serde_json::from_str(&raw).map_err(|e| CliErr::usage(format!("--spec: '{sp}' is not a stiffness spec: {e}")))?;
+    let res = sculta_print::stiffness::run(&spec).map_err(CliErr::usage)?;
+    println!("{}", serde_json::to_string_pretty(&res).map_err(|e| CliErr::usage(format!("json serialization failed: {e}")))?);
     Ok(ExitCode::Ok)
 }
 
@@ -1414,6 +1445,7 @@ fn run() -> Result<ExitCode, CliErr> {
         "layers" => run_layers(&args[1..]),
         "interface" => run_interface(&args[1..]),
         "harness" => run_harness(&args[1..]),
+        "stiffness" => run_stiffness(&args[1..]),
         "thickness" => run_thickness(&args[1..]),
         "orient" => run_orient(&args[1..]),
         "export" => run_export(&args[1..]),

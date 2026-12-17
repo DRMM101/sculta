@@ -33,6 +33,8 @@ pub struct RobotOptions {
     /// g/cm^3 for parts not in `part_density`.
     pub default_density: f64,
     pub part_density: BTreeMap<String, f64>,
+    /// Components seated in parts; their mass joins the part's link.
+    pub inserts: Vec<sculta_core::component::Insert>,
     /// URDF requires effort and velocity limits on revolute and prismatic joints.
     pub effort: f64,
     pub velocity: f64,
@@ -100,6 +102,9 @@ pub fn export_robot(
             return Err("robot export: part densities must be finite and > 0".into());
         }
     }
+    if let Some(i) = opts.inserts.iter().find(|i| !names.contains(&i.part)) {
+        return Err(format!("robot export: insert '{}' names part '{}', which is not a part", i.component.name, i.part));
+    }
     // The root: the one part no joint makes a child. Parts with no joint at all hang off it rigidly.
     let children: BTreeSet<&str> = tree.joints.iter().map(|j| j.child.as_str()).collect();
     let roots: Vec<&String> = names.iter().filter(|n| !children.contains(n.as_str())).collect();
@@ -137,6 +142,7 @@ pub fn export_robot(
         }
         let density = opts.part_density.get(&name).copied().unwrap_or(opts.default_density);
         let mp = mass_properties(mesh, density / 1000.0).map_err(|e| format!("part '{name}': {e}"))?;
+        let (mp, _, _) = crate::mass_report::with_inserts(mp, &name, &opts.inserts)?;
         let f = frame[&name];
         let mut local = mesh.clone();
         for v in &mut local.verts {
@@ -337,7 +343,7 @@ mod tests {
     }
 
     fn opts(format: RobotFormat) -> RobotOptions {
-        RobotOptions { name: "arm".into(), format, default_density: 1.0, part_density: BTreeMap::new(), effort: 50.0, velocity: 5.0 }
+        RobotOptions { name: "arm".into(), format, default_density: 1.0, part_density: BTreeMap::new(), inserts: Vec::new(), effort: 50.0, velocity: 5.0 }
     }
 
     fn attr(s: &str, tag: &str, key: &str) -> String {

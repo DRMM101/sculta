@@ -21,6 +21,7 @@ pub mod layers;
 pub mod route;
 pub mod thickness;
 pub mod split_part;
+pub mod stiffness;
 pub mod units;
 
 pub use bvh::{BvhTri, ClosestPointHit, RayHit, TriBvh};

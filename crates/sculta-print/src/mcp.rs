@@ -99,6 +99,7 @@ pub fn tools_list_json() -> Value {
                     "material": { "type": "string", "description": "Material id; its density is the default for every part." },
                     "density_g_cm3": { "type": "number", "description": "Default density in g/cm^3; overrides the material's." },
                     "part_density": { "type": "object", "description": "Per-part densities in g/cm^3, keyed by part name.", "additionalProperties": { "type": "number" } },
+                    "inserts": { "type": "array", "description": "Components seated in parts: [{part, component:{name, envelope, mass_g}, centre, axis?, spin_deg?}]. Their mass, centre and inertia join the part.", "items": { "type": "object" } },
                     "unit": { "type": "string", "description": "m, mm or auto (default)." },
                     "scale": { "type": "number" }
                 },
@@ -137,6 +138,7 @@ pub fn tools_list_json() -> Value {
                     "material": { "type": "string" },
                     "density_g_cm3": { "type": "number" },
                     "part_density": { "type": "object", "additionalProperties": { "type": "number" } },
+                    "inserts": { "type": "array", "description": "Components seated in parts: [{part, component:{name, envelope, mass_g}, centre, axis?, spin_deg?}]. Their mass joins the part's link.", "items": { "type": "object" } },
                     "effort": { "type": "number", "description": "URDF joint effort limit (default 100)." },
                     "velocity": { "type": "number", "description": "URDF joint velocity limit (default 10)." },
                     "unit": { "type": "string" },
@@ -230,6 +232,17 @@ pub fn tools_list_json() -> Value {
                     "scale": { "type": "number" }
                 },
                 "required": ["input", "wires", "segments", "out_dir"]
+            }
+        },
+        {
+            "name": "print_stiffness",
+            "description": "Estimate stiffness without any geometry. lattices: [{name, kind cubic|gyroid, cell, strut, strut_end? (grades along the axis), e_solid_mpa, samples?, scale?, exponent?}] gives the solid fraction and effective modulus along the grade (series: the softest end dominates) and across it (side by side), and whether the grade runs monotonically. layers: [{name, thickness, e_mpa}] bottom to top gives through-thickness and in-plane modulus, the neutral axis and the flexural rigidity per mm of width. Cubic lattices use E = E_solid x fraction / 3 (struts loaded along an axis); gyroid uses E = E_solid x fraction^1.5, an estimate: calibrate against a printed test piece, or set scale and exponent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lattices": { "type": "array", "items": { "type": "object" } },
+                    "layers": { "type": "array", "items": { "type": "object" } }
+                }
             }
         },
         {
@@ -676,6 +689,14 @@ fn handle_print_export(args: &Value, opts: McpOptions<'_>) -> std::result::Resul
     serde_json::to_string_pretty(&out).map_err(|e| format!("json serialization failed: {e}"))
 }
 
+/// Components seated in parts, from an optional `inserts` array argument.
+fn parse_inserts(args: &Value) -> std::result::Result<Vec<sculta_core::component::Insert>, String> {
+    match args.get("inserts") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("'inserts' is invalid: {e}")),
+    }
+}
+
 fn handle_print_mass(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let density = opt_f64_arg(args, "density_g_cm3")?.unwrap_or(common.material.density_g_cm3);
@@ -690,7 +711,7 @@ fn handle_print_mass(args: &Value, opts: McpOptions<'_>) -> std::result::Result<
         }
         Some(_) => return Err("'part_density' must be an object of name -> g/cm3".into()),
     }
-    let report = common.loaded_mm.mass_report(density, &part_density)?;
+    let report = common.loaded_mm.mass_report_with(density, &part_density, &parse_inserts(args)?)?;
     serde_json::to_string_pretty(&report).map_err(|e| format!("json serialization failed: {e}"))
 }
 
@@ -754,6 +775,7 @@ fn handle_print_robot(args: &Value, opts: McpOptions<'_>) -> std::result::Result
         format,
         default_density: opt_f64_arg(args, "density_g_cm3")?.unwrap_or(common.material.density_g_cm3),
         part_density,
+        inserts: parse_inserts(args)?,
         effort: opt_f64_arg(args, "effort")?.unwrap_or(100.0),
         velocity: opt_f64_arg(args, "velocity")?.unwrap_or(10.0),
     };
@@ -805,6 +827,18 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
         "volume_b_mm3": out.volume_b_mm3,
     }))
     .map_err(|e| format!("json serialization failed: {e}"))
+}
+
+fn handle_print_stiffness(args: &Value) -> std::result::Result<String, String> {
+    let mut spec = serde_json::Map::new();
+    for k in ["lattices", "layers"] {
+        if let Some(v) = args.get(k) {
+            spec.insert(k.to_string(), v.clone());
+        }
+    }
+    let spec: crate::stiffness::StiffnessSpec = serde_json::from_value(Value::Object(spec)).map_err(|e| format!("stiffness spec is invalid: {e}"))?;
+    let rep = crate::stiffness::run(&spec)?;
+    serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
 }
 
 fn handle_print_harness(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
@@ -931,6 +965,7 @@ fn handle_tool_call(
         "print_layers" => handle_print_layers(args, opts),
         "print_interface" => handle_print_interface(args, opts),
         "print_harness" => handle_print_harness(args, opts),
+        "print_stiffness" => handle_print_stiffness(args),
         "print_features" => handle_print_features(args, opts),
         "print_thickness" => handle_print_thickness(args, opts),
         "print_prep" => handle_print_prep(args, opts),

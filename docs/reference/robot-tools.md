@@ -254,6 +254,35 @@ sculta-print harness arm.sculta --spec harness.json --out-dir out --unit mm
 - Writes each cut part as `<n>_<name>.stl`. A channel that misses a part leaves it alone; if no channel touches any part the call is refused.
 - Limits: channels are cut at the rest pose only (the moving part's channel does not widen for the swept path); strain-relief clamps and printed connector pockets are not built (use `pocket` for a connector body); wire stiffness and friction are not modelled.
 
+## Inserts in the mass model, and stiffness estimates
+
+### Inserts (`--inserts`, `inserts`)
+
+A component seated in a pocket adds mass the part's own volume does not have. List the components in a JSON file and pass it to `mass` or `robot` (`--inserts inserts.json`; MCP `inserts`):
+
+```json
+[ { "part": "upper",
+    "component": { "name": "battery", "envelope": { "kind": "box", "size": [20, 8, 6] }, "mass_g": 5 },
+    "centre": [80, 0, 0], "axis": [0, 0, 1], "spin_deg": 0 } ]
+```
+
+- `centre` and `axis` come from the pocket's report (`placed.centre` and `placed.insert_dir`). The component is taken as a solid of its envelope with its mass spread evenly, so its inertia is the closed form for a box or cylinder, turned to its axis and spin (the same frame the pocket is cut in).
+- Its mass, centre and inertia are folded into the part exactly: masses add, the centre is mass-weighted, inertia moves by the parallel-axis theorem. `mass` reports `insert_mass_g` and the insert names; `robot` gives the link the new mass, centre and inertia in the URDF or MJCF.
+- An insert naming a part that is not there, or with no mass, is refused.
+
+### Stiffness (`sculta-print stiffness`, MCP `print_stiffness`)
+
+Needs no geometry. Compares graded lattices and layer stacks:
+
+```json
+{ "lattices": [ { "name": "muscle", "kind": "gyroid", "cell": 6, "strut": 0.8, "strut_end": 2.0, "e_solid_mpa": 2000 } ],
+  "layers": [ { "name": "bone", "thickness": 2, "e_mpa": 1000 }, { "name": "fat", "thickness": 4, "e_mpa": 10 } ] }
+```
+
+- **Lattice:** the solid fraction is measured on the same implicit the lattice geometry is cut from, at points along the grade. Effective modulus is `E_solid x fraction / 3` for a cubic lattice loaded along a strut (exact for ideal struts) and `E_solid x fraction^1.5` for a gyroid sheet, which is an estimate. Set `scale` and `exponent` to replace either law once you have a measurement. The report gives the modulus along the grade (slices in series, so the softest end dominates), across it (side by side, the mean) and whether the grade is monotonic.
+- **Layers** (bottom to top, perfectly bonded): through-thickness modulus (series), in-plane modulus (side by side), the neutral axis and the flexural rigidity per mm of width, N*mm^2 per mm.
+- These are design estimates for comparing options. Calibrate against a printed test piece before relying on a number. Not modelled: stress limits, buckling, creep, anisotropy from print direction.
+
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 
 ```

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::boolean::{boolean_op, BoolOp};
 use crate::fit::Site;
 use crate::math::Vec3;
+use crate::mass::MassProps;
 use crate::mesh::PolyMesh;
 use crate::split::{disc, frame, prism, OVERLAP, ROUND_SEGS};
 
@@ -297,6 +298,68 @@ fn rotate(x: f64, y: f64, spin: f64) -> (f64, f64) {
     (x * c - y * s, x * s + y * c)
 }
 
+// ── Inserts in the mass model (B6) ───────────────────────────────────────────
+
+fn default_axis() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+/// A component seated in a part, for mass properties. Take `centre` and `axis` from the pocket's report
+/// (`placed.centre` and `placed.insert_dir`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Insert {
+    /// The part it sits in; its mass counts toward that part (and that link in a robot model).
+    pub part: String,
+    pub component: Component,
+    /// Where the component's centre is, mm.
+    pub centre: [f64; 3],
+    /// The direction its height runs (the pocket's insertion direction).
+    #[serde(default = "default_axis")]
+    pub axis: [f64; 3],
+    #[serde(default)]
+    pub spin_deg: f64,
+}
+
+impl Insert {
+    /// Volume (mm^3), mass (g), centre and inertia (g*mm^2, about the centre, in model axes) of the component as a
+    /// solid of its envelope with the mass spread evenly through it.
+    pub fn mass_props(&self) -> Result<MassProps, String> {
+        check(&self.component)?;
+        let name = &self.component.name;
+        let m = self.component.mass_g;
+        if m <= 0.0 || m.is_nan() {
+            return Err(format!("insert '{name}': it needs a mass above zero to count in the mass model"));
+        }
+        let axis = Vec3::new(self.axis[0], self.axis[1], self.axis[2]);
+        if self.centre.iter().chain(self.axis.iter()).any(|c| !c.is_finite()) || axis.len() < 1e-9 || !self.spin_deg.is_finite() {
+            return Err(format!("insert '{name}': the centre and axis must be finite and the axis non-zero"));
+        }
+        // Principal moments in the component's own frame: across (u), along (v), height (n).
+        let (volume, d) = match self.component.envelope {
+            Envelope::Box { size: [a, b, h] } => (a * b * h, [m / 12.0 * (b * b + h * h), m / 12.0 * (a * a + h * h), m / 12.0 * (a * a + b * b)]),
+            Envelope::Cylinder { radius: r, length: l } => {
+                let t = m / 12.0 * (3.0 * r * r + l * l);
+                (std::f64::consts::PI * r * r * l, [t, t, m * r * r / 2.0])
+            }
+        };
+        let (u, v, n) = frame(axis);
+        let (s, c) = self.spin_deg.to_radians().sin_cos();
+        let (u, v) = (u * c + v * s, v * c - u * s);
+        let cols = [[u.x, u.y, u.z], [v.x, v.y, v.z], [n.x, n.y, n.z]];
+        // I = sum_k d_k * e_k e_k^T with e_k the component's axes in model coordinates.
+        let mut inertia = [[0.0; 3]; 3];
+        for (k, e) in cols.iter().enumerate() {
+            for r in 0..3 {
+                for q in 0..3 {
+                    inertia[r][q] += d[k] * e[r] * e[q];
+                }
+            }
+        }
+        Ok(MassProps { volume, mass: m, com: Vec3::new(self.centre[0], self.centre[1], self.centre[2]), inertia })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +461,30 @@ mod tests {
         let sideways = BuildSpec { build_dir: [1.0, 0.0, 0.0], ..BuildSpec::default() };
         let e = check_insertion(&roofed, &servo(), &top(), PocketSpec::default(), &sideways, 5).unwrap_err();
         assert!(e.contains("does not face up"), "{e}");
+    }
+    #[test]
+    fn an_insert_has_the_closed_form_inertia_whichever_way_it_points() {
+        let servo = Component { name: "servo".into(), envelope: Envelope::Box { size: [10.0, 6.0, 4.0] }, mass_g: 12.0 };
+        let up = Insert { part: "p".into(), component: servo.clone(), centre: [1.0, 2.0, 3.0], axis: [0.0, 0.0, 1.0], spin_deg: 0.0 };
+        let a = up.mass_props().unwrap();
+        // Pointing up, the 10 mm side runs along model y and the 6 mm side along x (the same frame the pocket is cut in):
+        // Ixx = m (a^2 + h^2) / 12 = 116, Iyy = m (b^2 + h^2) / 12 = 52, Izz = m (a^2 + b^2) / 12 = 136.
+        assert!((a.inertia[0][0] - 116.0).abs() < 1e-9, "{:?}", a.inertia);
+        assert!((a.inertia[1][1] - 52.0).abs() < 1e-9);
+        assert!((a.inertia[2][2] - 136.0).abs() < 1e-9);
+        assert!((a.volume - 240.0).abs() < 1e-9);
+        // Turned 90 degrees about its own height the x and y moments swap, and the trace never changes.
+        let spun = Insert { spin_deg: 90.0, ..up.clone() }.mass_props().unwrap();
+        assert!((spun.inertia[0][0] - 52.0).abs() < 1e-9 && (spun.inertia[1][1] - 116.0).abs() < 1e-9, "{:?}", spun.inertia);
+        let tr = |p: &MassProps| p.inertia[0][0] + p.inertia[1][1] + p.inertia[2][2];
+        assert!((tr(&a) - tr(&spun)).abs() < 1e-9);
+        // Laid on its side (height along x) the height moment moves to the x axis and the trace still holds.
+        let side = Insert { axis: [1.0, 0.0, 0.0], ..up.clone() }.mass_props().unwrap();
+        assert!((side.inertia[0][0] - 12.0 / 12.0 * (100.0 + 36.0)).abs() < 1e-9, "{:?}", side.inertia);
+        assert!((tr(&a) - tr(&side)).abs() < 1e-9);
+        let magnet = Component { name: "m".into(), envelope: Envelope::Cylinder { radius: 4.0, length: 3.0 }, mass_g: 2.0 };
+        let c = Insert { part: "p".into(), component: magnet, centre: [0.0; 3], axis: [0.0, 0.0, 1.0], spin_deg: 0.0 }.mass_props().unwrap();
+        assert!((c.inertia[2][2] - 2.0 * 16.0 / 2.0).abs() < 1e-9 && (c.inertia[0][0] - 2.0 / 12.0 * (48.0 + 9.0)).abs() < 1e-9);
+        assert!(Insert { component: Component { mass_g: 0.0, ..servo }, ..up }.mass_props().is_err());
     }
 }

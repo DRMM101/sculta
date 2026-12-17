@@ -1034,6 +1034,25 @@ pub fn graded_lattice_mesh(
     lattice_impl(mesh, spec, Some((axis, strut_end)), voxel, sharp, op_id)
 }
 
+/// Value of the lattice implicit at `p` (negative inside the material): struts or a gyroid sheet of thickness `strut`
+/// in cells of size `cell`. Shared by the geometry and by the stiffness estimate so the two always agree.
+pub fn lattice_value(kind: LatticeKind, cell: f64, strut: f64, p: Vec3) -> f64 {
+    let two_pi = std::f64::consts::TAU;
+    match kind {
+        LatticeKind::Cubic => {
+            let wrap = |v: f64| v - cell * (v / cell).round();
+            let (a, b, c) = (wrap(p.x), wrap(p.y), wrap(p.z));
+            (b.hypot(c)).min(a.hypot(c)).min(a.hypot(b)) - 0.5 * strut
+        }
+        LatticeKind::Gyroid => {
+            let (u, w, s) = (two_pi * p.x / cell, two_pi * p.y / cell, two_pi * p.z / cell);
+            let g = u.sin() * w.cos() + w.sin() * s.cos() + s.sin() * u.cos();
+            // |grad g| is about 1.2 * 2pi / cell on average: scale g to roughly a distance.
+            g.abs() * cell / (two_pi * 1.2) - 0.5 * strut
+        }
+    }
+}
+
 fn lattice_impl(
     mesh: &PolyMesh,
     spec: &LatticeSpec,
@@ -1058,8 +1077,6 @@ fn lattice_impl(
     let fld = mesh_field(&grid, mesh, band).map_err(|e| format!("lattice: {e}"))?;
     let (mut f, face) = (fld.f, fld.face);
     let [nx, ny, _] = grid.n;
-    let two_pi = std::f64::consts::TAU;
-    let wrap = |v: f64| v - cell * (v / cell).round();
     for (i, v) in f.iter_mut().enumerate() {
         let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
         let p = grid.point(x, y, z) - bb.min;
@@ -1071,18 +1088,7 @@ fn lattice_impl(
                 strut0 + (end - strut0) * (c / span).clamp(0.0, 1.0)
             }
         };
-        let lat = match kind {
-            LatticeKind::Cubic => {
-                let (a, b, c) = (wrap(p.x), wrap(p.y), wrap(p.z));
-                (b.hypot(c)).min(a.hypot(c)).min(a.hypot(b)) - 0.5 * strut
-            }
-            LatticeKind::Gyroid => {
-                let (u, w, s) = (two_pi * p.x / cell, two_pi * p.y / cell, two_pi * p.z / cell);
-                let g = u.sin() * w.cos() + w.sin() * s.cos() + s.sin() * u.cos();
-                // |grad g| is about 1.2 * 2pi / cell on average: scale g to roughly a distance.
-                g.abs() * cell / (two_pi * 1.2) - 0.5 * strut
-            }
-        };
+        let lat = lattice_value(kind, cell, strut, p);
         let body = *v as f64;
         // Inside the body, keep the lattice, plus a skin of `shell` under the surface.
         let skin = -body - shell;

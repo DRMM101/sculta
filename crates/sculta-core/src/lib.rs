@@ -38,6 +38,7 @@ pub mod remesh;
 pub mod routing;
 pub mod sdf;
 pub mod split;
+pub mod stiffness;
 pub mod render;
 pub mod scene;
 pub mod selector;
