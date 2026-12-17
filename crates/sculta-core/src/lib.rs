@@ -32,6 +32,7 @@ pub mod ops;
 pub mod primitives;
 pub mod hull;
 pub mod remesh;
+pub mod routing;
 pub mod sdf;
 pub mod render;
 pub mod scene;

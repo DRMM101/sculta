@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (7 tools)
+    // 3. tools/list (8 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -1918,5 +1918,42 @@ fn test_robot_export_cli_and_mcp_write_model_and_meshes_inside_roots() {
     let outside = std::env::temp_dir().join("sculta_robot_outside_root");
     let bad = run_mcp_calls(&["--root", &root], &[("print_robot", json!({"input": s, "joints": tree, "out_dir": outside.to_str().unwrap()}))]);
     assert!(bad[0].0, "{}", bad[0].1);
+    assert!(!outside.exists());
+}
+
+#[test]
+fn test_route_cli_and_mcp_cut_a_channel_and_refuse_a_tight_bend() {
+    let dir = TempDirGuard::new("route");
+    let part = dir.join("finger.sculta");
+    std::fs::write(&part, "finger = box(40, 20, 20, at=(0, 0, 0), z0=-10)").unwrap();
+    let routes = dir.join("routes.json");
+    std::fs::write(&routes, r#"[{"name":"flexor","points":[[-30,0,0],[0,4,0],[30,0,0]],"radius":1.5,"min_bend_radius":6}]"#).unwrap();
+    let out = dir.join("cut.stl");
+    let (p, r, o) = (part.to_str().unwrap(), routes.to_str().unwrap(), out.to_str().unwrap());
+    let res = run_cli(&["route", p, "--routes", r, "--out", o, "--unit", "mm"], None);
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    let report: Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(report[0]["name"], "flexor");
+    assert!(report[0]["length_mm"].as_f64().unwrap() > 60.0);
+    assert!(out.exists() && std::fs::metadata(&out).unwrap().len() > 100);
+    // A hairpin is refused, and nothing is written.
+    std::fs::write(&routes, r#"[{"name":"kink","points":[[-30,0,0],[10,0,0],[10,2,0],[-30,2,0]],"radius":1.5,"min_bend_radius":6}]"#).unwrap();
+    let out2 = dir.join("bad.stl");
+    let bad = run_cli(&["route", p, "--routes", r, "--out", out2.to_str().unwrap(), "--unit", "mm"], None);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("tighter than the minimum"));
+    assert!(!out2.exists());
+    // Typos in a route are usage errors; MCP writes only inside its roots.
+    std::fs::write(&routes, r#"[{"name":"x","points":[[0,0,0],[1,0,0]],"radius":1,"min_bend_radius":2,"colour":"red"}]"#).unwrap();
+    assert!(!run_cli(&["route", p, "--routes", r, "--out", o, "--unit", "mm"], None).status.success());
+    let root = dir.path.to_str().unwrap().to_string();
+    let routes_json = json!([{"name":"flexor","points":[[-30,0,0],[0,4,0],[30,0,0]],"radius":1.5,"min_bend_radius":6}]);
+    let inside = dir.join("mcp_cut.stl");
+    let ok = run_mcp_calls(&["--root", &root], &[("print_route", json!({"input": p, "routes": routes_json, "out": inside.to_str().unwrap(), "unit": "mm"}))]);
+    assert!(!ok[0].0, "{}", ok[0].1);
+    assert!(inside.exists());
+    let outside = std::env::temp_dir().join("sculta_route_outside_root.stl");
+    let bad = run_mcp_calls(&["--root", &root], &[("print_route", json!({"input": p, "routes": routes_json, "out": outside.to_str().unwrap(), "unit": "mm"}))]);
+    assert!(bad[0].0);
     assert!(!outside.exists());
 }

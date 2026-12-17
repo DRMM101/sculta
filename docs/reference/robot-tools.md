@@ -64,3 +64,25 @@ origin with the world axes (the root is at the world origin), and its STL holds 
 (the model scales it by 0.001). Units are SI; URDF limits are radians and metres, MJCF angles are degrees. Parts no
 joint mentions are fixed to the root. URDF needs effort and velocity limits: `--effort` (default 100) and
 `--velocity` (default 10). Open parts are refused. MCP: `print_robot` (writes only inside the server's roots).
+
+
+## Tendon and cable routing (`sculta-print route`, MCP `print_route`)
+
+Cuts round channels for tendons or cables out of a part.
+
+```
+sculta-print route finger.sculta --routes routes.json --out finger_cut.stl --unit mm [--part <name>]
+```
+
+`routes.json` is a list; every field is required and unknown fields are rejected:
+
+```json
+[{"name": "flexor", "points": [[-30,0,0],[0,4,0],[30,0,0]], "radius": 1.5, "min_bend_radius": 6}]
+```
+
+- The path is a smooth curve through every waypoint (mm, world coordinates). Extend the end points past the part surface so the channel exits it.
+- `radius` is the channel radius (the cable plus running clearance). `min_bend_radius` must be at least `radius`.
+- A path whose tightest bend is under `min_bend_radius` is refused with the measured radius, and nothing is written.
+- A channel that does not touch the part, or a cut that leaves a non-closed solid, is an error.
+- Output is the cut part as STL, plus a JSON report of each route's length and tightest bend (null for a straight run).
+- Wall thickness around a channel is not checked here; run `sculta-print check` on the output. To round the eyelets, apply `fillet` before cutting or run the fillet operator on the result.

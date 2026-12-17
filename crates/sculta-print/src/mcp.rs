@@ -146,6 +146,27 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_route",
+            "description": "Cut tendon/cable channels from a part. Each route is a smooth path through waypoints (mm) swept as a round channel and subtracted. A path tighter than min_bend_radius, or a channel that misses the part, is refused. Writes the cut part as STL and returns each path's length and tightest bend.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Path to a part, a multi-part scene, or an inline Sculta script." },
+                    "part": { "type": "string", "description": "Part name when input is a scene." },
+                    "routes": { "type": "array", "items": { "type": "object", "properties": {
+                        "name": { "type": "string" },
+                        "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } },
+                        "radius": { "type": "number" },
+                        "min_bend_radius": { "type": "number" }
+                    }, "required": ["name", "points", "radius", "min_bend_radius"] } },
+                    "out": { "type": "string", "description": "Output STL path (must be inside the server's roots)." },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input", "routes", "out"]
+            }
+        },
+        {
             "name": "print_prep",
             "description": "Auto-orient part for minimal overhangs/islands and bed stability; optional oriented mesh or heatmap PNG.",
             "inputSchema": {
@@ -622,6 +643,20 @@ fn handle_print_robot(args: &Value, opts: McpOptions<'_>) -> std::result::Result
     .map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_route(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let out = opt_str_arg(args, &["out"])?.ok_or_else(|| "missing 'out'".to_string())?;
+    sculta_core::fs_roots::check_inside_roots(opts.roots, out, "output path")?;
+    let common = resolve_common(args, opts)?;
+    let routes: Vec<sculta_core::routing::Route> =
+        serde_json::from_value(args.get("routes").cloned().ok_or_else(|| "missing 'routes'".to_string())?)
+            .map_err(|e| format!("'routes' is invalid: {e}"))?;
+    let res = common.loaded_mm.cut_routes(opt_str_arg(args, &["part"])?, &routes)?;
+    let bytes = sculta_core::export::write_stl_binary_bytes(&res.mesh)?;
+    std::fs::write(out, bytes).map_err(|e| format!("cannot write '{out}': {e}"))?;
+    serde_json::to_string_pretty(&json!({ "out": out, "routes": res.routes }))
+        .map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
     let tech = match opt_str_arg(args, &["tech", "technology"])? {
         Some(t) => Some(parse_tech(t).map_err(|e| e.to_string())?),
@@ -648,6 +683,7 @@ fn handle_tool_call(
         "print_mass" => handle_print_mass(args, opts),
         "print_sweep" => handle_print_sweep(args, opts),
         "print_robot" => handle_print_robot(args, opts),
+        "print_route" => handle_print_route(args, opts),
         "print_prep" => handle_print_prep(args, opts),
         "print_export" => handle_print_export(args, opts),
         "print_profiles" => handle_print_profiles(args),

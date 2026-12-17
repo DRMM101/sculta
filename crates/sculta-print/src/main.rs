@@ -65,6 +65,7 @@ fn print_help() {
            sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--per-part] [--min-fillet <mm>] [--near-miss-patches <n>] [--near-miss-merge <mm>] [--clearance-only] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print mass <input|-> [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>] [--json]\n\
            sculta-print sweep <input|-> --joints <file.json> [--joint <name>] [--steps <n>] [--min-gap <mm>] [--ignore <partA:partB>]... [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>] [--json]\n\
+           sculta-print route <input|-> --routes <file.json> --out <file.stl> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print robot <input|-> --joints <file.json> --out-dir <dir> [--format urdf|mjcf] [--name <id>] [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--effort <N*m>] [--velocity <rad/s>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
@@ -731,6 +732,48 @@ fn run_robot(args: &[String]) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::Ok)
 }
 
+fn run_route(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut common = CommonFlags::default();
+    let (mut routes_path, mut out_path, mut part): (Option<String>, Option<String>, Option<String>) = (None, None, None);
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        if parse_common_flag(flag, inline, args, &mut i, &mut common)? {
+            continue;
+        }
+        match flag {
+            "--routes" => routes_path = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            "--out" => out_path = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            "--part" => part = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!("unknown flag '{raw}' for route")));
+            }
+            _ => {
+                if common.input.is_some() {
+                    return Err(CliErr::usage(format!("unexpected positional argument '{raw}'")));
+                }
+                common.input = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+    let input_arg = common.input.as_deref().ok_or_else(|| CliErr::usage("missing <input> path (or '-' for stdin)"))?;
+    let rp = routes_path.ok_or_else(|| CliErr::usage("--routes <file.json> is required"))?;
+    let out = out_path.ok_or_else(|| CliErr::usage("--out <file.stl> is required"))?;
+    let raw = std::fs::read_to_string(&rp).map_err(|e| CliErr::usage(format!("--routes: cannot read '{rp}': {e}")))?;
+    let routes: Vec<sculta_core::routing::Route> =
+        serde_json::from_str(&raw).map_err(|e| CliErr::usage(format!("--routes: '{rp}' is not a route list: {e}")))?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
+    let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
+    let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
+    let res = mm_input.cut_routes(part.as_deref(), &routes).map_err(CliErr::usage)?;
+    let bytes = sculta_core::export::write_stl_binary_bytes(&res.mesh).map_err(CliErr::usage)?;
+    std::fs::write(&out, bytes).map_err(|e| CliErr::usage(format!("cannot write '{out}': {e}")))?;
+    println!("{}", serde_json::to_string_pretty(&res.routes).map_err(|e| CliErr::usage(e.to_string()))?);
+    Ok(ExitCode::Ok)
+}
+
 fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut out_path: Option<String> = None;
@@ -1111,6 +1154,7 @@ fn run() -> Result<ExitCode, CliErr> {
         "mass" => run_mass(&args[1..]),
         "sweep" => run_sweep(&args[1..]),
         "robot" => run_robot(&args[1..]),
+        "route" => run_route(&args[1..]),
         "orient" => run_orient(&args[1..]),
         "export" => run_export(&args[1..]),
         "profiles" => run_profiles(&args[1..]),
