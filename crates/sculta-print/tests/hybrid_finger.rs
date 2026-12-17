@@ -140,9 +140,18 @@ fn test_synthetic_finger_builds_end_to_end_inside_the_time_budget() {
     assert_ne!(run(&["assembly", &s5, "--spec", &bad, "--unit", "mm"]).0, 0);
 
     // 9. Print plan, wall check, URDF export and stiffness estimate.
-    let plan = d.write("plan.json", r#"{"materials":[{"name":"PLA","parts":["bone_p","bone_d"]},{"name":"TPU","parts":["fat","skin"],"soft":true,"tear_min_wall_mm":0.8}],"layer_height":0.2,"pauses":[{"after_layer":25,"note":"drop in the servo"}]}"#);
+    let plan_body = r#"{"materials":[{"name":"PLA","parts":["bone_p","bone_d"]},{"name":"TPU","parts":["fat","skin"],"soft":true,"tear_min_wall_mm":0.8}],"layer_height":0.2,"pauses":[{"after_layer":25,"note":"drop in the servo"}]}"#;
+    let plan = d.write("plan.json", plan_body);
     let p = ok(&["plan", &s5, "--spec", &plan, "--unit", "mm"]);
     assert!(p["swap_count"].as_u64().unwrap() > 0, "a woven interface has to swap materials layer by layer: {p}");
+    // Thicker layers through the weave zone (z 2.5 to 7.5) cut the swaps there; overlapping zones are refused.
+    let zoned = d.write("plan_zoned.json", &plan_body.replace("\"pauses\"", "\"layer_zones\":[{\"z_from\":2.5,\"z_to\":7.5,\"layer_height\":0.4}],\"pauses\""));
+    let pz = ok(&["plan", &s5, "--spec", &zoned, "--unit", "mm"]);
+    assert!(pz["swap_count"].as_u64().unwrap() < p["swap_count"].as_u64().unwrap() * 3 / 4, "{pz}");
+    assert!(pz["layers"].as_u64().unwrap() < p["layers"].as_u64().unwrap());
+    assert_eq!(pz["layer_zones"][0]["layer_height"], 0.4);
+    let overlap = d.write("plan_overlap.json", &plan_body.replace("\"pauses\"", "\"layer_zones\":[{\"z_from\":0,\"z_to\":5,\"layer_height\":0.3},{\"z_from\":4,\"z_to\":8,\"layer_height\":0.4}],\"pauses\""));
+    assert_ne!(run(&["plan", &s5, "--spec", &overlap, "--unit", "mm"]).0, 0);
     let t = ok(&["thickness", &format!("{iout}/rigid.stl"), "--cap", "6", "--below", "1.0", "--unit", "mm"]);
     assert!(t["below_count"].as_u64().unwrap() > 0, "the channels and the weave leave thin walls to report: {t}");
     let rout = d.p("robot");

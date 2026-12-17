@@ -47,6 +47,16 @@ pub struct PlanPause {
     pub note: String,
 }
 
+/// A band of the part printed at its own layer height, for example the thick layers through a woven interface so
+/// fewer material swaps are needed there. Heights are model z in mm; zones may not overlap.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerZone {
+    pub z_from: f64,
+    pub z_to: f64,
+    pub layer_height: f64,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanSpec {
@@ -54,6 +64,9 @@ pub struct PlanSpec {
     /// Layer height, mm; the printer's default when left out.
     #[serde(default)]
     pub layer_height: Option<f64>,
+    /// Bands printed at a different layer height from `layer_height`.
+    #[serde(default)]
+    pub layer_zones: Vec<LayerZone>,
     #[serde(default)]
     pub pauses: Vec<PlanPause>,
     /// Override the printer's purge per swap, mm^3.
@@ -123,7 +136,11 @@ pub struct ThinSoft {
 
 #[derive(Debug, Serialize)]
 pub struct PlanReport {
+    /// The base layer height (zones aside).
     pub layer_height_mm: f64,
+    /// The zones with their own layer height, echoed from the spec.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layer_zones: Vec<LayerZone>,
     pub layers: usize,
     /// Materials in the order they are first printed.
     pub material_order: Vec<String>,
@@ -238,14 +255,46 @@ impl crate::LoadedInput {
         if !(z0.is_finite() && z1 > z0) {
             return Err("plan: the parts have no height".into());
         }
+        let mut zones = spec.layer_zones.clone();
+        for z in &zones {
+            if !(z.z_from.is_finite() && z.z_to.is_finite() && z.z_to > z.z_from && z.layer_height.is_finite() && z.layer_height > 0.0) {
+                return Err("plan: a layer zone needs z_to above z_from and a layer height above zero".into());
+            }
+        }
+        zones.sort_by(|a, b| a.z_from.total_cmp(&b.z_from));
+        if zones.windows(2).any(|w| w[1].z_from < w[0].z_to) {
+            return Err("plan: layer zones must not overlap".into());
+        }
         let mut layers = ((z1 - z0) / lh).ceil() as usize;
         let mut eff = lh;
-        if layers > MAX_LAYERS {
+        // With zones the layer starts are listed; without, they are z0 + l * eff as before.
+        let mut bounds: Option<Vec<f64>> = None;
+        if !zones.is_empty() {
+            let mut b = vec![z0];
+            let mut z = z0;
+            while z < z1 - 1e-9 {
+                let h = zones.iter().find(|zn| z >= zn.z_from - 1e-9 && z < zn.z_to - 1e-9).map_or(lh, |zn| zn.layer_height);
+                z += h;
+                b.push(z);
+                if b.len() > MAX_LAYERS + 1 {
+                    return Err(format!("plan: more than {MAX_LAYERS} layers; use thicker layers"));
+                }
+            }
+            layers = b.len() - 1;
+            bounds = Some(b);
+        } else if layers > MAX_LAYERS {
             layers = MAX_LAYERS;
             eff = (z1 - z0) / MAX_LAYERS as f64;
             warnings.push(format!("{} layers is more than the plan covers; it is computed at {eff:.3} mm layers", ((z1 - z0) / lh).ceil() as usize));
         }
         let layers = layers.max(1);
+        // Layer holding height `z` (a layer owns its bottom plane).
+        let layer_of = |z: f64| -> usize {
+            match &bounds {
+                Some(b) => b.partition_point(|&s| s <= z + 1e-12).saturating_sub(1).min(layers - 1),
+                None => (((z - z0) / eff).floor().max(0.0) as usize).min(layers - 1),
+            }
+        };
         let mut diff = vec![vec![0i32; layers + 1]; spec.materials.len()];
         for (_, mi, m) in &meshes {
             for fi in 0..m.faces.len() {
@@ -254,8 +303,7 @@ impl crate::LoadedInput {
                     lo = lo.min(m.verts[v].z);
                     hi = hi.max(m.verts[v].z);
                 }
-                let l0 = (((lo - z0) / eff).floor().max(0.0) as usize).min(layers - 1);
-                let l1 = (((hi - z0) / eff).floor().max(0.0) as usize).min(layers - 1);
+                let (l0, l1) = (layer_of(lo), layer_of(hi));
                 diff[*mi][l0] += 1;
                 diff[*mi][l1 + 1] -= 1;
             }
@@ -310,7 +358,7 @@ impl crate::LoadedInput {
             }
         }
         let swap_count = swaps_all.len();
-        let layer_z = |l: usize| z0 + l as f64 * eff;
+        let layer_z = |l: usize| bounds.as_ref().map_or_else(|| z0 + l as f64 * eff, |b| b[l.min(b.len() - 1)]);
         let swaps: Vec<Swap> = swaps_all.iter().take(LIST_SWAPS).map(|&(l, a, b)| Swap { layer: l, z_mm: layer_z(l), from: names[a].clone(), to: names[b].clone() }).collect();
 
         // Cost of the swaps.
@@ -425,6 +473,7 @@ impl crate::LoadedInput {
             .collect();
         Ok(PlanReport {
             layer_height_mm: eff,
+            layer_zones: zones.clone(),
             layers,
             material_order: order_seen.iter().map(|&m| names[m].clone()).collect(),
             materials,
