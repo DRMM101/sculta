@@ -166,7 +166,10 @@ impl LoadedInput {
         for i in 0..boxes.len() {
             for j in (i + 1)..boxes.len() {
                 let (a, b) = (&boxes[i].1, &boxes[j].1);
-                let overlap = a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y && a.min.z <= b.max.z && b.min.z <= a.max.z;
+                // Boxes that only touch face to face (parts sitting on each other) are not overlapping: the shared plane
+                // has to be crossed by more than float noise.
+                let eps = 1e-6 * (a.max - a.min).len().max((b.max - b.min).len());
+                let overlap = a.min.x < b.max.x - eps && b.min.x < a.max.x - eps && a.min.y < b.max.y - eps && b.min.y < a.max.y - eps && a.min.z < b.max.z - eps && b.min.z < a.max.z - eps;
                 if overlap {
                     warnings.push(format!(
                         "bounding boxes of '{}' and '{}' overlap: if the solids overlap their mass is counted twice in the total",

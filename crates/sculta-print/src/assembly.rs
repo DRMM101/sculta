@@ -52,6 +52,10 @@ pub struct AssemblySpec {
     pub part_directions: BTreeMap<String, Vec<[f64; 3]>>,
     #[serde(default)]
     pub fasteners: Vec<Fastener>,
+    /// Pairs of parts that are printed as one unit (woven or bonded together): they cannot be slid apart by design, so
+    /// they do not block each other. Each part still gets its own step in the order.
+    #[serde(default)]
+    pub fused: Vec<[String; 2]>,
     /// With a joint tree, a part is fitted after the part it hangs off.
     #[serde(default)]
     pub joints: Option<KinematicTree>,
@@ -102,6 +106,9 @@ pub struct AssemblyReport {
     /// Parts left when no part could be taken out: they lock each other in.
     pub stuck: Vec<Stuck>,
     pub fasteners: Vec<FastenerAccess>,
+    /// The fused pairs that were taken into account (echoed from the spec).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fused: Vec<[String; 2]>,
     pub warnings: Vec<String>,
 }
 
@@ -193,6 +200,15 @@ impl crate::LoadedInput {
                 return Err(format!("assembly: part_directions names '{k}', which is not a part"));
             }
         }
+        for pair in &spec.fused {
+            if let Some(bad) = pair.iter().find(|n| !name_set.contains(*n)) {
+                return Err(format!("assembly: fused names '{bad}', which is not a part"));
+            }
+            if pair[0] == pair[1] {
+                return Err(format!("assembly: fused pairs '{}' with itself", pair[0]));
+            }
+        }
+        let is_fused = |a: &str, b: &str| spec.fused.iter().any(|p| (p[0] == a && p[1] == b) || (p[0] == b && p[1] == a));
         let meshes: Vec<PolyMesh> = names.iter().map(|n| self.pick_part(Some(n))).collect::<Result<_, _>>()?;
         let preps: Vec<PreparedMesh> = meshes.iter().map(PreparedMesh::new).collect();
         let idx: BTreeMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
@@ -242,7 +258,7 @@ impl crate::LoadedInput {
             for d in dirs_of(pi)? {
                 let mut set = BTreeSet::new();
                 for (qi, q) in meshes.iter().enumerate() {
-                    if qi != pi && !slides_clear(p, q, &preps[qi], d, reach, min_step) {
+                    if qi != pi && !is_fused(&names[pi], &names[qi]) && !slides_clear(p, q, &preps[qi], d, reach, min_step) {
                         set.insert(qi);
                     }
                 }
@@ -340,6 +356,6 @@ impl crate::LoadedInput {
         for f in fasteners.iter().filter(|f| !f.accessible) {
             warnings.push(format!("fastener '{}' has no tool access: the driver path is blocked by {}", f.name, f.blocked_by.join(", ")));
         }
-        Ok(AssemblyReport { ok: stuck.is_empty(), order, parts, stuck, fasteners, warnings })
+        Ok(AssemblyReport { ok: stuck.is_empty(), order, parts, stuck, fasteners, fused: spec.fused.clone(), warnings })
     }
 }

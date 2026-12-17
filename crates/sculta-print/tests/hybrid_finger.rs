@@ -1,0 +1,154 @@
+// Copyright © 2026 D.R.M Manthorpe. All rights reserved.
+// Proprietary and confidential. Unauthorised copying, modification,
+// or distribution is strictly prohibited.
+
+//! B10: a synthetic tendon-driven finger built end to end with the biomimetic tools, each step feeding the next
+//! through files, the way an agent would run them. Every shape is made here from primitives (no real design data).
+//! It checks each step's result, and that the whole chain stays inside a time budget.
+
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("hybrid_finger_{}", std::process::id()));
+        std::fs::create_dir_all(&p).expect("create temp dir");
+        Dir(p)
+    }
+    fn p(&self, name: &str) -> String {
+        self.0.join(name).to_string_lossy().into_owned()
+    }
+    fn write(&self, name: &str, body: &str) -> String {
+        std::fs::write(self.0.join(name), body).expect("write fixture file");
+        self.p(name)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs one `sculta-print` command; returns (exit code, stdout parsed as JSON when it is, stderr).
+fn run(args: &[&str]) -> (i32, Value, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_sculta-print")).args(args).output().expect("spawn sculta-print");
+    let json = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    (out.status.code().unwrap_or(-1), json, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+fn ok(args: &[&str]) -> Value {
+    let (code, v, err) = run(args);
+    assert_eq!(code, 0, "{args:?}: {err}");
+    v
+}
+
+const JOINTS: &str = r#"{"joints":[{"name":"pip","type":"revolute","parent":"bone_p","child":"bone_d","origin":[33.5,0,0],"axis":[0,1,0],"lower":0,"upper":45}]}"#;
+
+#[test]
+fn test_synthetic_finger_builds_end_to_end_inside_the_time_budget() {
+    let started = Instant::now();
+    let d = Dir::new();
+    let base = d.write("finger.sculta", "bone_p = box(30, 12, 10, at=(15, 0, 0))\nbone_d = box(22, 10, 8, at=(44, 0, 0))\nfat = box(16, 10, 8, at=(12, 0, 9))\nskin = box(28, 10, 1.2, at=(36, 0, 5.6))\n");
+    let joints = d.write("joints.json", JOINTS);
+
+    // 1. The joint swings clear, and the bare parts' mass report does not call touching parts overlapping.
+    let (code, _, _) = run(&["sweep", &base, "--joints", &joints, "--unit", "mm", "--json"]);
+    assert_eq!(code, 0);
+    let m = ok(&["mass", &base, "--unit", "mm", "--density", "1.2", "--json"]);
+    let warns = m["warnings"].to_string();
+    assert!(!warns.contains("'bone_p' and 'skin'") && !warns.contains("'bone_p' and 'fat'"), "touching parts flagged as overlapping: {warns}");
+
+    // 2. Wire harness: a trunk across the joint and a branch off it, cut through both bones.
+    let harness = json!({
+        "wires": [{"name": "power", "diameter": 1.0, "min_bend_radius": 6}, {"name": "signal", "diameter": 0.5, "min_bend_radius": 3}],
+        "segments": [
+            {"name": "trunk", "points": [[-3, -2.5, 0], [10, -2.5, 0], [25, -2.5, 0], [36, -2.5, 0], [50, -2.5, 0]],
+             "wires": [{"wire": "power", "count": 2}, {"wire": "signal", "count": 4}], "joint": "pip", "moves_part": "bone_d", "moving_from": 3},
+            {"name": "spur", "join": {"parent": "trunk", "at": 0.3}, "points": [[0, 0, 0], [21, -2, 0], [27, 3, 0], [29, 10, 0]], "wires": [{"wire": "signal", "count": 2}]}],
+        "keep_outs": [], "joints": serde_json::from_str::<Value>(JOINTS).unwrap(), "max_fill": 0.4
+    });
+    let hspec = d.write("harness.json", &harness.to_string());
+    let hout = d.p("harness");
+    let h = ok(&["harness", &base, "--spec", &hspec, "--out-dir", &hout, "--unit", "mm"]);
+    assert!(h["report"]["warnings"].as_array().unwrap().is_empty(), "{h}");
+    let trunk = &h["report"]["segments"][0];
+    assert!(trunk["fill_pct"].as_f64().unwrap() < 40.0 && trunk["slack"]["tightest_bend_mm"].as_f64().unwrap() >= 6.0, "{trunk}");
+
+    // 3. Servo pocket (a drop-in component) and a wire exit hole in the proximal bone.
+    let feat = json!({"ops": [
+        {"op": "pocket", "at": {"point": [10, 6, 0], "normal": [0, 1, 0]}, "component": {"name": "servo", "envelope": {"kind": "box", "size": [6, 8, 4]}, "mass_g": 9},
+         "spin_deg": 0, "recess": 0, "clearance": 0.2, "min_wall": 1},
+        {"op": "hole", "at": {"point": [29.99, 0, 0], "normal": [1, 0, 0]}, "radius": 1, "depth": 6, "clearance": 0.2, "compensation": 0.1}]});
+    let fspec = d.write("feat.json", &feat.to_string());
+    let s2 = d.write("scene2.sculta", &format!("bone_p = load(\"{0}/2_bone_p.stl\")\nbone_d = load(\"{0}/1_bone_d.stl\")\nfat = box(16, 10, 8, at=(12, 0, 9))\nskin = box(28, 10, 1.2, at=(36, 0, 5.6))\n", hout));
+    let f = ok(&["features", &s2, "--spec", &fspec, "--out", &d.p("bone_p_feat.stl"), "--unit", "mm", "--part", "bone_p"]);
+    assert_eq!(f[0]["insertion"]["mode"], "after_print", "{f}");
+    assert_eq!(f[0]["placed"]["insert_dir"], json!([0.0, 1.0, 0.0]));
+
+    // 4. Tendon channels along the underside of each bone.
+    let s3 = d.write("scene3.sculta", &format!("bone_p = load(\"{}\")\nbone_d = load(\"{}/1_bone_d.stl\")\nfat = box(16, 10, 8, at=(12, 0, 9))\nskin = box(28, 10, 1.2, at=(36, 0, 5.6))\n", d.p("bone_p_feat.stl"), hout));
+    let rp = d.write("routes_p.json", r#"[{"name":"flexor","points":[[-3,0,-3],[12,0,-3],[25,0,-3],[34,0,-3]],"radius":0.8,"min_bend_radius":6}]"#);
+    let rd = d.write("routes_d.json", r#"[{"name":"flexor","points":[[33,0,-3],[44,0,-3],[58,0,-3]],"radius":0.8,"min_bend_radius":6}]"#);
+    ok(&["route", &s3, "--routes", &rp, "--out", &d.p("bone_p_route.stl"), "--part", "bone_p", "--unit", "mm"]);
+    ok(&["route", &s3, "--routes", &rd, "--out", &d.p("bone_d_route.stl"), "--part", "bone_d", "--unit", "mm"]);
+
+    // 5. The fat is woven into the bone's top face, both ways in one pass.
+    let s4 = d.write("scene4.sculta", &format!("bone_p = load(\"{}\")\nbone_d = load(\"{}\")\nfat = box(16, 10, 8, at=(12, 0, 9))\nskin = box(28, 10, 1.2, at=(36, 0, 5.6))\n", d.p("bone_p_route.stl"), d.p("bone_d_route.stl")));
+    let ispec = d.write(
+        "iface.json",
+        r#"{"rigid":"bone_p","soft":"fat","bonds":false,"blends":[{"at":{"point":[17.5,0,5],"normal":[0,0,1]},"shape":"rect","size":[5,5],"cell":2.5,"depth":2.5,"voxel":0.25,"two_sided":true,"back_depth":2.5}]}"#,
+    );
+    let iout = d.p("iface");
+    let i = ok(&["interface", &s4, "--spec", &ispec, "--out-dir", &iout, "--unit", "mm"]);
+    assert_eq!(i["report"]["status"], "blended", "{i}");
+    let s5 = d.write("scene5.sculta", &format!("bone_p = load(\"{0}/rigid.stl\")\nbone_d = load(\"{1}\")\nfat = load(\"{0}/soft.stl\")\nskin = box(28, 10, 1.2, at=(36, 0, 5.6))\n", iout, d.p("bone_d_route.stl")));
+
+    // 6. Mass with the servo seated, still clear through the joint's range.
+    let ins = d.write("inserts.json", r#"[{"part":"bone_p","component":{"name":"servo","envelope":{"kind":"box","size":[6,8,4]},"mass_g":9},"centre":[10,4,0],"axis":[0,1,0],"spin_deg":0}]"#);
+    let m = ok(&["mass", &s5, "--unit", "mm", "--density", "1.2", "--inserts", &ins, "--json"]);
+    assert!(m["parts"].as_array().unwrap().iter().any(|p| p["name"] == "bone_p" && p["insert_mass_g"].as_f64().is_some_and(|g| (g - 9.0).abs() < 1e-9)), "{m}");
+    let (code, _, err) = run(&["sweep", &s5, "--joints", &joints, "--unit", "mm", "--min-gap", "0.2"]);
+    assert_eq!(code, 0, "{err}");
+
+    // 7. Skin over the knuckle: too much stretch at 45 degrees with the defaults (exit 3), fine when the limits fit.
+    let skin_spec = |extra: &str| format!(r#"{{"skin":"skin","under":["bone_p","bone_d"],"joints":{JOINTS},"steps":12,"sample_mm":2{extra}}}"#);
+    let tight = d.write("skin_tight.json", &skin_spec(""));
+    let (code, v, _) = run(&["skin", &s5, "--spec", &tight, "--unit", "mm"]);
+    assert_eq!(code, 3);
+    assert!(v["joints"][0]["worst_stretch"]["ratio"].as_f64().unwrap() > 1.5, "{v}");
+    let loose = d.write("skin_loose.json", &skin_spec(r#","max_stretch":3.5,"min_ratio":0.5"#));
+    let (code, v, _) = run(&["skin", &s5, "--spec", &loose, "--unit", "mm"]);
+    assert_eq!(code, 0, "{v}");
+
+    // 8. Assembly: the woven pair cannot be slid apart, and says so until it is declared fused.
+    let (code, v, _) = run(&["assembly", &s5, "--unit", "mm"]);
+    assert_eq!(code, 3, "{v}");
+    assert!(v["stuck"].to_string().contains("fat") && v["stuck"].to_string().contains("bone_p"), "{v}");
+    let asm = d.write("asm.json", r#"{"fused":[["bone_p","fat"]]}"#);
+    let v = ok(&["assembly", &s5, "--spec", &asm, "--unit", "mm"]);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["order"].as_array().unwrap().len(), 4);
+    let bad = d.write("asm_bad.json", r#"{"fused":[["bone_p","nope"]]}"#);
+    assert_ne!(run(&["assembly", &s5, "--spec", &bad, "--unit", "mm"]).0, 0);
+
+    // 9. Print plan, wall check, URDF export and stiffness estimate.
+    let plan = d.write("plan.json", r#"{"materials":[{"name":"PLA","parts":["bone_p","bone_d"]},{"name":"TPU","parts":["fat","skin"],"soft":true,"tear_min_wall_mm":0.8}],"layer_height":0.2,"pauses":[{"after_layer":25,"note":"drop in the servo"}]}"#);
+    let p = ok(&["plan", &s5, "--spec", &plan, "--unit", "mm"]);
+    assert!(p["swap_count"].as_u64().unwrap() > 0, "a woven interface has to swap materials layer by layer: {p}");
+    let t = ok(&["thickness", &format!("{iout}/rigid.stl"), "--cap", "6", "--below", "1.0", "--unit", "mm"]);
+    assert!(t["below_count"].as_u64().unwrap() > 0, "the channels and the weave leave thin walls to report: {t}");
+    let rout = d.p("robot");
+    ok(&["robot", &s5, "--joints", &joints, "--out-dir", &rout, "--name", "finger", "--inserts", &ins, "--unit", "mm"]);
+    assert!(Path::new(&format!("{rout}/finger.urdf")).exists());
+    let stiff = d.write("stiff.json", r#"{"layers":[{"name":"bone","thickness":2,"e_mpa":1000},{"name":"fat","thickness":4,"e_mpa":10}],"lattices":[{"name":"muscle","kind":"gyroid","cell":6,"strut":0.8,"strut_end":2.0,"e_solid_mpa":2000}]}"#);
+    ok(&["stiffness", "--spec", &stiff]);
+
+    // The whole chain is small; it took about a second in release. A generous bound still catches a blow-up.
+    let took = started.elapsed().as_secs_f64();
+    assert!(took < 60.0, "the finger fixture took {took:.1} s");
+}
