@@ -137,6 +137,18 @@ A site is a point on the surface and the normal pointing out of the part. Every 
 - `shell`: hollows the part to a wall that runs from `t_start` to `t_end` along `axis` (default 2, z). The void is closed inside, so add a drain hole (`hole` op) for resin or powder printing. Wall must be at least about 3 voxels.
 - `wrap`: a sleeve following the part's outside, from `gap` to `gap + thickness` off the surface. It closes around the part; split it with `split` to get a cover that can be fitted.
 
+### Pockets for drop-in components (`pocket`)
+
+`{"op":"pocket","at":{"point":[0,0,10],"normal":[0,0,1]},"component":{"name":"servo","envelope":{"kind":"box","size":[10,6,4]},"mass_g":9},"spin_deg":0,"recess":0,"clearance":0.2,"min_wall":1}`
+
+Cuts a pocket the shape of the component's envelope, `clearance` mm bigger on every side, straight down from the
+surface so the part can be pushed in along the normal. Envelope is a `box` (`size` = across, along, height; height
+runs along the normal) or a `cylinder` (`radius`, `length`). `recess` sets how far below the surface the
+component's top sits. Round pockets are circumscribed, so the true circle always fits. The step refuses a pocket
+that leaves less than `min_wall` mm of material around or under it (too near an edge, too deep, or off the part)
+and reports the component's name, mass, centre and insertion direction under `placed`. The wall test assumes a
+roughly flat surface at the site. Insertability along a path and the pause layer come in the next roadmap phase.
+
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 
 ```

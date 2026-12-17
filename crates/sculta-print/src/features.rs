@@ -6,6 +6,7 @@
 // and compensated pins and holes.
 
 use serde::{Deserialize, Serialize};
+use sculta_core::component::{cut_pocket, Component, PocketReport, PocketSpec};
 use sculta_core::fit::{add_pin, cut_groove, cut_hole, fit_radii, Site};
 use sculta_core::sdf::{graded_lattice_mesh, shell_mesh, wrap_mesh, LatticeKind, LatticeSpec};
 
@@ -15,6 +16,14 @@ fn zero() -> f64 {
 
 fn two() -> usize {
     2
+}
+
+fn default_clearance() -> f64 {
+    0.2
+}
+
+fn default_wall() -> f64 {
+    1.0
 }
 
 /// One step. Unknown fields are rejected.
@@ -64,6 +73,22 @@ pub enum FeatureOp {
         #[serde(default = "zero")]
         compensation: f64,
     },
+    /// A pocket for a drop-in component, cut straight down from the surface so it can be pushed in.
+    Pocket {
+        at: Site,
+        component: Component,
+        /// Turn about the surface normal, in degrees.
+        #[serde(default = "zero")]
+        spin_deg: f64,
+        /// How far below the surface the component's top sits (0 = flush).
+        #[serde(default = "zero")]
+        recess: f64,
+        #[serde(default = "default_clearance")]
+        clearance: f64,
+        /// Least material to leave around and under the pocket.
+        #[serde(default = "default_wall")]
+        min_wall: f64,
+    },
     /// A pin sized so that, once printed, it is `radius`.
     Pin {
         at: Site,
@@ -86,6 +111,9 @@ pub struct FeatureStep {
     pub volume_mm3: f64,
     /// Modelled radius for pins and holes (after compensation).
     pub modelled_radius_mm: Option<f64>,
+    /// For a pocket: the component placed in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placed: Option<PocketReport>,
 }
 
 pub struct FeatureOutput {
@@ -103,6 +131,7 @@ impl crate::LoadedInput {
         let mut steps = Vec::new();
         for (i, op) in spec.ops.iter().enumerate() {
             let id = 1 + i as u32;
+            let mut placed = None;
             let (name, radius) = match op {
                 FeatureOp::GradedLattice { cell, strut, strut_end, axis, shell, kind, voxel } => {
                     let kind = LatticeKind::parse(kind.as_deref().unwrap_or("cubic"))?;
@@ -127,13 +156,19 @@ impl crate::LoadedInput {
                     mesh = cut_hole(&mesh, at, hole, *depth, id)?;
                     ("hole", Some(hole))
                 }
+                FeatureOp::Pocket { at, component, spin_deg, recess, clearance, min_wall } => {
+                    let (m, report) = cut_pocket(&mesh, component, at, PocketSpec { spin_deg: *spin_deg, recess: *recess, clearance: *clearance, min_wall: *min_wall }, id)?;
+                    mesh = m;
+                    placed = Some(report);
+                    ("pocket", None)
+                }
                 FeatureOp::Pin { at, radius, length, compensation } => {
                     let (pin, _) = fit_radii(*radius, 0.0, *compensation)?;
                     mesh = add_pin(&mesh, at, pin, *length, id)?;
                     ("pin", Some(pin))
                 }
             };
-            steps.push(FeatureStep { op: name.to_string(), volume_mm3: mesh.signed_volume().abs(), modelled_radius_mm: radius });
+            steps.push(FeatureStep { op: name.to_string(), volume_mm3: mesh.signed_volume().abs(), modelled_radius_mm: radius, placed });
         }
         Ok(FeatureOutput { stl: sculta_core::export::write_stl_binary_bytes(&mesh)?, steps })
     }

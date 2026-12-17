@@ -191,13 +191,13 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_features",
-            "description": "Apply compliance and fit features to one part, in order. ops: shell {t_start, t_end, axis? default 2, voxel?} (hollow wall that grades along the axis); wrap {thickness, gap?, voxel?} (a sleeve around the part); graded_lattice {cell, strut, strut_end, axis 0-2, shell?, kind? cubic|gyroid, voxel?} (strut thickness grades along the axis); living_hinge {at:{point,normal}, along, length, width, depth} (a groove leaving a thin web); hole {at, radius, depth, clearance?, compensation?} (modelled so it prints at radius + clearance); pin {at, radius, length, compensation?} (modelled so it prints at radius). Sites are a surface point and the outward normal; a feature off the surface is refused. Writes the result as STL and returns each step's volume.",
+            "description": "Apply compliance and fit features to one part, in order. ops: shell {t_start, t_end, axis? default 2, voxel?} (hollow wall that grades along the axis); wrap {thickness, gap?, voxel?} (a sleeve around the part); graded_lattice {cell, strut, strut_end, axis 0-2, shell?, kind? cubic|gyroid, voxel?} (strut thickness grades along the axis); living_hinge {at:{point,normal}, along, length, width, depth} (a groove leaving a thin web); hole {at, radius, depth, clearance?, compensation?} (modelled so it prints at radius + clearance); pin {at, radius, length, compensation?} (modelled so it prints at radius); pocket {at, component:{name, envelope:{kind:box,size:[across,along,height]}|{kind:cylinder,radius,length}, mass_g?}, spin_deg?, recess?, clearance? default 0.2, min_wall? default 1} (a pocket cut straight down from the surface for a drop-in component; refused if it leaves less than min_wall of material; the step reports the component mass and centre). Sites are a surface point and the outward normal; a feature off the surface is refused. Writes the result as STL and returns each step's volume.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "input": { "type": "string" },
                     "part": { "type": "string", "description": "Part name when input is a scene of several parts." },
-                    "ops": { "type": "array", "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["graded_lattice", "shell", "wrap", "living_hinge", "hole", "pin"] } }, "required": ["op"] } },
+                    "ops": { "type": "array", "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["graded_lattice", "shell", "wrap", "living_hinge", "hole", "pin", "pocket"] } }, "required": ["op"] } },
                     "out": { "type": "string", "description": "Output STL path (must be inside the server's roots)." },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }

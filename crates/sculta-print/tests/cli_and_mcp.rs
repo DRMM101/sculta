@@ -2026,6 +2026,29 @@ fn test_features_cli_and_mcp_apply_ops_in_order_and_refuse_off_surface_sites() {
 }
 
 #[test]
+fn test_features_pocket_reports_the_component_and_refuses_a_thin_wall() {
+    let dir = TempDirGuard::new("pocket");
+    let part = dir.join("host.sculta");
+    std::fs::write(&part, "host = box(40, 40, 20, at=(0, 0, 0), z0=-10)").unwrap();
+    let spec = dir.join("spec.json");
+    let comp = r#"{"name":"servo","envelope":{"kind":"box","size":[10,6,4]},"mass_g":9}"#;
+    std::fs::write(&spec, format!(r#"{{"ops":[{{"op":"pocket","at":{{"point":[0,0,10],"normal":[0,0,1]}},"component":{comp}}}]}}"#)).unwrap();
+    let out = dir.join("out.stl");
+    let (p, sp, o) = (part.to_str().unwrap(), spec.to_str().unwrap(), out.to_str().unwrap());
+    let r = run_cli(&["features", p, "--spec", sp, "--out", o, "--unit", "mm"], None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let steps: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(steps[0]["op"], "pocket");
+    assert_eq!(steps[0]["placed"]["name"], "servo");
+    assert_eq!(steps[0]["placed"]["mass_g"].as_f64().unwrap(), 9.0);
+    assert!((steps[0]["placed"]["centre"][2].as_f64().unwrap() - 8.0).abs() < 1e-9);
+    std::fs::write(&spec, format!(r#"{{"ops":[{{"op":"pocket","at":{{"point":[18,0,10],"normal":[0,0,1]}},"component":{comp}}}]}}"#)).unwrap();
+    let bad = dir.join("bad.stl");
+    assert!(!run_cli(&["features", p, "--spec", sp, "--out", bad.to_str().unwrap(), "--unit", "mm"], None).status.success());
+    assert!(!bad.exists());
+}
+
+#[test]
 fn test_thickness_cli_and_mcp_report_a_box_and_a_shelled_part() {
     let dir = TempDirGuard::new("thickness");
     let part = dir.join("slab.sculta");
