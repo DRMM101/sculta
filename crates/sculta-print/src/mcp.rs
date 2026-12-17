@@ -167,6 +167,28 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_layers",
+            "description": "Cut a body into concentric layers, outermost first (for example skin, fat, then the structure inside), as separate closed solids that nest without gaps. layers: [{name, t_start, t_end? (thickness grades along axis; default even), color? [r,g,b]}]; core? names what is left inside; axis? 0-2 default 2; voxel? mm. Writes one STL per layer plus layers.3mf (one object per layer, each with its own material) under out_dir, and returns each layer's volume and the share of the body they fill.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "part": { "type": "string", "description": "Part name when input is a scene of several parts." },
+                    "layers": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "t_start": { "type": "number" }, "t_end": { "type": "number" }, "color": { "type": "array", "items": { "type": "integer" } } }, "required": ["name", "t_start"] } },
+                    "core": { "type": "string" },
+                    "core_color": { "type": "array", "items": { "type": "integer" } },
+                    "axis": { "type": "integer" },
+                    "voxel": { "type": "number" },
+                    "out_dir": { "type": "string", "description": "Directory to write into (must be inside the server's roots)." },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" },
+                    "printer": { "type": "string" },
+                    "material": { "type": "string" }
+                },
+                "required": ["input", "layers", "out_dir"]
+            }
+        },
+        {
             "name": "print_split",
             "description": "Split a part along a plane for printing in pieces. Half a is on the side the normal points to. keys: pin (a round pin on half a with a socket of radius + clearance in half b) and bolt (a hole through both halves). A key that is not inside the part, or a result that is not a closed solid, is refused. Writes half_a.stl and half_b.stl under out_dir.",
             "inputSchema": {
@@ -741,6 +763,23 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
     .map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_layers(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let out_dir = opt_str_arg(args, &["out_dir"])?.ok_or_else(|| "missing 'out_dir'".to_string())?;
+    sculta_core::fs_roots::check_inside_roots(opts.roots, out_dir, "output path")?;
+    let common = resolve_common(args, opts)?;
+    let mut spec = serde_json::Map::new();
+    for k in ["layers", "core", "core_color", "axis", "voxel"] {
+        if let Some(v) = args.get(k) {
+            spec.insert(k.to_string(), v.clone());
+        }
+    }
+    let spec: crate::layers::LayersSpec = serde_json::from_value(Value::Object(spec)).map_err(|e| format!("layers spec is invalid: {e}"))?;
+    let res = common.loaded_mm.layer_stack(opt_str_arg(args, &["part"])?, &spec)?;
+    let files = res.write_into(std::path::Path::new(out_dir), common.printer, common.material)?;
+    serde_json::to_string_pretty(&json!({ "layers": res.layers, "body_volume_mm3": res.body_volume_mm3, "filled_pct": res.filled_pct, "out_dir": out_dir, "files": files }))
+        .map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_features(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let out = opt_str_arg(args, &["out"])?.ok_or_else(|| "missing 'out'".to_string())?;
     sculta_core::fs_roots::check_inside_roots(opts.roots, out, "output path")?;
@@ -811,6 +850,7 @@ fn handle_tool_call(
         "print_robot" => handle_print_robot(args, opts),
         "print_route" => handle_print_route(args, opts),
         "print_split" => handle_print_split(args, opts),
+        "print_layers" => handle_print_layers(args, opts),
         "print_features" => handle_print_features(args, opts),
         "print_thickness" => handle_print_thickness(args, opts),
         "print_prep" => handle_print_prep(args, opts),

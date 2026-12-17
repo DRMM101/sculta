@@ -807,6 +807,11 @@ struct AssemblyInfo {
     submeshes: Vec<SubMeshInfo>,
 }
 
+/// Export named parts (already in mm) as one `.3mf`, one object per part, each keeping its own materials.
+pub fn export_3mf_named_parts_bytes(parts: &[(String, PolyMesh)], printer: &PrinterProfile, material: &MaterialProfile, options: &Export3mfOptions) -> crate::Result<Vec<u8>> {
+    export_3mf_parts(parts, printer, material, options)
+}
+
 fn export_3mf_parts(
     parts: &[(String, PolyMesh)],
     printer: &PrinterProfile,

@@ -161,6 +161,26 @@ Set the print with an optional top-level `build` in the spec: `{"build_dir": [0,
 
 Limits: the pause height assumes the part's lowest point along the build direction is the bed, and the check treats the component as its envelope, not its real shape.
 
+## Layer stack (`sculta-print layers`, MCP `print_layers`)
+
+Cuts one body into concentric layers, outermost first: for example skin, then fat, then the structure left inside. Each is a separate closed solid.
+
+```json
+{ "layers": [
+    { "name": "skin", "t_start": 1.0 },
+    { "name": "fat", "t_start": 2.0, "t_end": 4.0, "color": [250, 226, 150] } ],
+  "core": "structure", "axis": 2, "voxel": 0.5 }
+```
+
+```
+sculta-print layers body.sculta --spec layers.json --out-dir out --unit mm
+```
+
+- `t_start` is the layer's thickness at the low end of the part along `axis`; `t_end` (default the same) is at the high end, so a layer can thicken along the part.
+- All layers are cut from one distance field, so neighbours share their boundary. The report gives each layer's volume and `filled_pct`, the layers' total as a share of the body (about 100 when they nest without gaps or overlap).
+- Writes `<n>_<name>.stl` for each layer (outermost first, then the core) and `layers.3mf` with every layer as its own object and material. Names are reduced to plain file-name characters.
+- Limits: layers follow the outer surface, so a layer follows the part's shape rather than a separate internal structure; the outer layers are hollow shells, so print them as shells or bond them to what is inside (see the roadmap, B5); voxel size sets the accuracy (a layer thinner than about three voxels comes out rough).
+
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 
 ```

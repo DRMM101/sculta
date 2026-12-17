@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (11 tools)
+    // 3. tools/list (12 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -2075,6 +2075,44 @@ fn test_features_pocket_closed_over_needs_a_pause_layer_or_is_refused() {
     assert!(!r.status.success());
     assert!(String::from_utf8_lossy(&r.stderr).contains("cannot pause"), "{}", String::from_utf8_lossy(&r.stderr));
     assert!(!bad.exists());
+}
+
+#[test]
+fn test_layers_cli_and_mcp_split_a_body_into_nested_solids_with_materials() {
+    let dir = TempDirGuard::new("layers");
+    let part = dir.join("body.sculta");
+    std::fs::write(&part, "body = box(40, 40, 40, at=(0, 0, 0), z0=-20)").unwrap();
+    let spec = dir.join("spec.json");
+    std::fs::write(&spec, r#"{"layers":[{"name":"skin","t_start":1.0},{"name":"fat","t_start":2.0,"t_end":4.0,"color":[250,226,150]}],"voxel":0.5}"#).unwrap();
+    let out = dir.join("out");
+    let (p, sp, o) = (part.to_str().unwrap(), spec.to_str().unwrap(), out.to_str().unwrap());
+    let r = run_cli(&["layers", p, "--spec", sp, "--out-dir", o, "--unit", "mm"], None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["layers"].as_array().unwrap().len(), 3);
+    assert_eq!(v["layers"][2]["name"], "core");
+    let pct = v["filled_pct"].as_f64().unwrap();
+    assert!((pct - 100.0).abs() < 2.0, "layers fill {pct}% of the body");
+    for f in ["1_skin.stl", "2_fat.stl", "3_core.stl", "layers.3mf"] {
+        assert!(out.join(f).exists(), "missing {f}");
+    }
+    // The 3MF is a zip holding every layer as its own object.
+    let zip = std::fs::read(out.join("layers.3mf")).unwrap();
+    assert_eq!(&zip[..2], b"PK");
+    // Names cannot escape the output folder, and a duplicate name is refused.
+    std::fs::write(&spec, r#"{"layers":[{"name":"../../evil","t_start":1.0}]}"#).unwrap();
+    let out2 = dir.join("out2");
+    let r = run_cli(&["layers", p, "--spec", sp, "--out-dir", out2.to_str().unwrap(), "--unit", "mm"], None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(out2.join("1_______evil.stl").exists());
+    assert!(!dir.join("evil_1.stl").exists() && !dir.join("evil.stl").exists());
+    std::fs::write(&spec, r#"{"layers":[{"name":"a","t_start":1.0},{"name":"a","t_start":1.0}]}"#).unwrap();
+    assert!(!run_cli(&["layers", p, "--spec", sp, "--out-dir", out2.to_str().unwrap(), "--unit", "mm"], None).status.success());
+    // MCP
+    let out3 = dir.join("out3");
+    let m = run_mcp_calls(&[], &[("print_layers", json!({"input": p, "unit": "mm", "layers": [{"name": "skin", "t_start": 1.5}], "out_dir": out3.to_str().unwrap(), "voxel": 0.5}))]);
+    assert!(!m[0].0, "{}", m[0].1);
+    assert!(out3.join("layers.3mf").exists());
 }
 
 #[test]

@@ -1209,6 +1209,54 @@ pub fn wrap_mesh(mesh: &PolyMesh, gap: f64, thickness: f64, voxel: f64, sharp: b
     extract_checked(&f, &grid, op_id, "wrap", mesh, &face, sharp).map_err(|e| format!("wrap: {e}"))
 }
 
+/// Concentric layers under a surface, outermost first. `thickness[i]` is `(start, end)`: the layer's depth at the low
+/// and high end of the part along `axis`. The result has one solid per layer plus a last one for the core that is
+/// left inside. All are cut from one distance field, so neighbours share their boundary and the volumes add up to
+/// the body; each layer is a closed solid (a hollow shell for the outer ones).
+pub fn layer_stack_mesh(mesh: &PolyMesh, thickness: &[(f64, f64)], axis: usize, voxel: f64, sharp: bool, op_id: u32) -> Result<Vec<PolyMesh>, String> {
+    if axis > 2 {
+        return Err("layers: axis must be 0, 1 or 2".into());
+    }
+    if thickness.is_empty() {
+        return Err("layers: give at least one layer".into());
+    }
+    if thickness.iter().any(|&(a, b)| !(a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0)) {
+        return Err("layers: every thickness must be > 0".into());
+    }
+    let bb = mesh.aabb();
+    let t_min = thickness.iter().map(|&(a, b)| a.min(b)).fold(f64::INFINITY, f64::min);
+    let depth_max: f64 = thickness.iter().map(|&(a, b)| a.max(b)).sum();
+    let (h, auto) = pick_voxel(&bb, voxel, t_min, 1.0 / 3.0);
+    let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("layers: {e}"))?;
+    let fld = mesh_field(&grid, mesh, depth_max + 3.0 * h).map_err(|e| format!("layers: {e}"))?;
+    let (body, face) = (fld.f, fld.face);
+    let [nx, ny, _] = grid.n;
+    let span = [bb.size().x, bb.size().y, bb.size().z][axis].max(1e-9);
+    // Cumulative depth at every voxel for the layer boundaries 0, D1, D2 ... Dn.
+    let mut out = Vec::with_capacity(thickness.len() + 1);
+    let mut f = vec![0f32; body.len()];
+    for k in 0..=thickness.len() {
+        for (i, v) in f.iter_mut().enumerate() {
+            let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+            let p = grid.point(x, y, z) - bb.min;
+            let c = [p.x, p.y, p.z][axis];
+            let t = (c / span).clamp(0.0, 1.0);
+            let depth = |upto: usize| -> f64 { thickness[..upto].iter().map(|&(a, b)| a + (b - a) * t).sum() };
+            let b = body[i] as f64;
+            let (lo, hi) = (depth(k), if k < thickness.len() { Some(depth(k + 1)) } else { None });
+            // Inside the body, at least `lo` deep and (for a layer) no deeper than `hi`.
+            let inner = lo + b;
+            *v = match hi {
+                Some(hi) => inner.max(-b - hi),
+                None => inner,
+            } as f32;
+        }
+        let name = if k < thickness.len() { "layer" } else { "core" };
+        out.push(extract_checked(&f, &grid, op_id, name, mesh, &face, sharp).map_err(|e| format!("layers: layer {} failed: {e}", k + 1))?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1621,5 +1669,32 @@ mod tests {
         assert_eq!(fillet_gaps(&ball, 2.0, 0.0, 10).unwrap().count, 0);
         assert!(fillet_gaps(&ball, 0.0, 0.0, 10).is_err());
     }
-}
+    #[test]
+    fn layer_stack_nests_without_gaps_and_the_volumes_add_up() {
+        let b = make_box(40.0, 40.0, 40.0, 1);
+        let layers = layer_stack_mesh(&b, &[(1.0, 1.0), (3.0, 3.0)], 2, 0.5, false, 2).unwrap();
+        assert_eq!(layers.len(), 3);
+        for l in &layers {
+            assert!(MeshInvariants::compute(l).is_valid_solid());
+        }
+        let v: Vec<f64> = layers.iter().map(vol).collect();
+        let total: f64 = v.iter().sum();
+        assert!((total - 64000.0).abs() / 64000.0 < 0.02, "layers sum to {total}");
+        // Skin: 40^3 - 38^3 = 9128; fat: 38^3 - 32^3 = 22104; core: 32^3 = 32768.
+        assert!((v[0] - 9128.0).abs() / 9128.0 < 0.08, "skin {}", v[0]);
+        assert!((v[1] - 22104.0).abs() / 22104.0 < 0.05, "fat {}", v[1]);
+        assert!((v[2] - 32768.0).abs() / 32768.0 < 0.03, "core {}", v[2]);
+    }
 
+    #[test]
+    fn layer_stack_grades_along_the_axis_and_refuses_bad_input() {
+        let b = make_box(40.0, 40.0, 40.0, 1);
+        let flat = layer_stack_mesh(&b, &[(2.0, 2.0)], 2, 0.5, false, 2).unwrap();
+        let graded = layer_stack_mesh(&b, &[(1.0, 3.0)], 2, 0.5, false, 2).unwrap();
+        // A wall that thickens from 1 to 3 mm averages 2 mm, so the skin holds about as much as the flat 2 mm one.
+        assert!((vol(&graded[0]) - vol(&flat[0])).abs() / vol(&flat[0]) < 0.1);
+        assert!(layer_stack_mesh(&b, &[], 2, 0.5, false, 2).is_err());
+        assert!(layer_stack_mesh(&b, &[(0.0, 1.0)], 2, 0.5, false, 2).is_err());
+        assert!(layer_stack_mesh(&b, &[(1.0, 1.0)], 3, 0.5, false, 2).is_err());
+    }
+}
