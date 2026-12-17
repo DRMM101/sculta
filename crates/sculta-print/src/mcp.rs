@@ -211,6 +211,28 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_harness",
+            "description": "Route a wire harness and cut its channels out of the parts. wires: [{name, diameter, min_bend_radius}]. segments: [{name, points (waypoints, world mm), wires:[{wire, count?}], radius? (left out, sized so the wires fill max_fill of the channel), join?:{parent, at 0-1} (a branch peels off an earlier segment; its first point is replaced by the junction), ends? (keep-out names it may reach), joint?, moves_part?, moving_from? (slack across a joint: waypoints from that index move with the part as the joint sweeps its range)}]. keep_outs: [{name, centre, radius}] connector bodies the channels must avoid. joints: a kinematic tree (needed for slack). max_fill? default 0.4, clearance? default 0.3, sweep_steps? default 20, parts? (default all). Refuses a bend tighter than the stiffest wire allows, a channel over its fill ratio, or a path through a keep-out. Reports each segment's length, channel radius, fill, tightest bend, branch angle, and for a joint-crossing segment the extra wire needed (and wire to absorb) across the range. Writes the cut parts as STL under out_dir.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "wires": { "type": "array", "items": { "type": "object" } },
+                    "segments": { "type": "array", "items": { "type": "object" } },
+                    "keep_outs": { "type": "array", "items": { "type": "object" } },
+                    "joints": { "type": "object" },
+                    "max_fill": { "type": "number" },
+                    "clearance": { "type": "number" },
+                    "sweep_steps": { "type": "integer" },
+                    "parts": { "type": "array", "items": { "type": "string" } },
+                    "out_dir": { "type": "string", "description": "Directory to write into (must be inside the server's roots)." },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input", "wires", "segments", "out_dir"]
+            }
+        },
+        {
             "name": "print_split",
             "description": "Split a part along a plane for printing in pieces. Half a is on the side the normal points to. keys: pin (a round pin on half a with a socket of radius + clearance in half b) and bolt (a hole through both halves). A key that is not inside the part, or a result that is not a closed solid, is refused. Writes half_a.stl and half_b.stl under out_dir.",
             "inputSchema": {
@@ -785,6 +807,23 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
     .map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_harness(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let out_dir = opt_str_arg(args, &["out_dir"])?.ok_or_else(|| "missing 'out_dir'".to_string())?;
+    sculta_core::fs_roots::check_inside_roots(opts.roots, out_dir, "output path")?;
+    let common = resolve_common(args, opts)?;
+    let mut spec = serde_json::Map::new();
+    for k in ["wires", "segments", "keep_outs", "joints", "max_fill", "clearance", "sweep_steps", "parts"] {
+        if let Some(v) = args.get(k) {
+            spec.insert(k.to_string(), v.clone());
+        }
+    }
+    let spec: crate::harness::HarnessSpec = serde_json::from_value(Value::Object(spec)).map_err(|e| format!("harness spec is invalid: {e}"))?;
+    let res = common.loaded_mm.route_harness(&spec)?;
+    let files = res.write_into(std::path::Path::new(out_dir))?;
+    serde_json::to_string_pretty(&json!({ "report": res.report, "out_dir": out_dir, "files": files }))
+        .map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_interface(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let out_dir = opt_str_arg(args, &["out_dir"])?.ok_or_else(|| "missing 'out_dir'".to_string())?;
     sculta_core::fs_roots::check_inside_roots(opts.roots, out_dir, "output path")?;
@@ -891,6 +930,7 @@ fn handle_tool_call(
         "print_split" => handle_print_split(args, opts),
         "print_layers" => handle_print_layers(args, opts),
         "print_interface" => handle_print_interface(args, opts),
+        "print_harness" => handle_print_harness(args, opts),
         "print_features" => handle_print_features(args, opts),
         "print_thickness" => handle_print_thickness(args, opts),
         "print_prep" => handle_print_prep(args, opts),

@@ -70,6 +70,7 @@ fn print_help() {
            sculta-print features <input|-> --spec <file.json> --out <file.stl> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print layers <input|-> --spec <file.json> --out-dir <dir> [--part <name>] [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print interface <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print harness <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print thickness <input|-> [--part <name>] [--cap <mm>] [--voxel <mm>] [--below <mm>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print robot <input|-> --joints <file.json> --out-dir <dir> [--format urdf|mjcf] [--name <id>] [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--effort <N*m>] [--velocity <rad/s>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
@@ -908,6 +909,47 @@ fn run_interface(args: &[String]) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::Ok)
 }
 
+fn run_harness(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut common = CommonFlags::default();
+    let (mut spec_path, mut out_dir): (Option<String>, Option<String>) = (None, None);
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        if parse_common_flag(flag, inline, args, &mut i, &mut common)? {
+            continue;
+        }
+        match flag {
+            "--spec" => spec_path = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            "--out-dir" => out_dir = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!("unknown flag '{raw}' for harness")));
+            }
+            _ => {
+                if common.input.is_some() {
+                    return Err(CliErr::usage(format!("unexpected positional argument '{raw}'")));
+                }
+                common.input = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+    let input_arg = common.input.as_deref().ok_or_else(|| CliErr::usage("missing <input> path (or '-' for stdin)"))?;
+    let sp = spec_path.ok_or_else(|| CliErr::usage("--spec <file.json> is required"))?;
+    let dir = out_dir.ok_or_else(|| CliErr::usage("--out-dir <dir> is required"))?;
+    let raw = std::fs::read_to_string(&sp).map_err(|e| CliErr::usage(format!("--spec: cannot read '{sp}': {e}")))?;
+    let spec: sculta_print::harness::HarnessSpec =
+        serde_json::from_str(&raw).map_err(|e| CliErr::usage(format!("--spec: '{sp}' is not a harness spec: {e}")))?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
+    let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
+    let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
+    let res = mm_input.route_harness(&spec).map_err(CliErr::usage)?;
+    let files = res.write_into(std::path::Path::new(&dir)).map_err(CliErr::usage)?;
+    let report = serde_json::json!({ "report": res.report, "files": files });
+    println!("{}", serde_json::to_string_pretty(&report).map_err(|e| CliErr::usage(format!("json serialization failed: {e}")))?);
+    Ok(ExitCode::Ok)
+}
+
 fn run_features(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let (mut spec_path, mut out_path, mut part): (Option<String>, Option<String>, Option<String>) = (None, None, None);
@@ -1371,6 +1413,7 @@ fn run() -> Result<ExitCode, CliErr> {
         "features" => run_features(&args[1..]),
         "layers" => run_layers(&args[1..]),
         "interface" => run_interface(&args[1..]),
+        "harness" => run_harness(&args[1..]),
         "thickness" => run_thickness(&args[1..]),
         "orient" => run_orient(&args[1..]),
         "export" => run_export(&args[1..]),

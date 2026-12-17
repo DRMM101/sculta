@@ -225,6 +225,35 @@ Different sizes and shapes of interface want different locks. All of these go in
 - A cell under four times `min_feature`, or a voxel coarser than a sixth of a cell, produces a warning.
 - Limits: the surface is taken as flat across a patch, so lay curved interfaces out as several patches; the weave's strength is not tested; the rigid network ends in islands near the tip where the weave thins out; with infill, the weave leaves small islands of soft entombed in the rigid network near the bone (supported on every side), so the soft part reports more separate pieces than the infill alone; a two-sided weave in one pass (soft fingers into the hard part) is not built. A conformal weave that follows a curved interface, and a mix-ratio map for printers that can blend per voxel, are not built.
 
+## Wire harness (`sculta-print harness`, MCP `print_harness`)
+
+Routes bundles of wires through channels in the parts. It extends tendon routing (`route`) with wire types, branches, a fill ratio, connector keep-outs and slack across a joint.
+
+```json
+{ "wires": [ { "name": "power", "diameter": 1.0, "min_bend_radius": 6 },
+             { "name": "signal", "diameter": 0.5, "min_bend_radius": 3 } ],
+  "segments": [
+    { "name": "trunk", "points": [[-55,7,0],[-20,7,0],[20,7,0],[55,7,0]],
+      "wires": [ { "wire": "power", "count": 2 }, { "wire": "signal", "count": 4 } ],
+      "joint": "elbow", "moves_part": "lower", "moving_from": 2 },
+    { "name": "spur", "join": { "parent": "trunk", "at": 0.3 }, "points": [[0,0,0],[-5,3,0],[8,12,0]],
+      "wires": [ { "wire": "signal", "count": 2 } ] } ],
+  "keep_outs": [ { "name": "plug", "centre": [-20, 2, 0], "radius": 2 } ],
+  "joints": { "joints": [ ... ] }, "max_fill": 0.4 }
+```
+
+```
+sculta-print harness arm.sculta --spec harness.json --out-dir out --unit mm
+```
+
+- **Channel size.** Left out, a segment's `radius` is sized so the wires fill `max_fill` (default 0.4) of the channel, plus `clearance` (default 0.3 mm). Given, a radius that puts the fill over `max_fill` is refused and the report names the radius that would work.
+- **Bend.** The stiffest wire in a segment sets its minimum bend radius. A path tighter than that is refused, naming the wires' limit.
+- **Branches.** A segment with `join` leaves its parent at `at` (0 to 1 along it). Its first point is replaced by the junction, and it starts with a short run back along the parent, so the turn off the trunk has to respect the bend radius. The report gives `branch_angle_deg`.
+- **Keep-outs.** A sphere around a connector body; a channel passing closer than its own radius plus the keep-out's is refused, unless the segment lists the keep-out in `ends`.
+- **Slack across a joint.** Give `joint`, `moves_part` and `moving_from` (waypoints from that index on move with the part), plus a `joints` tree. The joint is swept over its range and the path re-routed at every step: `extra_needed_mm` is how much longer the wire gets than at rest, `excess_to_absorb_mm` how much shorter, and `tightest_bend_mm` the tightest bend met in the sweep (a sweep that forces a bend tighter than the wires allow is refused). A wire running through the joint axis only gets shorter; one offset from it needs extra.
+- Writes each cut part as `<n>_<name>.stl`. A channel that misses a part leaves it alone; if no channel touches any part the call is refused.
+- Limits: channels are cut at the rest pose only (the moving part's channel does not widen for the swept path); strain-relief clamps and printed connector pockets are not built (use `pocket` for a connector body); wire stiffness and friction are not modelled.
+
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 
 ```

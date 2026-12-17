@@ -15,6 +15,7 @@ pub mod orient;
 pub mod profiles;
 pub mod robot_export;
 pub mod features;
+pub mod harness;
 pub mod interface;
 pub mod layers;
 pub mod route;

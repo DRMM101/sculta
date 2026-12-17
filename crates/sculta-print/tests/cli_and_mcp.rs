@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (13 tools)
+    // 3. tools/list (14 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -2210,6 +2210,93 @@ fn test_interface_blend_and_patterns_weave_the_materials_and_refuse_a_thin_soft_
     let tight = grid.replace("\"pitch\":6", "\"pitch\":3");
     let (r, _) = run(&format!(r#"{{"rigid":"frame","soft":"skin","patterns":[{tight}]}}"#), "e");
     assert!(!r.status.success());
+}
+
+#[test]
+fn test_harness_cli_and_mcp_route_branch_check_fill_and_report_slack_across_a_joint() {
+    let dir = TempDirGuard::new("harness");
+    let scene = dir.join("arm.sculta");
+    std::fs::write(&scene, "upper = box(60, 20, 20, at=(-30, 0, 0), z0=-10)\nlower = box(60, 20, 20, at=(30, 0, 0), z0=-10)").unwrap();
+    let spec = dir.join("spec.json");
+    let (p, sp) = (scene.to_str().unwrap(), spec.to_str().unwrap());
+    let wires = r#""wires":[{"name":"power","diameter":1.0,"min_bend_radius":6},{"name":"signal","diameter":0.5,"min_bend_radius":3}]"#;
+    let joints = r#""joints":{"joints":[{"name":"elbow","type":"revolute","parent":"upper","child":"lower","origin":[0,0,0],"axis":[0,0,1],"lower":-25,"upper":25}]}"#;
+    let bundle = r#""wires":[{"wire":"power","count":2},{"wire":"signal","count":4}]"#;
+    let trunk = format!(r#"{{"name":"trunk","points":[[-55,7,0],[-20,7,0],[20,7,0],[55,7,0]],{bundle},"joint":"elbow","moves_part":"lower","moving_from":2}}"#);
+    let run = |body: &str, out: &str| {
+        std::fs::write(&spec, body).unwrap();
+        let o = dir.join(out);
+        (run_cli(&["harness", p, "--spec", sp, "--out-dir", o.to_str().unwrap(), "--unit", "mm"], None), o)
+    };
+    let err = |r: &std::process::Output| String::from_utf8_lossy(&r.stderr).to_string();
+
+    // A trunk across the elbow, running 7 mm off the joint axis: the channel is sized for the fill ratio and the
+    // slack across the range is reported (a wire through the axis itself would only get shorter).
+    let (r, out) = run(&format!(r#"{{{wires},{joints},"segments":[{trunk}]}}"#), "a");
+    assert!(r.status.success(), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    let seg = &v["report"]["segments"][0];
+    let fill = seg["fill_pct"].as_f64().unwrap();
+    assert!(fill <= 40.0 + 1e-6 && fill > 25.0, "{v}");
+    let slack = &seg["slack"];
+    assert_eq!(slack["joint"], "elbow");
+    let (rest, max) = (slack["length_at_rest_mm"].as_f64().unwrap(), slack["length_max_mm"].as_f64().unwrap());
+    assert!((rest - seg["length_mm"].as_f64().unwrap()).abs() < 1e-6);
+    assert!((slack["extra_needed_mm"].as_f64().unwrap() - (max - rest).max(0.0)).abs() < 1e-9);
+    assert!(slack["extra_needed_mm"].as_f64().unwrap() > 0.1, "turning the elbow should need extra wire: {v}");
+    assert_eq!(v["report"]["parts"].as_array().unwrap().len(), 2);
+    assert!(std::fs::read_dir(&out).unwrap().count() == 2);
+
+    // Independent check on the slack: a straight two-point wire from a fixed end at (-30, 7) to a moving end at (30, 7)
+    // that turns about the origin has length |P(theta) - (-30, 7)|, worked out here by hand over -25..25 degrees.
+    let two = format!(r#"{{"name":"w","points":[[-30,7,0],[30,7,0]],{bundle},"joint":"elbow","moves_part":"lower","moving_from":1}}"#);
+    let (r, _) = run(&format!(r#"{{{wires},{joints},"sweep_steps":50,"segments":[{two}]}}"#), "a2");
+    assert!(r.status.success(), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    let len = |deg: f64| {
+        let t = deg.to_radians();
+        let (x, y) = (30.0 * t.cos() - 7.0 * t.sin(), 30.0 * t.sin() + 7.0 * t.cos());
+        ((x + 30.0).powi(2) + (y - 7.0).powi(2)).sqrt()
+    };
+    let want_max = (-25..=25).map(|d| len(d as f64)).fold(f64::MIN, f64::max);
+    let sl = &v["report"]["segments"][0]["slack"];
+    assert!((sl["length_at_rest_mm"].as_f64().unwrap() - 60.0).abs() < 0.05, "{v}");
+    assert!((sl["extra_needed_mm"].as_f64().unwrap() - (want_max - 60.0)).abs() < 0.1, "wanted {} got {v}", want_max - 60.0);
+
+    // A channel too small for its bundle is refused with the radius that would work.
+    let (r, _) = run(&format!(r#"{{{wires},"segments":[{{"name":"t","points":[[-55,0,0],[55,0,0]],{bundle},"radius":1.0}}]}}"#), "b");
+    assert!(!r.status.success());
+    assert!(err(&r).contains("fills") && err(&r).contains("at least"), "{}", err(&r));
+
+    // A branch that peels off gently is accepted and its angle reported; a sharp turn off the trunk is refused.
+    let straight = r#"{"name":"trunk","points":[[-55,0,0],[55,0,0]],"wires":[{"wire":"power","count":2},{"wire":"signal","count":4}]}"#;
+    let gentle = r#"{"name":"spur","join":{"parent":"trunk","at":0.3},"points":[[0,0,0],[-5,3,0],[8,12,0]],"wires":[{"wire":"signal","count":2}]}"#;
+    let (r, _) = run(&format!(r#"{{{wires},"segments":[{straight},{gentle}]}}"#), "c");
+    assert!(r.status.success(), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert!(v["report"]["segments"][1]["branch_angle_deg"].as_f64().unwrap() > 0.0, "{v}");
+    let sharp = r#"{"name":"spur","join":{"parent":"trunk","at":0.3},"points":[[0,0,0],[-22,3,0],[-22,9,0]],"wires":[{"wire":"power","count":1}]}"#;
+    let (r, _) = run(&format!(r#"{{{wires},"segments":[{straight},{sharp}]}}"#), "d");
+    assert!(!r.status.success());
+    assert!(err(&r).contains("tighter than the minimum"), "{}", err(&r));
+
+    // A connector body in the way is refused unless the segment ends there.
+    let ko = r#""keep_outs":[{"name":"plug","centre":[-20,2,0],"radius":2}]"#;
+    let (r, _) = run(&format!(r#"{{{wires},{ko},"segments":[{straight}]}}"#), "e");
+    assert!(!r.status.success());
+    assert!(err(&r).contains("keep-out 'plug'"), "{}", err(&r));
+    let ends = straight.replace(r#""wires":["#, r#""ends":["plug"],"wires":["#);
+    let (r, _) = run(&format!(r#"{{{wires},{ko},"segments":[{ends}]}}"#), "f");
+    assert!(r.status.success(), "{}", err(&r));
+
+    // MCP
+    let o = dir.join("m");
+    let args = json!({"input": p, "unit": "mm", "out_dir": o.to_str().unwrap(),
+        "wires": [{"name":"signal","diameter":0.5,"min_bend_radius":3}],
+        "segments": [{"name":"s","points":[[-55,0,0],[55,0,0]],"wires":[{"wire":"signal","count":3}]}]});
+    let m = run_mcp_calls(&[], &[("print_harness", args)]);
+    assert!(!m[0].0, "{}", m[0].1);
+    assert!(m[0].1.contains("fill_pct"));
 }
 
 #[test]
