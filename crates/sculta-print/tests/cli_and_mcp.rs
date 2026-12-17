@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (16 tools)
+    // 3. tools/list (17 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_assembly", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -2464,6 +2464,79 @@ fn test_plan_counts_swaps_and_purge_flags_voids_with_a_drain_site_and_thin_soft_
     let m = run_mcp_calls(&[], &[("print_plan", json!({"input": two.to_str().unwrap(), "unit": "mm", "layer_height": 0.2, "purge_mm3_per_swap": 300, "materials": [{"name":"PLA","parts":["rigid"]},{"name":"TPU","parts":["soft"],"soft":true}]}))]);
     assert!(!m[0].0, "{}", m[0].1);
     assert!(m[0].1.contains("swap_count"));
+}
+
+#[test]
+fn test_assembly_orders_a_buried_core_checks_screw_access_and_reports_a_sealed_case() {
+    let dir = TempDirGuard::new("assembly");
+    let spec = dir.join("spec.json");
+    let scene = |name: &str, body: &str| {
+        let f = dir.join(name);
+        std::fs::write(&f, body).unwrap();
+        f
+    };
+    let run = |f: &std::path::Path, body: &str| {
+        std::fs::write(&spec, body).unwrap();
+        run_cli(&["assembly", f.to_str().unwrap(), "--spec", spec.to_str().unwrap(), "--unit", "mm"], None)
+    };
+    let err = |r: &std::process::Output| String::from_utf8_lossy(&r.stderr).to_string();
+
+    // An open cup with a core in it and a lid on top: the core is buried until the lid is off.
+    let cup = "cup = box(40, 40, 30, at=(0, 0, 0), z0=0) | cut(box(30, 30, 30, at=(0, 0, 0), z0=0), at=(0, 0, 2))\n\
+               core = box(24, 24, 20, at=(0, 0, 0), z0=3)\n\
+               lid = box(40, 40, 4, at=(0, 0, 0), z0=30)";
+    let f = scene("cup.sculta", cup);
+    let start = std::time::Instant::now();
+    let r = run(&f, "{}");
+    assert!(start.elapsed().as_secs_f64() < 30.0, "assembly took {:?}", start.elapsed());
+    assert!(r.status.success(), "{}{}", err(&r), String::from_utf8_lossy(&r.stdout));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    let order: Vec<&str> = v["order"].as_array().unwrap().iter().map(|s| s["part"].as_str().unwrap()).collect();
+    assert_eq!(order, ["cup", "core", "lid"], "{v}");
+    // The lid goes on last, coming down; the core goes in from above.
+    assert_eq!(v["order"][2]["direction"], "-z");
+    assert_eq!(v["order"][1]["direction"], "-z");
+    let part = |n: &str| v["parts"].as_array().unwrap().iter().find(|p| p["name"] == n).unwrap();
+    assert!(part("core")["free_directions"].as_array().unwrap().is_empty(), "the core is buried: {v}");
+    assert!(part("lid")["free_directions"].as_array().unwrap().iter().any(|d| d == "+z"));
+
+    // Screw access depends on when it is driven: a driver from above reaches the core before the lid is on, not after.
+    let fasteners = r#""fasteners":[
+        {"name":"side","part":"cup","head":[20,0,15],"axis":[1,0,0],"tool_radius":3,"tool_length":10},
+        {"name":"into_wall","part":"cup","head":[20,0,15],"axis":[-1,0,0],"tool_radius":3,"tool_length":10},
+        {"name":"core_top_early","part":"core","head":[0,0,23],"axis":[0,0,1],"tool_radius":3,"tool_length":8},
+        {"name":"core_top_late","part":"lid","head":[0,0,23],"axis":[0,0,1],"tool_radius":3,"tool_length":8}]"#;
+    let r = run(&f, &format!("{{{fasteners}}}"));
+    assert_eq!(r.status.code(), Some(3), "a blocked fastener fails the check: {}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    let fa = |n: &str| v["fasteners"].as_array().unwrap().iter().find(|p| p["name"] == n).unwrap();
+    assert_eq!(fa("side")["accessible"], true, "{v}");
+    assert_eq!(fa("into_wall")["accessible"], false);
+    assert!(fa("into_wall")["blocked_by"].as_array().unwrap().iter().any(|p| p == "cup"));
+    assert_eq!(fa("core_top_early")["accessible"], true, "driven before the lid is on: {v}");
+    assert_eq!(fa("core_top_late")["accessible"], false);
+    assert!(fa("core_top_late")["blocked_by"].as_array().unwrap().iter().any(|p| p == "lid"));
+    assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("no tool access")));
+
+    // A sealed case with a core inside cannot be taken apart by straight slides: both are reported stuck.
+    let sealed = scene("sealed.sculta", "case = box(40, 40, 40, at=(0, 0, 0), z0=-20) | hollow(3)\ncore = box(20, 20, 20, at=(0, 0, 0), z0=-10)");
+    let r = run(&sealed, "{}");
+    assert_eq!(r.status.code(), Some(3), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    let stuck: Vec<&str> = v["stuck"].as_array().unwrap().iter().map(|s| s["part"].as_str().unwrap()).collect();
+    assert!(stuck.contains(&"core") && stuck.contains(&"case"), "{v}");
+    assert_eq!(v["stuck"].as_array().unwrap().iter().find(|s| s["part"] == "core").unwrap()["blocked_by"][0], "case");
+
+    // A single part, an unknown part and a bad direction are refused. MCP carries it.
+    let one = scene("one.sculta", "a = box(10, 10, 10)");
+    assert!(!run(&one, "{}").status.success());
+    assert!(!run(&f, r#"{"part_directions":{"ghost":[[0,0,1]]}}"#).status.success());
+    assert!(!run(&f, r#"{"directions":[[0,0,0]]}"#).status.success());
+    let m = run_mcp_calls(&[], &[("print_assembly", json!({"input": f.to_str().unwrap(), "unit": "mm"}))]);
+    assert!(!m[0].0, "{}", m[0].1);
+    assert!(m[0].1.contains("free_directions"));
 }
 
 #[test]

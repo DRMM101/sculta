@@ -4,6 +4,7 @@
 // The MCP tool-schema `json!` literal in mcp.rs is large enough to need a deeper macro limit.
 #![recursion_limit = "256"]
 
+pub mod assembly;
 pub mod bvh;
 pub mod dfm;
 pub mod export_3mf;

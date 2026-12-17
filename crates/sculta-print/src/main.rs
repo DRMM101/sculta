@@ -72,6 +72,7 @@ fn print_help() {
            sculta-print interface <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print harness <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print plan <input|-> --spec <file.json> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print assembly <input|-> [--spec <file.json>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print stiffness --spec <file.json>\n\
            sculta-print thickness <input|-> [--part <name>] [--cap <mm>] [--voxel <mm>] [--below <mm>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print robot <input|-> --joints <file.json> --out-dir <dir> [--format urdf|mjcf] [--name <id>] [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--inserts <file.json>] [--effort <N*m>] [--velocity <rad/s>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
@@ -921,6 +922,46 @@ fn run_interface(args: &[String]) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::Ok)
 }
 
+fn run_assembly(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut common = CommonFlags::default();
+    let mut spec_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        if parse_common_flag(flag, inline, args, &mut i, &mut common)? {
+            continue;
+        }
+        match flag {
+            "--spec" => spec_path = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!("unknown flag '{raw}' for assembly")));
+            }
+            _ => {
+                if common.input.is_some() {
+                    return Err(CliErr::usage(format!("unexpected positional argument '{raw}'")));
+                }
+                common.input = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+    let input_arg = common.input.as_deref().ok_or_else(|| CliErr::usage("missing <input> path (or '-' for stdin)"))?;
+    let raw = match &spec_path {
+        Some(sp) => std::fs::read_to_string(sp).map_err(|e| CliErr::usage(format!("--spec: cannot read '{sp}': {e}")))?,
+        None => "{}".to_string(),
+    };
+    let spec: sculta_print::assembly::AssemblySpec =
+        serde_json::from_str(&raw).map_err(|e| CliErr::usage(format!("--spec is not an assembly spec: {e}")))?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
+    let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
+    let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
+    let rep = mm_input.assembly_plan(&spec).map_err(CliErr::usage)?;
+    println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| CliErr::usage(format!("json serialization failed: {e}")))?);
+    // A scene that cannot be taken apart, or a fastener the driver cannot reach, is a failed check.
+    Ok(if rep.ok && rep.fasteners.iter().all(|f| f.accessible) { ExitCode::Ok } else { ExitCode::DfmFail })
+}
+
 fn run_plan(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut spec_path: Option<String> = None;
@@ -1486,6 +1527,7 @@ fn run() -> Result<ExitCode, CliErr> {
         "harness" => run_harness(&args[1..]),
         "stiffness" => run_stiffness(&args[1..]),
         "plan" => run_plan(&args[1..]),
+        "assembly" => run_assembly(&args[1..]),
         "thickness" => run_thickness(&args[1..]),
         "orient" => run_orient(&args[1..]),
         "export" => run_export(&args[1..]),

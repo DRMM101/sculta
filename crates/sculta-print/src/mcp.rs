@@ -267,6 +267,24 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_assembly",
+            "description": "Find an assembly order for a scene of parts in their final positions, and check screw access. Each part is slid straight out along a few directions (the six axes, plus directions you give for all parts or for one part, such as its pocket's insertion direction); parts are taken out one at a time from a free direction and the reversed list is the assembly order, fitted from above first where several orders work, and parts that hang off another in the joint tree after it. Reports the order with each part's move-in direction, which directions each part can leave in with everything in place (none = buried), and parts that lock each other in with the fewest parts blocking each. fasteners: [{name, part (driven once this part is in), head [x,y,z], axis (out toward the driver), tool_radius, tool_length, screw_part?}] are checked for a clear driver path against the parts in at that step. Parts that overlap in place are treated as a fit, not a block.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "directions": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                    "part_directions": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } } },
+                    "fasteners": { "type": "array", "items": { "type": "object" } },
+                    "joints": { "type": "object" },
+                    "min_step_mm": { "type": "number" },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input"]
+            }
+        },
+        {
             "name": "print_split",
             "description": "Split a part along a plane for printing in pieces. Half a is on the side the normal points to. keys: pin (a round pin on half a with a socket of radius + clearance in half b) and bolt (a hole through both halves). A key that is not inside the part, or a result that is not a closed solid, is refused. Writes half_a.stl and half_b.stl under out_dir.",
             "inputSchema": {
@@ -850,6 +868,19 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
     .map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let common = resolve_common(args, opts)?;
+    let mut spec = serde_json::Map::new();
+    for k in ["directions", "part_directions", "fasteners", "joints", "min_step_mm"] {
+        if let Some(v) = args.get(k) {
+            spec.insert(k.to_string(), v.clone());
+        }
+    }
+    let spec: crate::assembly::AssemblySpec = serde_json::from_value(Value::Object(spec)).map_err(|e| format!("assembly spec is invalid: {e}"))?;
+    let rep = common.loaded_mm.assembly_plan(&spec)?;
+    serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_plan(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
@@ -1001,6 +1032,7 @@ fn handle_tool_call(
         "print_harness" => handle_print_harness(args, opts),
         "print_stiffness" => handle_print_stiffness(args),
         "print_plan" => handle_print_plan(args, opts),
+        "print_assembly" => handle_print_assembly(args, opts),
         "print_features" => handle_print_features(args, opts),
         "print_thickness" => handle_print_thickness(args, opts),
         "print_prep" => handle_print_prep(args, opts),

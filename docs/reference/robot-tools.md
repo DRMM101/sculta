@@ -304,6 +304,27 @@ sculta-print plan scene.sculta --spec plan.json --printer <id> --unit mm
 - **Pauses** from the spec are carried into the report with their height; set them from the pocket's `insertion.pause_after_layer`.
 - Limits: layer contents come from face heights, not slicing, so a layer is marked if any face of a part touches it; the plan does not model purge towers, print time apart from swaps, or the purge saved by a tool-changer; a void partly filled by a smaller part counts as filled.
 
+## Assembly order and access (`sculta-print assembly`, MCP `print_assembly`)
+
+For a scene of parts in their final positions: a valid order to put them together in, which parts are buried, and whether a driver can reach each screw.
+
+```json
+{ "part_directions": { "battery": [[0, 0, -1]] },
+  "fasteners": [ { "name": "lid_screw", "part": "lid", "head": [0, 0, 34], "axis": [0, 0, 1],
+                   "tool_radius": 3, "tool_length": 10, "screw_part": "lid_screw_part" } ],
+  "joints": { "joints": [ ... ] } }
+```
+
+```
+sculta-print assembly scene.sculta --spec assembly.json --unit mm      # the spec is optional
+```
+
+- **Order.** Every part is slid straight out along each of the six axes (plus `directions` for all parts and `part_directions` for one, such as a pocket's insertion direction). Parts are taken out one at a time from a free direction, preferring from above, then sideways, then below, and a part that hangs off another in the joint tree is taken out first, so it is fitted after. The reversed list is the assembly order, each step with the direction the part moves in.
+- **Buried parts.** `parts[].free_directions` lists the ways each part can leave with everything in place. An empty list means it is buried: the order shows what has to come off first. A set of parts that cannot be taken apart by straight slides (a sealed case with a core) is reported under `stuck`, each with the fewest parts blocking it, and `ok` is false.
+- **Fasteners.** A cylinder of `tool_radius` and `tool_length` along `axis` from the screw head is tested against the parts already in when the screw is driven (up to and including `part`), so a screw reachable early can be blocked later. The result names the blocking parts. `screw_part` excludes the screw itself.
+- Exit code 3 when `ok` is false or any fastener is blocked; the report is still printed.
+- Limits: parts move by a straight slide along fixed directions only, so assemblies that need a turn, a snap or two parts moving together are reported stuck; the slide is checked in steps no smaller than `min_step_mm` (default a few hundredths of the scene size), so a wall thinner than that could be skipped; parts overlapping in place are treated as a press fit, not a block; touching parts that slide along each other cost many steps on large meshes.
+
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 
 ```

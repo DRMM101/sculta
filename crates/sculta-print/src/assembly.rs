@@ -1,0 +1,345 @@
+// Copyright © 2026 D.R.M Manthorpe. All rights reserved.
+// Proprietary and confidential. Unauthorised copying, modification,
+// or distribution is strictly prohibited.
+//
+// Assembly order and access for a scene of parts in their final positions. Each part is taken out by sliding it
+// straight along one of a few directions; parts are removed one at a time from a free direction, and the order
+// reversed is the order to assemble in. Fasteners are checked for a clear path for the tool.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use sculta_core::kinematics::KinematicTree;
+use sculta_core::math::Vec3;
+use sculta_core::mesh::PolyMesh;
+use sculta_core::spatial::{clearance_prepared, PreparedMesh};
+
+/// Most distance checks along one slide before the path is called blocked.
+const MAX_STEPS: usize = 6_000;
+/// Sides of the round tool path.
+const TOOL_SIDES: usize = 16;
+
+fn default_step() -> f64 {
+    0.0
+}
+
+/// A screw or bolt, with the path its driver needs.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fastener {
+    pub name: String,
+    /// The part it holds on; it is driven once this part is in.
+    pub part: String,
+    /// The top of the screw head, mm.
+    pub head: [f64; 3],
+    /// From the head out toward where the driver comes from.
+    pub axis: [f64; 3],
+    pub tool_radius: f64,
+    pub tool_length: f64,
+    /// The screw itself if it is a part of the scene (it does not block its own driver).
+    #[serde(default)]
+    pub screw_part: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssemblySpec {
+    /// Directions to try for every part besides the six axes.
+    #[serde(default)]
+    pub directions: Vec<[f64; 3]>,
+    /// Extra directions for one part, such as the insertion direction of its pocket.
+    #[serde(default)]
+    pub part_directions: BTreeMap<String, Vec<[f64; 3]>>,
+    #[serde(default)]
+    pub fasteners: Vec<Fastener>,
+    /// With a joint tree, a part is fitted after the part it hangs off.
+    #[serde(default)]
+    pub joints: Option<KinematicTree>,
+    /// Smallest step along a slide, mm; thinner walls than this can be skipped over. 0 picks one from the scene size.
+    #[serde(default = "default_step")]
+    pub min_step_mm: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssemblyStep {
+    pub step: usize,
+    pub part: String,
+    /// Direction the part moves in to go into place, unit vector.
+    pub move_in: [f64; 3],
+    pub direction: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PartAccess {
+    pub name: String,
+    /// Directions it can leave in with every other part in place.
+    pub free_directions: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Stuck {
+    pub part: String,
+    /// The fewest parts that block it in its best direction; take these out first.
+    pub blocked_by: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FastenerAccess {
+    pub name: String,
+    pub part: String,
+    /// The step the screw is driven at (after the part is in).
+    pub driven_at_step: Option<usize>,
+    pub accessible: bool,
+    pub blocked_by: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssemblyReport {
+    /// True when every part has a place in the order.
+    pub ok: bool,
+    pub order: Vec<AssemblyStep>,
+    pub parts: Vec<PartAccess>,
+    /// Parts left when no part could be taken out: they lock each other in.
+    pub stuck: Vec<Stuck>,
+    pub fasteners: Vec<FastenerAccess>,
+    pub warnings: Vec<String>,
+}
+
+fn dir_name(d: Vec3) -> Option<&'static str> {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    match (d.x, d.y, d.z) {
+        (x, y, z) if near(x, 1.0) && near(y, 0.0) && near(z, 0.0) => Some("+x"),
+        (x, y, z) if near(x, -1.0) && near(y, 0.0) && near(z, 0.0) => Some("-x"),
+        (x, y, z) if near(x, 0.0) && near(y, 1.0) && near(z, 0.0) => Some("+y"),
+        (x, y, z) if near(x, 0.0) && near(y, -1.0) && near(z, 0.0) => Some("-y"),
+        (x, y, z) if near(x, 0.0) && near(y, 0.0) && near(z, 1.0) => Some("+z"),
+        (x, y, z) if near(x, 0.0) && near(y, 0.0) && near(z, -1.0) => Some("-z"),
+        _ => None,
+    }
+}
+
+/// A round prism of `radius` along `axis` from `from`, `len` long.
+fn tool_mesh(from: Vec3, axis: Vec3, radius: f64, len: f64) -> PolyMesh {
+    let w = axis.normalized();
+    let helper = if w.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let u = w.cross(helper).normalized();
+    let v = w.cross(u);
+    let mut m = PolyMesh::new();
+    let ring = |m: &mut PolyMesh, z: f64| -> Vec<usize> {
+        (0..TOOL_SIDES)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / TOOL_SIDES as f64;
+                m.add_vert(from + u * (radius * a.cos()) + v * (radius * a.sin()) + w * z)
+            })
+            .collect()
+    };
+    let (lo, hi) = (ring(&mut m, 0.0), ring(&mut m, len));
+    for i in 0..TOOL_SIDES {
+        let j = (i + 1) % TOOL_SIDES;
+        m.add_face(vec![lo[i], lo[j], hi[j], hi[i]], 1, Some("side"));
+    }
+    m.add_face(lo.iter().rev().copied().collect::<Vec<usize>>(), 1, Some("cap_lo"));
+    m.add_face(hi, 1, Some("cap_hi"));
+    m.ensure_outward_winding();
+    m
+}
+
+/// Whether `p` can slide `dir` for `reach` mm without hitting `other`. Conservative advancement: the distance between
+/// the two is how far it can safely move, but never less than `min_step`.
+fn slides_clear(p: &PolyMesh, other: &PolyMesh, other_prep: &PreparedMesh, dir: Vec3, reach: f64, min_step: f64) -> bool {
+    // The part's swept box must reach the other's box at all.
+    let (a, b) = (p.aabb(), other.aabb());
+    let (mut lo, mut hi) = (a.min, a.max);
+    let end = dir * reach;
+    for c in [lo + end, hi + end] {
+        lo = Vec3::new(lo.x.min(c.x), lo.y.min(c.y), lo.z.min(c.z));
+        hi = Vec3::new(hi.x.max(c.x), hi.y.max(c.y), hi.z.max(c.z));
+    }
+    if hi.x < b.min.x || b.max.x < lo.x || hi.y < b.min.y || b.max.y < lo.y || hi.z < b.min.z || b.max.z < lo.z {
+        return true;
+    }
+    let mut moving = p.clone();
+    let mut t = 0.0;
+    for _ in 0..MAX_STEPS {
+        let r = clearance_prepared(&moving, None, other, Some(other_prep));
+        if r.intersecting && t > 0.0 {
+            return false;
+        }
+        // Interference at the start is the design's own (a press fit); it is not a slide that gets blocked.
+        let d = if r.intersecting { 0.0 } else { r.min_distance };
+        let step = (0.9 * d).max(min_step);
+        t += step;
+        if t >= reach {
+            // Last look at the end of the slide.
+            let mut end_pose = p.clone();
+            end_pose.translate(dir * reach);
+            return !clearance_prepared(&end_pose, None, other, Some(other_prep)).intersecting;
+        }
+        moving.translate(dir * step);
+    }
+    false
+}
+
+impl crate::LoadedInput {
+    /// Finds an assembly order for the scene (mm input) and checks fastener access.
+    pub fn assembly_plan(&self, spec: &AssemblySpec) -> Result<AssemblyReport, String> {
+        let names = crate::harness::part_names(self);
+        if names.len() < 2 {
+            return Err("assembly: needs a scene of at least two parts".into());
+        }
+        let name_set: BTreeSet<String> = names.iter().cloned().collect();
+        for k in spec.part_directions.keys() {
+            if !name_set.contains(k) {
+                return Err(format!("assembly: part_directions names '{k}', which is not a part"));
+            }
+        }
+        let meshes: Vec<PolyMesh> = names.iter().map(|n| self.pick_part(Some(n))).collect::<Result<_, _>>()?;
+        let preps: Vec<PreparedMesh> = meshes.iter().map(PreparedMesh::new).collect();
+        let idx: BTreeMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        let mut warnings = Vec::new();
+
+        // Scene size sets how far a part has to slide to be clear, and the smallest step.
+        let (mut lo, mut hi) = (Vec3::splat(f64::INFINITY), Vec3::splat(f64::NEG_INFINITY));
+        for m in &meshes {
+            let b = m.aabb();
+            lo = Vec3::new(lo.x.min(b.min.x), lo.y.min(b.min.y), lo.z.min(b.min.z));
+            hi = Vec3::new(hi.x.max(b.max.x), hi.y.max(b.max.y), hi.z.max(b.max.z));
+        }
+        let reach = (hi - lo).len() * 1.05;
+        let min_step = if spec.min_step_mm > 0.0 { spec.min_step_mm } else { (reach / 4000.0).max(0.05) };
+        if !(reach.is_finite() && reach > 0.0 && min_step.is_finite()) {
+            return Err("assembly: the scene has no size".into());
+        }
+
+        // Directions: six axes, shared extras, then each part's own.
+        let unit = |v: [f64; 3]| -> Result<Vec3, String> {
+            let d = Vec3::new(v[0], v[1], v[2]);
+            if v.iter().any(|c| !c.is_finite()) || d.len() < 1e-9 {
+                return Err("assembly: a direction must be finite and non-zero".into());
+            }
+            Ok(d.normalized())
+        };
+        // Down from above first, then sideways, then up from below: the order parts are taken out in when several would do.
+        let mut shared: Vec<Vec3> = vec![Vec3::Z, Vec3::X, Vec3::X * -1.0, Vec3::Y, Vec3::Y * -1.0, Vec3::Z * -1.0];
+        for d in &spec.directions {
+            shared.push(unit(*d)?);
+        }
+        let dirs_of = |pi: usize| -> Result<Vec<Vec3>, String> {
+            let mut v = shared.clone();
+            if let Some(extra) = spec.part_directions.get(&names[pi]) {
+                for d in extra {
+                    v.push(unit(*d)?);
+                }
+            }
+            Ok(v)
+        };
+        let dir_label = |d: Vec3| dir_name(d).map_or_else(|| format!("({:.2}, {:.2}, {:.2})", d.x, d.y, d.z), str::to_string);
+
+        // Which parts block each part's slide, for every direction, with all parts in place.
+        let mut blockers: Vec<Vec<(Vec3, BTreeSet<usize>)>> = Vec::new();
+        for (pi, p) in meshes.iter().enumerate() {
+            let mut per_dir = Vec::new();
+            for d in dirs_of(pi)? {
+                let mut set = BTreeSet::new();
+                for (qi, q) in meshes.iter().enumerate() {
+                    if qi != pi && !slides_clear(p, q, &preps[qi], d, reach, min_step) {
+                        set.insert(qi);
+                    }
+                }
+                per_dir.push((d, set));
+            }
+            blockers.push(per_dir);
+        }
+        let parts: Vec<PartAccess> = blockers
+            .iter()
+            .enumerate()
+            .map(|(pi, per)| PartAccess { name: names[pi].clone(), free_directions: per.iter().filter(|(_, s)| s.is_empty()).map(|(d, _)| dir_label(*d)).collect() })
+            .collect();
+
+        // Depth in the joint tree: a part hanging off another is fitted after it, so it is taken out first.
+        let mut depth = vec![0usize; names.len()];
+        if let Some(tree) = &spec.joints {
+            for _ in 0..names.len() {
+                for j in &tree.joints {
+                    if let (Some(&c), Some(&p)) = (idx.get(j.child.as_str()), idx.get(j.parent.as_str())) {
+                        depth[c] = depth[c].max(depth[p] + 1);
+                    }
+                }
+            }
+        }
+
+        // Take parts out one at a time from a free direction; reversed, that is the assembly order.
+        let mut remaining: BTreeSet<usize> = (0..names.len()).collect();
+        let mut removed: Vec<(usize, Vec3)> = Vec::new();
+        while !remaining.is_empty() {
+            // Among the parts that can leave now: hanging-off parts first, then the one whose first free way out is
+            // the earliest in the direction list (from above), then by name so the answer is the same every run.
+            let pick = remaining
+                .iter()
+                .filter_map(|&pi| blockers[pi].iter().enumerate().find(|(_, (_, s))| s.is_disjoint(&remaining)).map(|(di, (d, _))| (pi, *d, di)))
+                .min_by(|a, b| depth[b.0].cmp(&depth[a.0]).then(a.2.cmp(&b.2)).then(names[a.0].cmp(&names[b.0])))
+                .map(|(pi, d, _)| (pi, d));
+            match pick {
+                Some((pi, d)) => {
+                    remaining.remove(&pi);
+                    removed.push((pi, d));
+                }
+                None => break,
+            }
+        }
+        let order: Vec<AssemblyStep> = removed
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(k, (pi, d))| {
+                let m = *d * -1.0;
+                AssemblyStep { step: k + 1, part: names[*pi].clone(), move_in: [m.x, m.y, m.z], direction: dir_label(m) }
+            })
+            .collect();
+        let stuck: Vec<Stuck> = remaining
+            .iter()
+            .map(|&pi| {
+                let best = blockers[pi].iter().map(|(_, s)| s.intersection(&remaining).copied().collect::<Vec<_>>()).min_by_key(Vec::len).unwrap_or_default();
+                Stuck { part: names[pi].clone(), blocked_by: best.into_iter().map(|q| names[q].clone()).collect() }
+            })
+            .collect();
+        if !stuck.is_empty() {
+            warnings.push(format!("{} part(s) lock each other in and cannot be taken apart by straight slides: {}", stuck.len(), stuck.iter().map(|s| s.part.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+
+        // Fasteners: the driver's path against the parts already in when the screw is turned.
+        let mut fasteners = Vec::new();
+        for f in &spec.fasteners {
+            if !idx.contains_key(f.part.as_str()) {
+                return Err(format!("assembly: fastener '{}' names part '{}', which is not a part", f.name, f.part));
+            }
+            if let Some(sp) = &f.screw_part {
+                if !idx.contains_key(sp.as_str()) {
+                    return Err(format!("assembly: fastener '{}' names screw_part '{sp}', which is not a part", f.name));
+                }
+            }
+            let axis = unit(f.axis)?;
+            if !(f.tool_radius.is_finite() && f.tool_radius > 0.0 && f.tool_length.is_finite() && f.tool_length > 0.0) {
+                return Err(format!("assembly: fastener '{}': tool_radius and tool_length must be above zero", f.name));
+            }
+            let at = order.iter().find(|s| s.part == f.part).map(|s| s.step);
+            // Parts in when it is driven: those up to and including its own part (all of them if it is not in the order).
+            let present: Vec<usize> = (0..names.len())
+                .filter(|&q| order.iter().find(|s| s.part == names[q]).is_none_or(|s| at.is_none_or(|a| s.step <= a)))
+                .filter(|&q| f.screw_part.as_deref() != Some(names[q].as_str()))
+                .collect();
+            let head = Vec3::new(f.head[0], f.head[1], f.head[2]);
+            let tool = tool_mesh(head + axis * 0.05, axis, f.tool_radius, f.tool_length);
+            let blocked_by: Vec<String> = present
+                .iter()
+                .filter(|&&q| clearance_prepared(&tool, None, &meshes[q], Some(&preps[q])).intersecting)
+                .map(|&q| names[q].clone())
+                .collect();
+            fasteners.push(FastenerAccess { name: f.name.clone(), part: f.part.clone(), driven_at_step: at, accessible: blocked_by.is_empty(), blocked_by });
+        }
+        for f in fasteners.iter().filter(|f| !f.accessible) {
+            warnings.push(format!("fastener '{}' has no tool access: the driver path is blocked by {}", f.name, f.blocked_by.join(", ")));
+        }
+        Ok(AssemblyReport { ok: stuck.is_empty(), order, parts, stuck, fasteners, warnings })
+    }
+}
