@@ -1369,6 +1369,9 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
     if !([cell, depth, back, hx, hy].iter().all(|v| v.is_finite() && *v > 0.0)) {
         return Err("blend: cell, depth, back_depth and the patch size must be > 0".into());
     }
+    if !voxel.is_finite() || voxel < 0.0 {
+        return Err("blend: voxel must be zero (automatic) or a positive size".into());
+    }
     if depth < cell || back < cell {
         return Err("blend: the weave must be at least one cell deep on each side".into());
     }
@@ -1376,7 +1379,7 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
         return Err("blend: the patch must be at least one cell across".into());
     }
     // A curved surface can sit above or below the plane across the footprint, so the box gets that much slack.
-    let slack = if follow.is_some() { depth.max(back) } else { 0.0 };
+    let slack = if follow.is_some() { 0.5 * depth.max(back) } else { 0.0 };
     let mut bb = Aabb::empty();
     for &x in &[-hx, hx] {
         for &y in &[-hy, hy] {
@@ -1393,6 +1396,13 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
         Some(m) => Some(mesh_field(&grid, m, depth.max(back) + 3.0 * h).map_err(|e| format!("blend: {e}"))?.f),
         None => None,
     };
+    // The gyroid needs about four samples across a cell to come out as a smooth surface.
+    if grid.h > cell / 4.0 {
+        return Err(format!("blend: the voxel ({:.2} mm) is too coarse for a {cell} mm cell; use a smaller voxel or a bigger cell", grid.h));
+    }
+    if let Some(f) = &sdf {
+        probe_rigid_depth(f, &grid, (origin, fu, fv, fn_), shape, (hx, hy), (depth, back, slack))?;
+    }
     let mut fr = vec![0f32; nx * ny * nz];
     let mut fs = vec![0f32; nx * ny * nz];
     let two_pi = std::f64::consts::TAU;
@@ -1400,6 +1410,16 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
         let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
         let q = grid.point(x, y, z) - origin;
         let (lx, ly, plane_z) = (q.dot(fu), q.dot(fv), q.dot(fn_));
+        let foot = match shape {
+            PatchShape::Rect { .. } => (lx.abs() - hx).max(ly.abs() - hy),
+            PatchShape::Round { radius } => lx.hypot(ly) - radius,
+        };
+        // Outside the footprint both fields are just `foot` (positive): skip the gyroid and the distance lookup.
+        if foot > 0.0 {
+            fr[i] = foot as f32;
+            fs[i] = foot as f32;
+            continue;
+        }
         // Depth into the soft side: from the plane, or from the rigid surface when following it.
         // Nodes that sit on the surface (a flat face on the grid) are snapped to exactly zero, as the flat path has them:
         // float noise of either sign there would leave the two nets with a ragged, non-manifold meeting plane.
@@ -1415,10 +1435,6 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
                 d
             }
         });
-        let foot = match shape {
-            PatchShape::Rect { .. } => (lx.abs() - hx).max(ly.abs() - hy),
-            PatchShape::Round { radius } => lx.hypot(ly) - radius,
-        };
         let pw = phase.map_or(Vec3::new(lx, ly, plane_z), |o| grid.point(x, y, z) - o);
         let (a, b, c) = (two_pi * pw.x / cell, two_pi * pw.y / cell, two_pi * pw.z / cell);
         let g = a.sin() * b.cos() + b.sin() * c.cos() + c.sin() * a.cos();
@@ -1429,6 +1445,7 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
         fr[i] = foot.max(-lz).max(lz - depth).max(lattice) as f32;
         fs[i] = foot.max(lz).max(-back - lz).max(-lattice) as f32;
     }
+    drop(sdf);
     let net = |f: &[f32], name: &str| -> Result<PolyMesh, String> {
         let m = extract(f, &grid, op_id, name, None, false).map_err(|e| format!("blend: {e}"))?;
         if !crate::invariants::MeshInvariants::compute(&m).is_valid_solid() {
@@ -1437,6 +1454,55 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
         Ok(m)
     };
     Ok((net(&fr, "blend")?, net(&fs, "blend")?, grid.h))
+}
+
+/// Checks, along the normal at a lattice of points across the footprint, that the rigid solid really is there to take
+/// the soft network: its surface is found within the sampled box and it stays solid for twice `back` mm below that. The
+/// nearest-face distance used to depth the weave would read a thin plate's far face as "depth zero", so a rigid part
+/// thinner than `back_depth` (or with no surface under the patch) is refused here instead.
+fn probe_rigid_depth(
+    sdf: &[f32],
+    grid: &Grid,
+    (origin, fu, fv, fn_): (Vec3, Vec3, Vec3, Vec3),
+    shape: PatchShape,
+    (hx, hy): (f64, f64),
+    (depth, back, slack): (f64, f64, f64),
+) -> Result<(), String> {
+    const N: usize = 7;
+    let step = grid.h * 0.5;
+    for i in 0..N {
+        for j in 0..N {
+            let (lx, ly) = (hx * (2.0 * i as f64 / (N - 1) as f64 - 1.0) * 0.9, hy * (2.0 * j as f64 / (N - 1) as f64 - 1.0) * 0.9);
+            if let PatchShape::Round { radius } = shape {
+                if lx.hypot(ly) > radius * 0.9 {
+                    continue;
+                }
+            }
+            let at = |z: f64| origin + fu * lx + fv * ly + fn_ * z;
+            // Walk down from the top of the box to the first point inside the rigid solid.
+            let top = depth + slack;
+            let mut z = top;
+            while z > -(back + slack) && sample_field(sdf, grid, at(z)) > 0.0 {
+                z -= step;
+            }
+            if z <= -(back + slack) {
+                return Err("blend: the rigid solid has no surface under the patch within reach of the weave".into());
+            }
+            if z >= depth {
+                return Err("blend: the rigid surface is more than `depth` away from the site over part of the patch".into());
+            }
+            // Then it has to stay inside for twice `back`: the distance to the nearest face stands in for depth, and it
+            // only equals it while no other face of the rigid solid is nearer than the weave's deepest reach.
+            let mut t = 0.0;
+            while t < 2.0 * back {
+                t += step;
+                if sample_field(sdf, grid, at(z - t)) > 0.0 {
+                    return Err("blend: with follow_surface the rigid solid must be at least twice `back_depth` thick under the whole patch".into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

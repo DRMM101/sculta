@@ -226,8 +226,10 @@ fn add_two_sided(
     let rigid_cut = boolean_op(rigid, &soft_net, BoolOp::Difference, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
     let carved = vol(rigid) - vol(&rigid_cut);
     // A weave that follows a curved surface is cut at the iso-surface of a sampled field, which sits a fraction of a
-    // voxel off the mesh facets, so it gets a looser (still tight, 1%) match than a flat one.
-    let tol = |v: f64| 0.5 + if blend.follow_surface { 1e-2 } else { 1e-5 } * v;
+    // voxel off the mesh facets: allow a sliver that thick over the footprint (6x what the tests see) and no more, so
+    // a soft side that is a tenth too shallow still fails.
+    let sliver = if blend.follow_surface { 0.02 * voxel * footprint } else { 0.0 };
+    let tol = |v: f64| 0.5 + 1e-5 * v + sliver;
     if (taken - v_rigid_net).abs() > tol(footprint * depth) || (carved - v_soft_net).abs() > tol(footprint * back) {
         return Err("blend: the weave zone is not all inside the two solids (the soft side must be at least `depth` deep and the rigid side at least `back_depth` deep, over the whole patch)".into());
     }
@@ -241,7 +243,7 @@ fn add_two_sided(
     // The two parts only trade material, so the total cannot change.
     let before = vol(rigid) + vol(soft);
     let after = vol(&new_rigid) + vol(&new_soft);
-    if (after - before).abs() > 1.0 + if blend.follow_surface { 1e-3 } else { 1e-5 } * before {
+    if (after - before).abs() > 1.0 + 1e-5 * before + 2.0 * sliver {
         return Err(format!("blend: the weave changed the total volume ({before:.1} to {after:.1} mm3); try another voxel size or cell"));
     }
     let slab = footprint * depth;
@@ -527,6 +529,57 @@ mod tests {
         assert!(s2.aabb().min.z < 17.0 && r2.aabb().max.z > 22.0);
         // Following needs two_sided.
         assert!(add_blend(&rigid, &soft, &Blend { two_sided: false, ..mk(true) }, 3).is_err());
+    }
+
+    #[test]
+    fn following_a_surface_refuses_thin_rigid_shallow_soft_and_bad_voxels_and_handles_round_tilted_patches() {
+        let sphere = crate::primitives::make_sphere(20.0, 48, 24, 1);
+        let mut slab = make_box(40.0, 40.0, 20.0, 2);
+        slab.translate(Vec3::new(0.0, 0.0, 20.0));
+        let soft = boolean_op(&slab, &sphere, BoolOp::Difference, Some("t"), 9).unwrap();
+        let site = Site { point: [0.0, 0.0, 20.0], normal: [0.0, 0.0, 1.0] };
+        let mk = |shape: BlendShape, depth: f64, back: f64, voxel: f64| Blend {
+            at: site,
+            shape,
+            size: Some([14.0, 14.0]),
+            radius: Some(7.0),
+            cell: 6.0,
+            depth: Some(depth),
+            depth_ratio: None,
+            voxel,
+            infill: None,
+            two_sided: true,
+            back_depth: Some(back),
+            follow_surface: true,
+        };
+        // Round patch, and a rigid reach (4) different from the soft one (6).
+        let (r2, s2, rep) = add_blend(&sphere, &soft, &mk(BlendShape::Round, 6.0, 6.0, 0.6), 3).unwrap();
+        assert!(MeshInvariants::compute(&r2).is_valid_solid() && MeshInvariants::compute(&s2).is_valid_solid());
+        assert!(rep.volume_mm3 > 0.0);
+        // Soft side only 3 mm deep at the pole where 6 are asked for (cap at z = 23): refused.
+        let mut shallow_slab = make_box(40.0, 40.0, 23.0, 2);
+        shallow_slab.translate(Vec3::new(0.0, 0.0, 11.5));
+        let shallow = boolean_op(&shallow_slab, &sphere, BoolOp::Difference, Some("t"), 9).unwrap();
+        assert!(add_blend(&sphere, &shallow, &mk(BlendShape::Rect, 6.0, 6.0, 0.6), 3).is_err());
+        // A rigid plate under 2x the back reach (7 mm vs 12) is refused; with follow the far face must not read as depth.
+        let mut plate = make_box(40.0, 40.0, 7.0, 1);
+        plate.translate(Vec3::new(0.0, 0.0, -3.5));
+        let mut cap = make_box(40.0, 40.0, 12.0, 2);
+        cap.translate(Vec3::new(0.0, 0.0, 6.0));
+        let flat_site = Site { point: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] };
+        let thin = Blend { at: flat_site, ..mk(BlendShape::Rect, 6.0, 6.0, 0.6) };
+        let err = add_blend(&plate, &cap, &thin, 3).unwrap_err();
+        assert!(err.contains("twice"), "{err}");
+        // Bad voxel sizes: too coarse for the cell, not a number, negative.
+        assert!(add_blend(&sphere, &soft, &mk(BlendShape::Rect, 6.0, 6.0, 3.0), 3).unwrap_err().contains("too coarse"));
+        assert!(add_blend(&sphere, &soft, &mk(BlendShape::Rect, 6.0, 6.0, f64::NAN), 3).is_err());
+        assert!(add_blend(&sphere, &soft, &mk(BlendShape::Rect, 6.0, 6.0, -1.0), 3).is_err());
+        // A tilted site: 45 degrees round the sphere, soft all round it in a hollow box.
+        let hollow = boolean_op(&make_box(60.0, 60.0, 60.0, 2), &sphere, BoolOp::Difference, Some("t"), 9).unwrap();
+        let c = 20.0 / 2f64.sqrt();
+        let tilt = Blend { at: Site { point: [c, 0.0, c], normal: [1.0, 0.0, 1.0] }, ..mk(BlendShape::Rect, 6.0, 6.0, 0.6) };
+        let (r3, s3, _) = add_blend(&sphere, &hollow, &tilt, 3).unwrap();
+        assert!(MeshInvariants::compute(&r3).is_valid_solid() && MeshInvariants::compute(&s3).is_valid_solid());
     }
 
     #[test]

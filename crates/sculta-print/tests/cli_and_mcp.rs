@@ -2198,10 +2198,11 @@ fn test_interface_blend_and_patterns_weave_the_materials_and_refuse_a_thin_soft_
     assert_eq!(v["report"]["status"], "blended");
     assert_eq!(v["report"]["blends"][0]["back_depth_mm"], 6.0, "{v}");
     assert!(out2.join("soft.stl").exists());
-    // Following the surface works on a flat one too, and needs two_sided.
+    // Following the surface needs a rigid part at least twice back_depth thick (this 10 mm frame is not), and two_sided.
     let follow = two.replace("\"two_sided\":true", "\"two_sided\":true,\"follow_surface\":true");
     let (r, _) = run(&format!(r#"{{"rigid":"frame","soft":"skin","blends":[{follow}]}}"#), "a3f");
-    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(!r.status.success());
+    assert!(String::from_utf8_lossy(&r.stderr).contains("twice"), "{}", String::from_utf8_lossy(&r.stderr));
     let lone = weave.replace("\"voxel\":0.5", "\"voxel\":0.5,\"follow_surface\":true");
     let (r, _) = run(&format!(r#"{{"rigid":"frame","soft":"skin","blends":[{lone}]}}"#), "a3g");
     assert!(!r.status.success());
