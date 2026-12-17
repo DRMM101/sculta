@@ -200,7 +200,27 @@ sculta-print interface pair.sculta --spec interface.json --out-dir out --unit mm
 - The lock grows out of the rigid solid and the same shape is taken out of the soft one, so the two still meet exactly. A head not wider than its shaft, a site off the rigid surface, or a soft solid too thin to receive the lock is refused.
 - The report gives `contact_area_mm2` and a `status`: `no_contact`, `bonded` (the pair is listed as bonding with `bonds: true`), `locked`, or `unbonded` (touching, not bonding and no lock: it warns). Locks smaller than `min_feature` are flagged.
 - Unknown material pairs are treated as not bonding. Writes `rigid.stl` and `soft.stl`.
-- Limits: contact is sampled (three points per triangle) within `touch_tol`; the check does not test how strong a lock is; blended material zones and perforations through a thin rigid wall are not built yet.
+- Limits: contact is sampled (three points per triangle) within `touch_tol`; the check does not test how strong a lock is; perforations through a thin rigid wall are not built yet.
+
+### Woven blends and patterns
+
+Different sizes and shapes of interface want different locks. All of these go in the same spec and can be mixed.
+
+| Use | Spec key | What it does |
+|-----|----------|--------------|
+| A single lock | `anchors` | One `post` or `rail`, placed exactly. |
+| Small or thin patch, soft side only a few mm deep | `patterns` | `posts_grid` (a grid of mushroom posts) or `rails_row` (parallel dovetail rails, best when the pull is across the rails). The pitch must clear the head size. |
+| Larger patch with room for the soft side | `blends` | A woven gyroid patch: solid rigid at the surface, thinning to nothing `depth` mm into the soft side. Both materials run through the patch as connected networks, so the soft one is held by shape, not glue. |
+
+```json
+"blends": [ { "at": { "point": [0,0,0], "normal": [0,0,1] }, "shape": "rect", "size": [20, 20],
+              "cell": 6, "depth": 6, "voxel": 0.5 } ]
+```
+
+- A round patch uses `"shape": "round", "radius": 8`. `depth` must be at least one cell; the soft solid must fill the whole patch at least `depth` deep, or it is refused.
+- The status becomes `blended`. Each blend reports `volume_mm3` moved and `rigid_share_pct` (about half for a full-depth weave).
+- A cell under four times `min_feature`, or a voxel coarser than a sixth of a cell, produces a warning.
+- Limits: the surface is taken as flat across a patch, so lay curved interfaces out as several patches; the weave's strength is not tested; the rigid network ends in islands near the tip where the weave thins out. A conformal weave that follows a curved interface, and a mix-ratio map for printers that can blend per voxel, are not built.
 
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 

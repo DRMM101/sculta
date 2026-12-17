@@ -1257,6 +1257,86 @@ pub fn layer_stack_mesh(mesh: &PolyMesh, thickness: &[(f64, f64)], axis: usize, 
     Ok(out)
 }
 
+/// Outline of a woven patch on the interface plane.
+#[derive(Debug, Clone, Copy)]
+pub enum PatchShape {
+    /// Half the width and half the length.
+    Rect { half: [f64; 2] },
+    Round { radius: f64 },
+}
+
+/// A woven transition patch standing on a flat interface: `origin` is on the rigid surface, `frame.2` points into the soft side.
+#[derive(Debug, Clone, Copy)]
+pub struct PatchSpec {
+    pub origin: Vec3,
+    pub frame: (Vec3, Vec3, Vec3),
+    pub shape: PatchShape,
+    /// Size of one gyroid cell, mm.
+    pub cell: f64,
+    /// How far into the soft side the weave reaches, mm.
+    pub depth: f64,
+    /// How far it reaches back into the rigid solid so the two join cleanly, mm.
+    pub reach: f64,
+}
+
+/// A gyroid network that is solid rigid material at the interface and thins out to nothing `depth` mm into the soft
+/// side, so the soft material is locked into the rigid one by its shape and not glued. Both run through the patch as
+/// connected networks. Union the result with the rigid solid and take it out of the soft one. Returns the patch and
+/// the voxel size used.
+pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(PolyMesh, f64), String> {
+    let PatchSpec { origin, frame: (fu, fv, fn_), shape, cell, depth, reach } = *spec;
+    let (hx, hy) = match shape {
+        PatchShape::Rect { half } => (half[0], half[1]),
+        PatchShape::Round { radius } => (radius, radius),
+    };
+    if !([cell, depth, reach, hx, hy].iter().all(|v| v.is_finite() && *v > 0.0)) {
+        return Err("blend: cell, depth, reach and the patch size must be > 0".into());
+    }
+    if depth < cell {
+        return Err("blend: the weave must be at least one cell deep".into());
+    }
+    if hx.min(hy) < cell * 0.5 {
+        return Err("blend: the patch must be at least one cell across".into());
+    }
+    // Bounds of the prism the patch fills.
+    let mut bb = Aabb::empty();
+    for &x in &[-hx, hx] {
+        for &y in &[-hy, hy] {
+            for &z in &[-reach, depth] {
+                bb.include(origin + fu * x + fv * y + fn_ * z);
+            }
+        }
+    }
+    // About ten voxels to a cell keeps the gyroid smooth enough to print.
+    let (h, auto) = pick_voxel(&bb, voxel, cell, 0.1);
+    let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("blend: {e}"))?;
+    let [nx, ny, nz] = grid.n;
+    let mut f = vec![0f32; nx * ny * nz];
+    let two_pi = std::f64::consts::TAU;
+    for (i, v) in f.iter_mut().enumerate() {
+        let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+        let q = grid.point(x, y, z) - origin;
+        let (lx, ly, lz) = (q.dot(fu), q.dot(fv), q.dot(fn_));
+        let foot = match shape {
+            PatchShape::Rect { .. } => (lx.abs() - hx).max(ly.abs() - hy),
+            PatchShape::Round { radius } => lx.hypot(ly) - radius,
+        };
+        let band = foot.max(-reach - lz).max(lz - depth);
+        let (a, b, c) = (two_pi * lx / cell, two_pi * ly / cell, two_pi * lz / cell);
+        let g = a.sin() * b.cos() + b.sin() * c.cos() + c.sin() * a.cos();
+        // Rigid where g is above the cut: the cut climbs from below every value (all rigid) at the surface to above
+        // every value (none) at `depth`. g spans +-1.5.
+        let cut = if lz <= 0.0 { -1.7 } else { -1.7 + 3.4 * (lz / depth).min(1.0) };
+        let lattice = (cut - g) * cell / (two_pi * 1.2);
+        *v = band.max(lattice) as f32;
+    }
+    let m = extract(&f, &grid, op_id, "blend", None, false).map_err(|e| format!("blend: {e}"))?;
+    if !crate::invariants::MeshInvariants::compute(&m).is_valid_solid() {
+        return Err("blend: the weave did not come out as a closed solid; try another voxel size or cell".into());
+    }
+    Ok((m, grid.h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

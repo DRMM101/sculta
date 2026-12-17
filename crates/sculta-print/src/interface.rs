@@ -6,7 +6,7 @@
 // add mechanical locks (posts, dovetail rails) and warn about an interface that would peel apart.
 
 use serde::{Deserialize, Serialize};
-use sculta_core::interface::{add_anchor, Anchor, AnchorReport};
+use sculta_core::interface::{add_anchor, add_blend, Anchor, AnchorReport, Blend, BlendReport, Pattern};
 use sculta_core::mesh::PolyMesh;
 
 fn min_feature() -> f64 {
@@ -27,6 +27,12 @@ pub struct InterfaceSpec {
     /// Locks to add, in order.
     #[serde(default)]
     pub anchors: Vec<Anchor>,
+    /// Posts and rails laid out in a grid or row, for small or thin patches.
+    #[serde(default)]
+    pub patterns: Vec<Pattern>,
+    /// Woven patches where the two materials run through each other, for larger or curved-looking areas.
+    #[serde(default)]
+    pub blends: Vec<Blend>,
     /// True when this material pair bonds on its own (a bond table entry). Unknown pairs are treated as not bonding.
     #[serde(default)]
     pub bonds: bool,
@@ -45,6 +51,8 @@ pub enum InterfaceStatus {
     NoContact,
     /// The pair bonds on its own.
     Bonded,
+    /// The pair does not bond, but woven patches hold it.
+    Blended,
     /// The pair does not bond, but the locks hold it.
     Locked,
     /// The pair does not bond and nothing locks it: it will peel apart.
@@ -56,6 +64,7 @@ pub struct InterfaceReport {
     pub status: InterfaceStatus,
     pub contact_area_mm2: f64,
     pub anchors: Vec<AnchorReport>,
+    pub blends: Vec<BlendReport>,
     pub warnings: Vec<String>,
 }
 
@@ -101,6 +110,21 @@ impl crate::LoadedInput {
             soft = s;
             anchors.push(rep);
         }
+        for (i, p) in spec.patterns.iter().enumerate() {
+            for (j, a) in p.expand().map_err(|e| format!("interface: pattern {}: {e}", i + 1))?.iter().enumerate() {
+                let (r, s, rep) = add_anchor(&rigid, &soft, a, 100 + (i * 64 + j) as u32).map_err(|e| format!("interface: pattern {} item {}: {e}", i + 1, j + 1))?;
+                rigid = r;
+                soft = s;
+                anchors.push(rep);
+            }
+        }
+        let mut blends = Vec::new();
+        for (i, b) in spec.blends.iter().enumerate() {
+            let (r, s, rep) = add_blend(&rigid, &soft, b, 1000 + i as u32).map_err(|e| format!("interface: blend {}: {e}", i + 1))?;
+            rigid = r;
+            soft = s;
+            blends.push(rep);
+        }
         let contact = contact_area(&rigid, &soft, spec.touch_tol);
         let mut warnings = Vec::new();
         let status = if contact < 1.0 {
@@ -108,6 +132,8 @@ impl crate::LoadedInput {
             InterfaceStatus::NoContact
         } else if spec.bonds {
             InterfaceStatus::Bonded
+        } else if !blends.is_empty() {
+            InterfaceStatus::Blended
         } else if !anchors.is_empty() {
             InterfaceStatus::Locked
         } else {
@@ -119,7 +145,15 @@ impl crate::LoadedInput {
                 warnings.push(format!("anchor {} ({}) has a feature of {:.2} mm, below the {:.2} mm the printer can hold", i + 1, a.kind, a.smallest_feature_mm, spec.min_feature));
             }
         }
-        Ok(InterfaceOutput { rigid, soft, report: InterfaceReport { status, contact_area_mm2: contact, anchors, warnings } })
+        for (i, b) in blends.iter().enumerate() {
+            if b.cell_mm < 4.0 * spec.min_feature {
+                warnings.push(format!("blend {} has a {:.1} mm cell, under four times the {:.2} mm the printer can hold; the weave may not print", i + 1, b.cell_mm, spec.min_feature));
+            }
+            if b.voxel_mm > b.cell_mm / 6.0 {
+                warnings.push(format!("blend {} was sampled at {:.2} mm for a {:.1} mm cell, which is coarse; give a smaller voxel", i + 1, b.voxel_mm, b.cell_mm));
+            }
+        }
+        Ok(InterfaceOutput { rigid, soft, report: InterfaceReport { status, contact_area_mm2: contact, anchors, blends, warnings } })
     }
 }
 

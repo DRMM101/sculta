@@ -13,6 +13,7 @@ use crate::fit::Site;
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
+use crate::sdf::{blend_patch_mesh, PatchShape, PatchSpec};
 use crate::split::{disc, frame, prism, OVERLAP};
 
 /// A lock between two solids. The site is on the rigid solid's surface and its normal points into the soft solid.
@@ -32,6 +33,157 @@ pub struct AnchorReport {
     pub volume_mm3: f64,
     /// Smallest dimension of the lock (neck width, shaft diameter, or head overhang), mm.
     pub smallest_feature_mm: f64,
+}
+
+fn zero() -> f64 {
+    0.0
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendShape {
+    /// Needs `size`.
+    Rect,
+    /// Needs `radius`.
+    Round,
+}
+
+/// A woven transition patch: the rigid and soft materials run through each other as interlocking networks, so the
+/// soft one is held by its shape. The site is on the rigid surface and its normal points into the soft solid; the
+/// surface there is taken as flat over the patch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blend {
+    pub at: Site,
+    pub shape: BlendShape,
+    /// `[across, along]` for a rectangle.
+    #[serde(default)]
+    pub size: Option<[f64; 2]>,
+    /// Radius for a round patch.
+    #[serde(default)]
+    pub radius: Option<f64>,
+    /// Size of one gyroid cell, mm.
+    pub cell: f64,
+    /// How far the weave reaches into the soft side, mm.
+    pub depth: f64,
+    /// Voxel size in mm; 0 picks about a tenth of a cell.
+    #[serde(default = "zero")]
+    pub voxel: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BlendReport {
+    pub cell_mm: f64,
+    pub depth_mm: f64,
+    pub voxel_mm: f64,
+    /// Volume moved from the soft solid to the rigid one.
+    pub volume_mm3: f64,
+    /// Share of the soft side's patch volume that ends up rigid.
+    pub rigid_share_pct: f64,
+}
+
+/// Weaves a patch of rigid material out of `rigid` into `soft`. The soft solid must fill the whole patch (at least
+/// `depth` deep) and the site must be on the rigid surface; otherwise it is refused.
+pub fn add_blend(rigid: &PolyMesh, soft: &PolyMesh, blend: &Blend, op_id: u32) -> Result<(PolyMesh, PolyMesh, BlendReport), String> {
+    let n = Vec3::new(blend.at.normal[0], blend.at.normal[1], blend.at.normal[2]);
+    if blend.at.point.iter().chain(blend.at.normal.iter()).any(|c| !c.is_finite()) || n.len() < 1e-9 {
+        return Err("blend: the site needs a finite point and a non-zero normal".into());
+    }
+    let o = Vec3::new(blend.at.point[0], blend.at.point[1], blend.at.point[2]);
+    let (shape, footprint) = match (blend.shape, blend.size, blend.radius) {
+        (BlendShape::Rect, Some(size), _) => (PatchShape::Rect { half: [size[0] / 2.0, size[1] / 2.0] }, size[0] * size[1]),
+        (BlendShape::Round, _, Some(radius)) => (PatchShape::Round { radius }, std::f64::consts::PI * radius * radius),
+        (BlendShape::Rect, None, _) => return Err("blend: a rect patch needs `size`".into()),
+        (BlendShape::Round, _, None) => return Err("blend: a round patch needs `radius`".into()),
+    };
+    // The weave reaches back into the rigid solid by half a cell so the two join over some depth.
+    let spec = PatchSpec { origin: o, frame: frame(n), shape, cell: blend.cell, depth: blend.depth, reach: (blend.cell * 0.5).max(0.5) };
+    let (patch, voxel) = blend_patch_mesh(&spec, blend.voxel, op_id)?;
+    let new_rigid = boolean_op(rigid, &patch, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
+    let gained = vol(&new_rigid) - vol(rigid);
+    let new_soft = boolean_op(soft, &patch, BoolOp::Difference, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
+    let taken = vol(soft) - vol(&new_soft);
+    let slab = footprint * blend.depth;
+    // Rooted: the patch has to run into the rigid solid, or the site is not on its surface.
+    let inside = vol(&patch) - gained;
+    if inside < footprint * spec.reach * 0.3 {
+        return Err("blend: the site is not on the rigid solid's surface".into());
+    }
+    if taken < gained * 0.95 || gained < slab * 0.05 {
+        return Err("blend: the soft solid does not fill the whole patch (it must be at least `depth` deep and wide here)".into());
+    }
+    for (name, m) in [("rigid", &new_rigid), ("soft", &new_soft)] {
+        if !MeshInvariants::compute(m).is_valid_solid() {
+            return Err(format!("blend: the {name} solid is no longer a closed solid after weaving"));
+        }
+    }
+    Ok((new_rigid, new_soft, BlendReport { cell_mm: blend.cell, depth_mm: blend.depth, voxel_mm: voxel, volume_mm3: taken, rigid_share_pct: 100.0 * taken / slab }))
+}
+
+/// A repeated lock laid out for you, for patches too small or too thin for a woven blend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "pattern", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Pattern {
+    /// `nu` by `nv` mushroom posts, `pitch` apart, centred on the site.
+    PostsGrid { at: Site, nu: usize, nv: usize, pitch: f64, shaft_radius: f64, head_radius: f64, length: f64, head_length: f64 },
+    /// `count` parallel dovetail rails, `pitch` apart across `along`, centred on the site.
+    RailsRow { at: Site, along: [f64; 3], count: usize, pitch: f64, neck: f64, head: f64, depth: f64, length: f64 },
+}
+
+/// Most anchors one pattern may lay out (each is a boolean on the parts).
+const MAX_PATTERN: usize = 64;
+
+impl Pattern {
+    /// The individual anchors this pattern stands for.
+    pub fn expand(&self) -> Result<Vec<Anchor>, String> {
+        let site = match self {
+            Pattern::PostsGrid { at, .. } | Pattern::RailsRow { at, .. } => at,
+        };
+        let n = Vec3::new(site.normal[0], site.normal[1], site.normal[2]);
+        if site.point.iter().chain(site.normal.iter()).any(|c| !c.is_finite()) || n.len() < 1e-9 {
+            return Err("pattern: the site needs a finite point and a non-zero normal".into());
+        }
+        let n = n.normalized();
+        let o = Vec3::new(site.point[0], site.point[1], site.point[2]);
+        let at = |p: Vec3| Site { point: [p.x, p.y, p.z], normal: [n.x, n.y, n.z] };
+        let centred = |i: usize, count: usize, pitch: f64| (i as f64 - (count as f64 - 1.0) / 2.0) * pitch;
+        match self {
+            Pattern::PostsGrid { nu, nv, pitch, shaft_radius, head_radius, length, head_length, .. } => {
+                if *nu == 0 || *nv == 0 || nu * nv > MAX_PATTERN || !pos(*pitch) {
+                    return Err(format!("posts_grid: nu and nv must be at least 1 with at most {MAX_PATTERN} posts, and pitch above zero"));
+                }
+                if *pitch < 2.0 * head_radius {
+                    return Err("posts_grid: the pitch is smaller than a head; posts would overlap".into());
+                }
+                let (u, v, _) = frame(n);
+                let mut out = Vec::with_capacity(nu * nv);
+                for i in 0..*nu {
+                    for j in 0..*nv {
+                        let p = o + u * centred(i, *nu, *pitch) + v * centred(j, *nv, *pitch);
+                        out.push(Anchor::Post { at: at(p), shaft_radius: *shaft_radius, head_radius: *head_radius, length: *length, head_length: *head_length });
+                    }
+                }
+                Ok(out)
+            }
+            Pattern::RailsRow { along, count, pitch, neck, head, depth, length, .. } => {
+                let a = Vec3::new(along[0], along[1], along[2]);
+                let w = a - n * a.dot(n);
+                if along.iter().any(|c| !c.is_finite()) || w.len() < 1e-6 {
+                    return Err("rails_row: `along` must run along the surface".into());
+                }
+                if *count == 0 || *count > MAX_PATTERN || !pos(*pitch) {
+                    return Err(format!("rails_row: count must be 1 to {MAX_PATTERN} and pitch above zero"));
+                }
+                if *pitch < *head {
+                    return Err("rails_row: the pitch is smaller than a rail head; rails would overlap".into());
+                }
+                let side = n.cross(w.normalized());
+                Ok((0..*count)
+                    .map(|i| Anchor::Rail { at: at(o + side * centred(i, *count, *pitch)), along: *along, neck: *neck, head: *head, depth: *depth, length: *length })
+                    .collect())
+            }
+        }
+    }
 }
 
 fn poly_area(o: &[(f64, f64)]) -> f64 {
@@ -181,5 +333,51 @@ mod tests {
         assert!(add_anchor(&r, &s, &near_edge, 3).is_err());
         let up = Anchor::Rail { at: top(), along: [0.0, 0.0, 1.0], neck: 2.0, head: 4.0, depth: 3.0, length: 20.0 };
         assert!(add_anchor(&r, &s, &up, 3).unwrap_err().contains("along the surface"));
+    }
+    #[test]
+    fn a_woven_patch_swaps_material_and_keeps_both_solids_closed() {
+        let (r, s) = pair();
+        let blend = Blend { at: top(), shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: 6.0, voxel: 0.5 };
+        let start = std::time::Instant::now();
+        let (r2, s2, rep) = add_blend(&r, &s, &blend, 3).unwrap();
+        assert!(start.elapsed().as_secs_f64() < 20.0, "weave took {:?}", start.elapsed());
+        // The weave thins from solid to nothing: about half the patch slab ends up rigid.
+        assert!(rep.rigid_share_pct > 25.0 && rep.rigid_share_pct < 75.0, "rigid share {}", rep.rigid_share_pct);
+        assert!((vol(&r) + vol(&s) - vol(&r2) - vol(&s2)).abs() < 1.0);
+        assert!(rep.voxel_mm > 0.0);
+        let round = Blend { at: top(), shape: BlendShape::Round, size: None, radius: Some(8.0), cell: 6.0, depth: 6.0, voxel: 0.5 };
+        assert!(add_blend(&r, &s, &round, 3).is_ok());
+    }
+
+    #[test]
+    fn a_woven_patch_is_refused_off_the_surface_or_where_the_soft_solid_is_too_thin() {
+        let (r, s) = pair();
+        let off = Blend { at: Site { point: [0.0, 0.0, 5.0], normal: [0.0, 0.0, 1.0] }, shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: 6.0, voxel: 0.5 };
+        assert!(add_blend(&r, &s, &off, 3).is_err());
+        let deep = Blend { at: top(), shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: 14.0, voxel: 0.5 };
+        assert!(add_blend(&r, &s, &deep, 3).unwrap_err().contains("does not fill"));
+        let wide = Blend { at: Site { point: [18.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] }, shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: 6.0, voxel: 0.5 };
+        assert!(add_blend(&r, &s, &wide, 3).is_err());
+        let thin = Blend { at: top(), shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: 3.0, voxel: 0.5 };
+        assert!(add_blend(&r, &s, &thin, 3).is_err());
+    }
+    #[test]
+    fn patterns_lay_out_posts_and_rails_and_reject_overlaps() {
+        let grid = Pattern::PostsGrid { at: top(), nu: 3, nv: 2, pitch: 6.0, shaft_radius: 1.0, head_radius: 2.0, length: 4.0, head_length: 1.0 };
+        let posts = grid.expand().unwrap();
+        assert_eq!(posts.len(), 6);
+        let (r, s) = pair();
+        let (mut rr, mut ss) = (r.clone(), s.clone());
+        for a in &posts {
+            let (r2, s2, _) = add_anchor(&rr, &ss, a, 3).unwrap();
+            (rr, ss) = (r2, s2);
+        }
+        assert!((vol(&r) + vol(&s) - vol(&rr) - vol(&ss)).abs() < 1.0);
+        let rows = Pattern::RailsRow { at: top(), along: [1.0, 0.0, 0.0], count: 3, pitch: 8.0, neck: 2.0, head: 4.0, depth: 3.0, length: 20.0 };
+        assert_eq!(rows.expand().unwrap().len(), 3);
+        let tight = Pattern::PostsGrid { at: top(), nu: 2, nv: 2, pitch: 3.0, shaft_radius: 1.0, head_radius: 2.0, length: 4.0, head_length: 1.0 };
+        assert!(tight.expand().is_err());
+        let up = Pattern::RailsRow { at: top(), along: [0.0, 0.0, 1.0], count: 2, pitch: 8.0, neck: 2.0, head: 4.0, depth: 3.0, length: 20.0 };
+        assert!(up.expand().is_err());
     }
 }

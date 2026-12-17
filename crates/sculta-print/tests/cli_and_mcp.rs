@@ -2165,6 +2165,48 @@ fn test_interface_cli_and_mcp_warn_on_an_unlocked_pair_and_accept_anchors() {
 }
 
 #[test]
+fn test_interface_blend_and_patterns_weave_the_materials_and_refuse_a_thin_soft_side() {
+    let dir = TempDirGuard::new("interface_blend");
+    let scene = dir.join("pair.sculta");
+    std::fs::write(&scene, "frame = box(40, 40, 10, at=(0, 0, 0), z0=-10)\nskin = box(40, 40, 10, at=(0, 0, 0), z0=0)").unwrap();
+    let spec = dir.join("spec.json");
+    let (p, sp) = (scene.to_str().unwrap(), spec.to_str().unwrap());
+    let run = |body: &str, out: &str| {
+        std::fs::write(&spec, body).unwrap();
+        let o = dir.join(out);
+        (run_cli(&["interface", p, "--spec", sp, "--out-dir", o.to_str().unwrap(), "--unit", "mm"], None), o)
+    };
+    let weave = r#"{"at":{"point":[0,0,0],"normal":[0,0,1]},"shape":"rect","size":[20,20],"cell":6,"depth":6,"voxel":0.5}"#;
+    let (r, out) = run(&format!(r#"{{"rigid":"frame","soft":"skin","blends":[{weave}]}}"#), "a");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["report"]["status"], "blended");
+    let share = v["report"]["blends"][0]["rigid_share_pct"].as_f64().unwrap();
+    assert!(share > 25.0 && share < 75.0, "{v}");
+    assert!(out.join("rigid.stl").exists() && out.join("soft.stl").exists());
+    // Patterns for small patches, and a pattern plus a weave together.
+    let grid = r#"{"pattern":"posts_grid","at":{"point":[-12,0,0],"normal":[0,0,1]},"nu":2,"nv":2,"pitch":6,"shaft_radius":1,"head_radius":2,"length":4,"head_length":1}"#;
+    let rows = r#"{"pattern":"rails_row","at":{"point":[12,0,0],"normal":[0,0,1]},"along":[0,1,0],"count":2,"pitch":8,"neck":2,"head":4,"depth":3,"length":20}"#;
+    let (r, _) = run(&format!(r#"{{"rigid":"frame","soft":"skin","patterns":[{grid},{rows}]}}"#), "b");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["report"]["status"], "locked");
+    assert_eq!(v["report"]["anchors"].as_array().unwrap().len(), 6);
+    // A cell below four times the minimum feature is flagged.
+    let (r, _) = run(&format!(r#"{{"rigid":"frame","soft":"skin","min_feature":2.0,"blends":[{weave}]}}"#), "c");
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert!(v["report"]["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("may not print")), "{v}");
+    // A weave deeper than the soft side, and overlapping posts, are refused.
+    let deep = weave.replace("\"depth\":6", "\"depth\":14");
+    let (r, _) = run(&format!(r#"{{"rigid":"frame","soft":"skin","blends":[{deep}]}}"#), "d");
+    assert!(!r.status.success());
+    assert!(String::from_utf8_lossy(&r.stderr).contains("does not fill"), "{}", String::from_utf8_lossy(&r.stderr));
+    let tight = grid.replace("\"pitch\":6", "\"pitch\":3");
+    let (r, _) = run(&format!(r#"{{"rigid":"frame","soft":"skin","patterns":[{tight}]}}"#), "e");
+    assert!(!r.status.success());
+}
+
+#[test]
 fn test_thickness_cli_and_mcp_report_a_box_and_a_shelled_part() {
     let dir = TempDirGuard::new("thickness");
     let part = dir.join("slab.sculta");

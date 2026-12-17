@@ -190,7 +190,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_interface",
-            "description": "Lock two touching solids of different materials (a rigid part and a soft one, two parts of one scene) and check the join. anchors: post {at:{point,normal},shaft_radius,head_radius,length,head_length} (a mushroom post) and rail {at,along,neck,head,depth,length} (a dovetail); the site is on the rigid solid's surface and the normal points into the soft one. The same shape is taken out of the soft solid so the two still meet exactly. bonds? says the material pair bonds on its own (unknown pairs do not). Reports the contact area, a status (no_contact, bonded, locked, unbonded) and warnings for an unlocked non-bonding join or a lock smaller than min_feature (default 0.4 mm). Writes rigid.stl and soft.stl under out_dir.",
+            "description": "Lock two touching solids of different materials (a rigid part and a soft one, two parts of one scene) and check the join. anchors: post {at:{point,normal},shaft_radius,head_radius,length,head_length} (a mushroom post) and rail {at,along,neck,head,depth,length} (a dovetail); the site is on the rigid solid's surface and the normal points into the soft one. The same shape is taken out of the soft solid so the two still meet exactly. bonds? says the material pair bonds on its own (unknown pairs do not). patterns lay out many locks: {pattern: posts_grid, at, nu, nv, pitch, shaft_radius, head_radius, length, head_length} or {pattern: rails_row, at, along, count, pitch, neck, head, depth, length}. blends weave the two materials through each other so the soft one is held by shape, not glue: {at, shape: rect, size:[across,along]} or {at, shape: round, radius}, plus cell, depth (at least one cell), voxel?; use a weave for larger patches with room for the soft solid to be at least depth deep, and posts or rails for small or thin ones. Reports the contact area, a status (no_contact, bonded, blended, locked, unbonded) and warnings for an unlocked non-bonding join or a lock smaller than min_feature (default 0.4 mm). Writes rigid.stl and soft.stl under out_dir.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -198,6 +198,8 @@ pub fn tools_list_json() -> Value {
                     "rigid": { "type": "string", "description": "Part name of the rigid solid." },
                     "soft": { "type": "string", "description": "Part name of the soft solid." },
                     "anchors": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string", "enum": ["post", "rail"] } }, "required": ["kind"] } },
+                    "patterns": { "type": "array", "items": { "type": "object", "properties": { "pattern": { "type": "string", "enum": ["posts_grid", "rails_row"] } }, "required": ["pattern"] } },
+                    "blends": { "type": "array", "items": { "type": "object", "properties": { "shape": { "type": "string", "enum": ["rect", "round"] }, "cell": { "type": "number" }, "depth": { "type": "number" } }, "required": ["shape", "cell", "depth"] } },
                     "bonds": { "type": "boolean" },
                     "min_feature": { "type": "number" },
                     "touch_tol": { "type": "number" },
@@ -788,7 +790,7 @@ fn handle_print_interface(args: &Value, opts: McpOptions<'_>) -> std::result::Re
     sculta_core::fs_roots::check_inside_roots(opts.roots, out_dir, "output path")?;
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["rigid", "soft", "anchors", "bonds", "min_feature", "touch_tol"] {
+    for k in ["rigid", "soft", "anchors", "patterns", "blends", "bonds", "min_feature", "touch_tol"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }
