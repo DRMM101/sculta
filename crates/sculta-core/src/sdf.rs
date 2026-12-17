@@ -1012,16 +1012,49 @@ pub struct LatticeSpec {
 /// Fills the solid with a lattice of unit `cell`: struts (or a gyroid sheet) of thickness `strut`,
 /// plus an unbroken outer skin `shell` thick (0 = none, so the lattice is cut open at the surface).
 pub fn lattice_mesh(mesh: &PolyMesh, spec: &LatticeSpec, voxel: f64, sharp: bool, op_id: u32) -> Result<PolyMesh, String> {
-    let LatticeSpec { cell, strut, shell, kind } = *spec;
-    if !(cell.is_finite() && cell > 0.0 && strut.is_finite() && strut > 0.0 && shell.is_finite() && shell >= 0.0) {
+    lattice_impl(mesh, spec, None, voxel, sharp, op_id)
+}
+
+/// A lattice whose strut thickness changes linearly along `axis` (0 = x, 1 = y, 2 = z) from
+/// `spec.strut` at the low end of the part to `strut_end` at the high end: stiffer where thicker.
+pub fn graded_lattice_mesh(
+    mesh: &PolyMesh,
+    spec: &LatticeSpec,
+    axis: usize,
+    strut_end: f64,
+    voxel: f64,
+    sharp: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if axis > 2 {
+        return Err("lattice: grade axis must be 0, 1 or 2".into());
+    }
+    if !(strut_end.is_finite() && strut_end > 0.0 && strut_end < spec.cell) {
+        return Err("lattice: the end strut must be > 0 and smaller than the cell".into());
+    }
+    lattice_impl(mesh, spec, Some((axis, strut_end)), voxel, sharp, op_id)
+}
+
+fn lattice_impl(
+    mesh: &PolyMesh,
+    spec: &LatticeSpec,
+    grade: Option<(usize, f64)>,
+    voxel: f64,
+    sharp: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let LatticeSpec { cell, strut: strut0, shell, kind } = *spec;
+    if !(cell.is_finite() && cell > 0.0 && strut0.is_finite() && strut0 > 0.0 && shell.is_finite() && shell >= 0.0) {
         return Err("lattice: cell and strut must be > 0 and shell >= 0".into());
     }
-    if strut >= cell {
+    if strut0 >= cell {
         return Err("lattice: strut must be smaller than cell".into());
     }
+    let strut_max = strut0.max(grade.map_or(0.0, |g| g.1));
+    let strut_min = strut0.min(grade.map_or(f64::INFINITY, |g| g.1));
     let bb = mesh.aabb();
-    let (h, auto) = pick_voxel(&bb, voxel, strut, 1.0 / 3.0);
-    let band = shell.max(strut) + 3.0 * h;
+    let (h, auto) = pick_voxel(&bb, voxel, strut_min, 1.0 / 3.0);
+    let band = shell.max(strut_max) + 3.0 * h;
     let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("lattice: {e}"))?;
     let fld = mesh_field(&grid, mesh, band).map_err(|e| format!("lattice: {e}"))?;
     let (mut f, face) = (fld.f, fld.face);
@@ -1031,6 +1064,14 @@ pub fn lattice_mesh(mesh: &PolyMesh, spec: &LatticeSpec, voxel: f64, sharp: bool
     for (i, v) in f.iter_mut().enumerate() {
         let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
         let p = grid.point(x, y, z) - bb.min;
+        let strut = match grade {
+            None => strut0,
+            Some((axis, end)) => {
+                let c = [p.x, p.y, p.z][axis];
+                let span = [bb.size().x, bb.size().y, bb.size().z][axis].max(1e-9);
+                strut0 + (end - strut0) * (c / span).clamp(0.0, 1.0)
+            }
+        };
         let lat = match kind {
             LatticeKind::Cubic => {
                 let (a, b, c) = (wrap(p.x), wrap(p.y), wrap(p.z));
@@ -1060,6 +1101,23 @@ mod tests {
 
     fn vol(m: &PolyMesh) -> f64 {
         MeshInvariants::compute(m).signed_volume
+    }
+
+    #[test]
+    fn graded_lattice_gets_stiffer_as_the_end_strut_grows_and_sits_between_the_uniform_cases() {
+        let b = make_box(24.0, 24.0, 24.0, 1);
+        let spec = LatticeSpec { cell: 6.0, strut: 1.0, shell: 0.0, kind: LatticeKind::Cubic };
+        let uni = |s: f64| vol(&lattice_mesh(&b, &LatticeSpec { strut: s, ..spec }, 0.5, false, 1).unwrap());
+        let (lo, hi) = (uni(1.0), uni(2.4));
+        let mut last = 0.0;
+        for end in [1.4, 1.8, 2.4] {
+            let g = vol(&graded_lattice_mesh(&b, &spec, 2, end, 0.5, false, 1).unwrap());
+            assert!(g > lo && g > last, "end {end}: {g} vs {lo}/{last}");
+            assert!(g <= hi * 1.001, "end {end}: {g} vs hi {hi}");
+            last = g;
+        }
+        assert!(graded_lattice_mesh(&b, &spec, 3, 1.5, 0.5, false, 1).is_err());
+        assert!(graded_lattice_mesh(&b, &spec, 2, 6.0, 0.5, false, 1).is_err());
     }
 
     #[test]

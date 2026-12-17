@@ -67,6 +67,7 @@ fn print_help() {
            sculta-print sweep <input|-> --joints <file.json> [--joint <name>] [--steps <n>] [--min-gap <mm>] [--ignore <partA:partB>]... [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>] [--json]\n\
            sculta-print route <input|-> --routes <file.json> --out <file.stl> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print split <input|-> --spec <file.json> --out-dir <dir> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print features <input|-> --spec <file.json> --out <file.stl> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print robot <input|-> --joints <file.json> --out-dir <dir> [--format urdf|mjcf] [--name <id>] [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--effort <N*m>] [--velocity <rad/s>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
@@ -820,6 +821,47 @@ fn run_split(args: &[String]) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::Ok)
 }
 
+fn run_features(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut common = CommonFlags::default();
+    let (mut spec_path, mut out_path, mut part): (Option<String>, Option<String>, Option<String>) = (None, None, None);
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        if parse_common_flag(flag, inline, args, &mut i, &mut common)? {
+            continue;
+        }
+        match flag {
+            "--spec" => spec_path = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            "--out" => out_path = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            "--part" => part = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!("unknown flag '{raw}' for features")));
+            }
+            _ => {
+                if common.input.is_some() {
+                    return Err(CliErr::usage(format!("unexpected positional argument '{raw}'")));
+                }
+                common.input = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+    let input_arg = common.input.as_deref().ok_or_else(|| CliErr::usage("missing <input> path (or '-' for stdin)"))?;
+    let sp = spec_path.ok_or_else(|| CliErr::usage("--spec <file.json> is required"))?;
+    let out = out_path.ok_or_else(|| CliErr::usage("--out <file.stl> is required"))?;
+    let raw = std::fs::read_to_string(&sp).map_err(|e| CliErr::usage(format!("--spec: cannot read '{sp}': {e}")))?;
+    let spec: sculta_print::features::FeatureSpec =
+        serde_json::from_str(&raw).map_err(|e| CliErr::usage(format!("--spec: '{sp}' is not a feature spec: {e}")))?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
+    let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
+    let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
+    let res = mm_input.apply_features(part.as_deref(), &spec).map_err(CliErr::usage)?;
+    std::fs::write(&out, &res.stl).map_err(|e| CliErr::usage(format!("cannot write '{out}': {e}")))?;
+    println!("{}", serde_json::to_string_pretty(&res.steps).map_err(|e| CliErr::usage(e.to_string()))?);
+    Ok(ExitCode::Ok)
+}
+
 fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut out_path: Option<String> = None;
@@ -1202,6 +1244,7 @@ fn run() -> Result<ExitCode, CliErr> {
         "robot" => run_robot(&args[1..]),
         "route" => run_route(&args[1..]),
         "split" => run_split(&args[1..]),
+        "features" => run_features(&args[1..]),
         "orient" => run_orient(&args[1..]),
         "export" => run_export(&args[1..]),
         "profiles" => run_profiles(&args[1..]),

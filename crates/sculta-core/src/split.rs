@@ -12,9 +12,9 @@ use crate::boolean::{boolean_op, BoolOp};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 
-const ROUND_SEGS: usize = 24;
+pub(crate) const ROUND_SEGS: usize = 24;
 /// How far a tool pokes past the cut plane so the boolean never meets coplanar faces.
-const OVERLAP: f64 = 0.5;
+pub(crate) const OVERLAP: f64 = 0.5;
 
 /// The cutting plane. Half `a` is on the side the normal points to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +49,7 @@ fn v3(p: [f64; 3]) -> Vec3 {
 }
 
 /// Right-handed frame `(u, v, n)` for the plane normal.
-fn frame(n: Vec3) -> (Vec3, Vec3, Vec3) {
+pub(crate) fn frame(n: Vec3) -> (Vec3, Vec3, Vec3) {
     let n = n.normalized();
     let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
     let u = n.cross(helper).normalized();
@@ -58,7 +58,7 @@ fn frame(n: Vec3) -> (Vec3, Vec3, Vec3) {
 }
 
 /// A solid prism over `outline` (in the plane's `(u, v)`), from `z0` to `z1` along the normal.
-fn prism(origin: Vec3, f: (Vec3, Vec3, Vec3), outline: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> PolyMesh {
+pub(crate) fn prism(origin: Vec3, f: (Vec3, Vec3, Vec3), outline: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> PolyMesh {
     let (u, v, n) = f;
     let mut m = PolyMesh::new();
     let k = outline.len();
@@ -74,7 +74,7 @@ fn prism(origin: Vec3, f: (Vec3, Vec3, Vec3), outline: &[(f64, f64)], z0: f64, z
     m
 }
 
-fn disc(cx: f64, cy: f64, r: f64) -> Vec<(f64, f64)> {
+pub(crate) fn disc(cx: f64, cy: f64, r: f64) -> Vec<(f64, f64)> {
     (0..ROUND_SEGS)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / ROUND_SEGS as f64;

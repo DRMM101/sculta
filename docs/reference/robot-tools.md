@@ -108,3 +108,30 @@ sculta-print split thigh.sculta --spec spec.json --out-dir pieces --unit mm [--p
 - `bolt`: a hole of `radius` going `depth` into each half. For a heat-set insert, use the insert's hole size.
 - Positions are projected onto the plane. A key that is not inside the part, a plane that misses it, an unknown kind, or a half that is not a closed solid is an error and nothing is written.
 - Without keys the two halves' volumes sum to the original.
+
+
+## Compliance and fit features (`sculta-print features`, MCP `print_features`)
+
+Applies a list of steps, in order, to one part and writes the result as STL.
+
+```
+sculta-print features link.sculta --spec spec.json --out link_out.stl --unit mm [--part <name>]
+```
+
+```json
+{"ops": [
+  {"op": "hole", "at": {"point": [0,0,10], "normal": [0,0,1]}, "radius": 2, "depth": 8, "clearance": 0.2, "compensation": 0.1},
+  {"op": "pin",  "at": {"point": [8,0,10], "normal": [0,0,1]}, "radius": 2, "length": 6, "compensation": 0.1},
+  {"op": "living_hinge", "at": {"point": [0,0,10], "normal": [0,0,1]}, "along": [0,1,0], "length": 34, "width": 2, "depth": 6},
+  {"op": "graded_lattice", "cell": 6, "strut": 1.0, "strut_end": 2.4, "axis": 2}
+]}
+```
+
+A site is a point on the surface and the normal pointing out of the part. Every field is checked; unknown fields are rejected, and a feature that is not on the surface is an error with nothing written.
+
+- `hole`: a blind hole. `radius` is the size you want after printing; the modelled radius is `radius + clearance + compensation`, because printed holes come out small.
+- `pin`: modelled at `radius - compensation`, because printed pins come out fat. A pin with radius 2 and a hole with radius 2 and clearance 0.2, both with compensation 0.1, print 0.2 mm apart radially. The step report gives the modelled radii.
+- `living_hinge`: a straight groove `length` x `width`, `depth` deep, leaving the remaining thickness as the web that bends. A groove that cuts through the part is refused.
+- `graded_lattice`: lattice infill whose strut thickness runs linearly from `strut` to `strut_end` along `axis` (0 x, 1 y, 2 z); thicker is stiffer. Optional `shell`, `kind` (`cubic` or `gyroid`) and `voxel`.
+
+Not built yet: variable-thickness shells and a thickness map (the wall check in `sculta-print check` already reports thin walls).

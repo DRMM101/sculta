@@ -1,0 +1,122 @@
+// Copyright © 2026 D.R.M Manthorpe. All rights reserved.
+// Proprietary and confidential. Unauthorised copying, modification,
+// or distribution is strictly prohibited.
+//
+// Compliance and fit features applied in order to one part: graded lattice, living-hinge groove,
+// and compensated pins and holes.
+
+use serde::{Deserialize, Serialize};
+use sculta_core::fit::{add_pin, cut_groove, cut_hole, fit_radii, Site};
+use sculta_core::sdf::{graded_lattice_mesh, LatticeKind, LatticeSpec};
+
+fn zero() -> f64 {
+    0.0
+}
+
+/// One step. Unknown fields are rejected.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FeatureOp {
+    /// Lattice infill whose strut thickness runs from `strut` to `strut_end` along `axis` (0-2).
+    GradedLattice {
+        cell: f64,
+        strut: f64,
+        strut_end: f64,
+        axis: usize,
+        #[serde(default = "zero")]
+        shell: f64,
+        #[serde(default)]
+        kind: Option<String>,
+        /// Voxel size in mm; 0 picks one.
+        #[serde(default = "zero")]
+        voxel: f64,
+    },
+    /// A groove across the surface that leaves a thin web to bend.
+    LivingHinge { at: Site, along: [f64; 3], length: f64, width: f64, depth: f64 },
+    /// A blind hole sized so that, once printed, it is `radius + clearance`.
+    Hole {
+        at: Site,
+        radius: f64,
+        depth: f64,
+        #[serde(default = "zero")]
+        clearance: f64,
+        #[serde(default = "zero")]
+        compensation: f64,
+    },
+    /// A pin sized so that, once printed, it is `radius`.
+    Pin {
+        at: Site,
+        radius: f64,
+        length: f64,
+        #[serde(default = "zero")]
+        compensation: f64,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureSpec {
+    pub ops: Vec<FeatureOp>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FeatureStep {
+    pub op: String,
+    pub volume_mm3: f64,
+    /// Modelled radius for pins and holes (after compensation).
+    pub modelled_radius_mm: Option<f64>,
+}
+
+pub struct FeatureOutput {
+    pub stl: Vec<u8>,
+    pub steps: Vec<FeatureStep>,
+}
+
+impl crate::LoadedInput {
+    /// Applies `spec` to one part (mm input) and returns the result as STL.
+    pub fn apply_features(&self, part: Option<&str>, spec: &FeatureSpec) -> Result<FeatureOutput, String> {
+        if spec.ops.is_empty() {
+            return Err("features: no ops given".into());
+        }
+        let mut mesh = self.pick_part(part).map_err(|e| format!("features: {e}"))?;
+        let mut steps = Vec::new();
+        for (i, op) in spec.ops.iter().enumerate() {
+            let id = 1 + i as u32;
+            let (name, radius) = match op {
+                FeatureOp::GradedLattice { cell, strut, strut_end, axis, shell, kind, voxel } => {
+                    let kind = LatticeKind::parse(kind.as_deref().unwrap_or("cubic"))?;
+                    let spec = LatticeSpec { cell: *cell, strut: *strut, shell: *shell, kind };
+                    mesh = graded_lattice_mesh(&mesh, &spec, *axis, *strut_end, *voxel, false, id)?;
+                    ("graded_lattice", None)
+                }
+                FeatureOp::LivingHinge { at, along, length, width, depth } => {
+                    mesh = cut_groove(&mesh, at, *along, *length, *width, *depth, id)?;
+                    ("living_hinge", None)
+                }
+                FeatureOp::Hole { at, radius, depth, clearance, compensation } => {
+                    let (_, hole) = fit_radii(*radius, *clearance, *compensation)?;
+                    mesh = cut_hole(&mesh, at, hole, *depth, id)?;
+                    ("hole", Some(hole))
+                }
+                FeatureOp::Pin { at, radius, length, compensation } => {
+                    let (pin, _) = fit_radii(*radius, 0.0, *compensation)?;
+                    mesh = add_pin(&mesh, at, pin, *length, id)?;
+                    ("pin", Some(pin))
+                }
+            };
+            steps.push(FeatureStep { op: name.to_string(), volume_mm3: mesh.signed_volume().abs(), modelled_radius_mm: radius });
+        }
+        Ok(FeatureOutput { stl: sculta_core::export::write_stl_binary_bytes(&mesh)?, steps })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unknown_ops_and_typos() {
+        assert!(serde_json::from_str::<FeatureSpec>(r#"{"ops":[{"op":"weld"}]}"#).is_err());
+        assert!(serde_json::from_str::<FeatureSpec>(r#"{"ops":[{"op":"pin","at":{"point":[0,0,0],"normal":[0,0,1]},"radius":2,"length":4,"compensaton":0.1}]}"#).is_err());
+    }
+}

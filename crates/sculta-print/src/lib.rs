@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod orient;
 pub mod profiles;
 pub mod robot_export;
+pub mod features;
 pub mod route;
 pub mod split_part;
 pub mod units;

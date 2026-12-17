@@ -18,6 +18,7 @@ mod cdt;
 pub mod curves;
 pub mod deform;
 pub mod export;
+pub mod fit;
 pub mod export_opts;
 pub mod features;
 pub mod fs_roots;

@@ -190,6 +190,22 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_features",
+            "description": "Apply compliance and fit features to one part, in order. ops: graded_lattice {cell, strut, strut_end, axis 0-2, shell?, kind? cubic|gyroid, voxel?} (strut thickness grades along the axis); living_hinge {at:{point,normal}, along, length, width, depth} (a groove leaving a thin web); hole {at, radius, depth, clearance?, compensation?} (modelled so it prints at radius + clearance); pin {at, radius, length, compensation?} (modelled so it prints at radius). Sites are a surface point and the outward normal; a feature off the surface is refused. Writes the result as STL and returns each step's volume.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "part": { "type": "string", "description": "Part name when input is a scene of several parts." },
+                    "ops": { "type": "array", "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["graded_lattice", "living_hinge", "hole", "pin"] } }, "required": ["op"] } },
+                    "out": { "type": "string", "description": "Output STL path (must be inside the server's roots)." },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input", "ops", "out"]
+            }
+        },
+        {
             "name": "print_prep",
             "description": "Auto-orient part for minimal overhangs/islands and bed stability; optional oriented mesh or heatmap PNG.",
             "inputSchema": {
@@ -707,6 +723,19 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
     .map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_features(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let out = opt_str_arg(args, &["out"])?.ok_or_else(|| "missing 'out'".to_string())?;
+    sculta_core::fs_roots::check_inside_roots(opts.roots, out, "output path")?;
+    let common = resolve_common(args, opts)?;
+    let ops = args.get("ops").cloned().ok_or_else(|| "missing 'ops'".to_string())?;
+    let spec: crate::features::FeatureSpec =
+        serde_json::from_value(json!({ "ops": ops })).map_err(|e| format!("'ops' is invalid: {e}"))?;
+    let res = common.loaded_mm.apply_features(opt_str_arg(args, &["part"])?, &spec)?;
+    std::fs::write(out, &res.stl).map_err(|e| format!("cannot write '{out}': {e}"))?;
+    serde_json::to_string_pretty(&json!({ "out": out, "steps": res.steps }))
+        .map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
     let tech = match opt_str_arg(args, &["tech", "technology"])? {
         Some(t) => Some(parse_tech(t).map_err(|e| e.to_string())?),
@@ -735,6 +764,7 @@ fn handle_tool_call(
         "print_robot" => handle_print_robot(args, opts),
         "print_route" => handle_print_route(args, opts),
         "print_split" => handle_print_split(args, opts),
+        "print_features" => handle_print_features(args, opts),
         "print_prep" => handle_print_prep(args, opts),
         "print_export" => handle_print_export(args, opts),
         "print_profiles" => handle_print_profiles(args),

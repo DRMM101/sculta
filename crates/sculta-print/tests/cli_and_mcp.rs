@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (9 tools)
+    // 3. tools/list (10 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_split", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_split", "print_features", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -1982,5 +1982,45 @@ fn test_split_cli_and_mcp_write_two_halves_and_refuse_a_key_off_the_part() {
     assert!(inside.join("half_b.stl").exists());
     let outside = std::env::temp_dir().join("sculta_split_outside_root");
     assert!(call(outside.to_str().unwrap())[0].0);
+    assert!(!outside.exists());
+}
+
+#[test]
+fn test_features_cli_and_mcp_apply_ops_in_order_and_refuse_off_surface_sites() {
+    let dir = TempDirGuard::new("features");
+    let part = dir.join("link.sculta");
+    std::fs::write(&part, "link = box(30, 30, 20, at=(0, 0, 0), z0=-10)").unwrap();
+    let spec = dir.join("spec.json");
+    std::fs::write(
+        &spec,
+        r#"{"ops":[
+            {"op":"hole","at":{"point":[0,0,10],"normal":[0,0,1]},"radius":2,"depth":8,"clearance":0.2,"compensation":0.1},
+            {"op":"pin","at":{"point":[8,0,10],"normal":[0,0,1]},"radius":2,"length":6,"compensation":0.1},
+            {"op":"living_hinge","at":{"point":[0,0,10],"normal":[0,0,1]},"along":[0,1,0],"length":34,"width":2,"depth":6}
+        ]}"#,
+    )
+    .unwrap();
+    let out = dir.join("out.stl");
+    let (p, sp, o) = (part.to_str().unwrap(), spec.to_str().unwrap(), out.to_str().unwrap());
+    let r = run_cli(&["features", p, "--spec", sp, "--out", o, "--unit", "mm"], None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let steps: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(steps.as_array().unwrap().len(), 3);
+    // Hole is modelled at nominal + clearance + compensation; pin at nominal - compensation.
+    assert!((steps[0]["modelled_radius_mm"].as_f64().unwrap() - 2.3).abs() < 1e-9);
+    assert!((steps[1]["modelled_radius_mm"].as_f64().unwrap() - 1.9).abs() < 1e-9);
+    assert!(out.exists());
+    std::fs::write(&spec, r#"{"ops":[{"op":"pin","at":{"point":[0,0,60],"normal":[0,0,1]},"radius":2,"length":6}]}"#).unwrap();
+    let out2 = dir.join("bad.stl");
+    assert!(!run_cli(&["features", p, "--spec", sp, "--out", out2.to_str().unwrap(), "--unit", "mm"], None).status.success());
+    assert!(!out2.exists());
+    let root = dir.path.to_str().unwrap().to_string();
+    let ops = json!([{"op":"hole","at":{"point":[0,0,10],"normal":[0,0,1]},"radius":2,"depth":8}]);
+    let inside = dir.join("mcp.stl");
+    let ok = run_mcp_calls(&["--root", &root], &[("print_features", json!({"input": p, "unit": "mm", "ops": ops, "out": inside.to_str().unwrap()}))]);
+    assert!(!ok[0].0, "{}", ok[0].1);
+    assert!(inside.exists());
+    let outside = std::env::temp_dir().join("sculta_features_outside_root.stl");
+    assert!(run_mcp_calls(&["--root", &root], &[("print_features", json!({"input": p, "unit": "mm", "ops": ops, "out": outside.to_str().unwrap()}))])[0].0);
     assert!(!outside.exists());
 }
