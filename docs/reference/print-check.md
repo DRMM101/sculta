@@ -120,3 +120,6 @@ Measured on a 39-part scene of 9.2M faces (18 cores): the clearance-only run tak
 the merged full check about 6.6 s and 5.6 GiB, `--per-part` about 4 s and 2.9 GiB, and listing near-miss places
 adds about 3 s. Parts shared by several pairs are flattened and indexed once, and freed after their last pair.
 Results do not depend on the number of threads.
+
+
+A clearance exemption that names a part not in the scene adds a clearance warning ("no part named ...; it exempts nothing") instead of passing silently. MCP tool calls with an argument the tool does not list are refused with the list of known arguments.

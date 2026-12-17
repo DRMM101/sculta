@@ -1093,6 +1093,123 @@ fn lattice_impl(
     extract_checked(&f, &grid, op_id, "lattice", mesh, &face, sharp).map_err(|e| format!("lattice: {e}"))
 }
 
+/// A hollow shell: the solid keeps only the material within `t` of its surface, where the wall
+/// thickness `t` runs linearly from `t_start` at the low end of the part along `axis` (0 x, 1 y,
+/// 2 z) to `t_end` at the high end. The inside is a closed void, so add a drain hole before
+/// printing in resin or powder.
+pub fn shell_mesh(mesh: &PolyMesh, t_start: f64, t_end: f64, axis: usize, voxel: f64, sharp: bool, op_id: u32) -> Result<PolyMesh, String> {
+    if axis > 2 {
+        return Err("shell: axis must be 0, 1 or 2".into());
+    }
+    if !(t_start.is_finite() && t_end.is_finite() && t_start > 0.0 && t_end > 0.0) {
+        return Err("shell: wall thicknesses must be > 0".into());
+    }
+    let bb = mesh.aabb();
+    let (t_min, t_max) = (t_start.min(t_end), t_start.max(t_end));
+    let (h, auto) = pick_voxel(&bb, voxel, t_min, 1.0 / 3.0);
+    let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("shell: {e}"))?;
+    let fld = mesh_field(&grid, mesh, t_max + 3.0 * h).map_err(|e| format!("shell: {e}"))?;
+    let (mut f, face) = (fld.f, fld.face);
+    let [nx, ny, _] = grid.n;
+    let span = [bb.size().x, bb.size().y, bb.size().z][axis].max(1e-9);
+    for (i, v) in f.iter_mut().enumerate() {
+        let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+        let p = grid.point(x, y, z) - bb.min;
+        let c = [p.x, p.y, p.z][axis];
+        let t = t_start + (t_end - t_start) * (c / span).clamp(0.0, 1.0);
+        let body = *v as f64;
+        // Keep what lies inside the body and no deeper than `t`.
+        *v = body.max(-body - t) as f32;
+    }
+    extract_checked(&f, &grid, op_id, "shell", mesh, &face, sharp).map_err(|e| format!("shell: {e}"))
+}
+
+/// Wall thickness measured at every face of a closed solid.
+#[derive(Debug, Clone)]
+pub struct ThicknessMap {
+    /// Per face: how far the material runs inward along the face normal before leaving it, mm.
+    /// Capped at `cap`.
+    pub per_face: Vec<f32>,
+    pub cap: f64,
+    /// Voxel size used, mm; readings are good to about half of it.
+    pub voxel: f64,
+    /// Faces whose inward ray did not leave the material within `cap`.
+    pub capped: usize,
+}
+
+/// Measures wall thickness at each face by marching inward along its normal through the distance
+/// field until the material ends. Accurate to about half a voxel; walls thicker than `cap` read
+/// `cap` and are counted in `capped`.
+pub fn thickness_map(mesh: &PolyMesh, cap: f64, voxel: f64) -> Result<ThicknessMap, String> {
+    if !(cap.is_finite() && cap > 0.0) {
+        return Err("thickness: the cap must be > 0".into());
+    }
+    let bb = mesh.aabb();
+    let (h, auto) = pick_voxel(&bb, voxel, 0.0, 1.0);
+    let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("thickness: {e}"))?;
+    // Only the sign and the zero crossing matter, so a thin band is enough (and much faster).
+    let fld = mesh_field(&grid, mesh, 3.0 * h).map_err(|e| format!("thickness: {e}"))?;
+    let step = h * 0.5;
+    let mut per_face = Vec::with_capacity(mesh.faces.len());
+    let mut capped = 0usize;
+    for fi in 0..mesh.faces.len() {
+        let vs = &mesh.faces[fi].verts;
+        let c = vs.iter().fold(Vec3::ZERO, |a, &v| a + mesh.verts[v]) * (1.0 / vs.len().max(1) as f64);
+        let n = mesh.face_normal(fi);
+        if n.len_sq() < 0.5 {
+            per_face.push(f32::NAN);
+            continue;
+        }
+        // Start a little inside so the start point is on the material side of the face.
+        let inward = -n.normalized();
+        let mut prev = (0.0, -step * 0.5);
+        let mut t = step * 0.5;
+        let mut found = None;
+        while t <= cap {
+            let d = sample_field(&fld.f, &grid, c + inward * t);
+            if d >= 0.0 {
+                // Linear interpolation of the zero crossing between the last two samples.
+                let (pd, pt) = prev;
+                let frac = if d - pd > 1e-12 { (-pd / (d - pd)).clamp(0.0, 1.0) } else { 1.0 };
+                found = Some(pt + (t - pt) * frac);
+                break;
+            }
+            prev = (d, t);
+            t += step;
+        }
+        match found {
+            Some(v) => per_face.push(v.max(0.0) as f32),
+            None => {
+                capped += 1;
+                per_face.push(cap as f32);
+            }
+        }
+    }
+    Ok(ThicknessMap { per_face, cap, voxel: h, capped })
+}
+
+/// A sleeve that follows the part's outside: material from `gap` to `gap + thickness` away from the
+/// surface. With a gap this is a cover or glove that fits over the part; with `gap` 0 it is a skin
+/// around it. The result closes around the part (it is a hollow shell), so split it with
+/// `split_with_keys` to get something that can be fitted.
+pub fn wrap_mesh(mesh: &PolyMesh, gap: f64, thickness: f64, voxel: f64, sharp: bool, op_id: u32) -> Result<PolyMesh, String> {
+    if !(gap.is_finite() && gap >= 0.0 && thickness.is_finite() && thickness > 0.0) {
+        return Err("wrap: gap must be >= 0 and thickness > 0".into());
+    }
+    let bb = mesh.aabb();
+    let (h, auto) = pick_voxel(&bb, voxel, thickness, 1.0 / 3.0);
+    let outer = gap + thickness;
+    let grid = Grid::covering(&bb, outer + 3.0 * h, h, auto).map_err(|e| format!("wrap: {e}"))?;
+    let fld = mesh_field(&grid, mesh, outer + 3.0 * h).map_err(|e| format!("wrap: {e}"))?;
+    let (mut f, face) = (fld.f, fld.face);
+    for v in &mut f {
+        let d = *v as f64;
+        // Inside the outer offset and outside the inner one.
+        *v = (d - outer).max(gap - d) as f32;
+    }
+    extract_checked(&f, &grid, op_id, "wrap", mesh, &face, sharp).map_err(|e| format!("wrap: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,6 +1235,49 @@ mod tests {
         }
         assert!(graded_lattice_mesh(&b, &spec, 3, 1.5, 0.5, false, 1).is_err());
         assert!(graded_lattice_mesh(&b, &spec, 2, 6.0, 0.5, false, 1).is_err());
+    }
+
+    #[test]
+    fn shell_leaves_the_requested_wall_and_a_graded_shell_sits_between_the_uniform_ones() {
+        let b = make_box(20.0, 20.0, 20.0, 1);
+        let uni = |t: f64| vol(&shell_mesh(&b, t, t, 2, 0.4, false, 1).unwrap());
+        let v2 = uni(2.0);
+        // 20^3 minus a 16^3 void.
+        assert!((v2 - (8000.0 - 4096.0)).abs() / 3904.0 < 0.04, "{v2}");
+        let (v1, v3) = (uni(1.0), uni(3.0));
+        let g = vol(&shell_mesh(&b, 1.0, 3.0, 2, 0.4, false, 1).unwrap());
+        assert!(v1 < g && g < v3, "{v1} < {g} < {v3}");
+        assert!(shell_mesh(&b, 0.0, 2.0, 2, 0.4, false, 1).is_err());
+        assert!(shell_mesh(&b, 1.0, 2.0, 5, 0.4, false, 1).is_err());
+    }
+
+    #[test]
+    fn thickness_map_reads_the_wall_of_a_box_and_a_hollow_shell() {
+        let b = make_box(10.0, 20.0, 30.0, 1);
+        let m = thickness_map(&b, 50.0, 0.25).unwrap();
+        assert_eq!(m.capped, 0);
+        let min = m.per_face.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = m.per_face.iter().copied().fold(0.0, f32::max);
+        assert!((min as f64 - 10.0).abs() < 0.4 && (max as f64 - 30.0).abs() < 0.4, "{min} {max}");
+        // A 2 mm hollow shell reads 2 mm on its outer faces.
+        let hollow = shell_mesh(&make_box(20.0, 20.0, 20.0, 1), 2.0, 2.0, 2, 0.25, false, 1).unwrap();
+        let hm = thickness_map(&hollow, 30.0, 0.25).unwrap();
+        let thin = hm.per_face.iter().filter(|&&t| (t as f64 - 2.0).abs() < 0.4).count();
+        assert!(thin * 2 > hm.per_face.len(), "{thin} of {}", hm.per_face.len());
+        assert!(thickness_map(&b, 0.0, 0.25).is_err());
+    }
+
+    #[test]
+    fn wrap_makes_a_sleeve_of_the_requested_thickness_around_a_sphere() {
+        let sph = make_sphere(10.0, 48, 24, 1);
+        let w = wrap_mesh(&sph, 0.0, 2.0, 0.3, false, 1).unwrap();
+        let ideal = 4.0 / 3.0 * std::f64::consts::PI * (12f64.powi(3) - 10f64.powi(3));
+        assert!((vol(&w) - ideal).abs() / ideal < 0.08, "{} vs {ideal}", vol(&w));
+        let gapped = wrap_mesh(&sph, 1.0, 2.0, 0.3, false, 1).unwrap();
+        let ideal2 = 4.0 / 3.0 * std::f64::consts::PI * (13f64.powi(3) - 11f64.powi(3));
+        assert!((vol(&gapped) - ideal2).abs() / ideal2 < 0.08);
+        assert!(wrap_mesh(&sph, -1.0, 2.0, 0.3, false, 1).is_err());
+        assert!(wrap_mesh(&sph, 0.0, 0.0, 0.3, false, 1).is_err());
     }
 
     #[test]

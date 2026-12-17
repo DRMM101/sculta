@@ -68,6 +68,7 @@ fn print_help() {
            sculta-print route <input|-> --routes <file.json> --out <file.stl> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print split <input|-> --spec <file.json> --out-dir <dir> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print features <input|-> --spec <file.json> --out <file.stl> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print thickness <input|-> [--part <name>] [--cap <mm>] [--voxel <mm>] [--below <mm>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print robot <input|-> --joints <file.json> --out-dir <dir> [--format urdf|mjcf] [--name <id>] [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--effort <N*m>] [--velocity <rad/s>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
@@ -862,6 +863,43 @@ fn run_features(args: &[String]) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::Ok)
 }
 
+fn run_thickness(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut common = CommonFlags::default();
+    let mut part: Option<String> = None;
+    let (mut cap, mut voxel, mut below): (f64, f64, Option<f64>) = (20.0, 0.0, None);
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        if parse_common_flag(flag, inline, args, &mut i, &mut common)? {
+            continue;
+        }
+        match flag {
+            "--part" => part = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            "--cap" => cap = parse_pos_f64(next_value(args, &mut i, inline, flag)?, flag)?,
+            "--voxel" => voxel = parse_pos_f64(next_value(args, &mut i, inline, flag)?, flag)?,
+            "--below" => below = Some(parse_pos_f64(next_value(args, &mut i, inline, flag)?, flag)?),
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!("unknown flag '{raw}' for thickness")));
+            }
+            _ => {
+                if common.input.is_some() {
+                    return Err(CliErr::usage(format!("unexpected positional argument '{raw}'")));
+                }
+                common.input = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+    let input_arg = common.input.as_deref().ok_or_else(|| CliErr::usage("missing <input> path (or '-' for stdin)"))?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
+    let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
+    let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
+    let rep = mm_input.thickness_report(part.as_deref(), cap, voxel, below).map_err(CliErr::usage)?;
+    println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| CliErr::usage(e.to_string()))?);
+    Ok(ExitCode::Ok)
+}
+
 fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut out_path: Option<String> = None;
@@ -1245,6 +1283,7 @@ fn run() -> Result<ExitCode, CliErr> {
         "route" => run_route(&args[1..]),
         "split" => run_split(&args[1..]),
         "features" => run_features(&args[1..]),
+        "thickness" => run_thickness(&args[1..]),
         "orient" => run_orient(&args[1..]),
         "export" => run_export(&args[1..]),
         "profiles" => run_profiles(&args[1..]),

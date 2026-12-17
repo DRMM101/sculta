@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (10 tools)
+    // 3. tools/list (11 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_split", "print_features", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -2023,4 +2023,37 @@ fn test_features_cli_and_mcp_apply_ops_in_order_and_refuse_off_surface_sites() {
     let outside = std::env::temp_dir().join("sculta_features_outside_root.stl");
     assert!(run_mcp_calls(&["--root", &root], &[("print_features", json!({"input": p, "unit": "mm", "ops": ops, "out": outside.to_str().unwrap()}))])[0].0);
     assert!(!outside.exists());
+}
+
+#[test]
+fn test_thickness_cli_and_mcp_report_a_box_and_a_shelled_part() {
+    let dir = TempDirGuard::new("thickness");
+    let part = dir.join("slab.sculta");
+    std::fs::write(&part, "slab = box(40, 20, 4, at=(0, 0, 0), z0=-2)").unwrap();
+    let p = part.to_str().unwrap();
+    let r = run_cli(&["thickness", p, "--cap", "30", "--below", "5", "--unit", "mm"], None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert!((v["min_mm"].as_f64().unwrap() - 4.0).abs() < 0.6, "{v}");
+    assert!(v["max_mm"].as_f64().unwrap() > 15.0, "{v}");
+    assert!(v["voxel_mm"].as_f64().unwrap() > 0.0);
+    assert!(v["below_count"].as_u64().unwrap() > 0);
+    assert_eq!(v["thinnest"].as_array().unwrap().len(), 6);
+    // Shell then measure through features + thickness (MCP).
+    let m = run_mcp_calls(&[], &[("print_thickness", json!({"input": p, "unit": "mm", "cap": 30}))]);
+    assert!(!m[0].0, "{}", m[0].1);
+    assert!(!run_cli(&["thickness", p, "--cap", "0", "--unit", "mm"], None).status.success());
+    let spec = dir.join("spec.json");
+    std::fs::write(&spec, r#"{"ops":[{"op":"shell","t_start":1.0,"t_end":1.0},{"op":"wrap","thickness":1.0,"gap":0.5}]}"#).unwrap();
+    let out = dir.join("o.stl");
+    let f = run_cli(&["features", p, "--spec", spec.to_str().unwrap(), "--out", out.to_str().unwrap(), "--unit", "mm"], None);
+    assert!(f.status.success(), "{}", String::from_utf8_lossy(&f.stderr));
+    assert!(out.exists());
+}
+
+#[test]
+fn test_mcp_rejects_a_misspelt_argument_instead_of_ignoring_it() {
+    let r = run_mcp_calls(&[], &[("print_mass", json!({"input": "x = box(10, 10, 10)", "densty_g_cm3": 2.0}))]);
+    assert!(r[0].0, "{}", r[0].1);
+    assert!(r[0].1.contains("unknown argument 'densty_g_cm3'"), "{}", r[0].1);
 }

@@ -2634,6 +2634,28 @@ fn audit_scene_with(
         let named: Vec<(&str, &PolyMesh)> = parts.iter().map(|p| (p.0, p.1)).collect();
         fillet_check(&mut report, &named, r, true);
     }
+    // A misspelt part name would otherwise exempt nothing and leave the user wondering why.
+    let known: std::collections::BTreeSet<&str> = raw_parts.iter().map(|(n, _)| *n).collect();
+    for ex in &options.clearance_exemptions {
+        let missing: Vec<&str> = [ex.part_a.as_str(), ex.part_b.as_str()].into_iter().filter(|n| !known.contains(n)).collect();
+        if !missing.is_empty() {
+            report.issues.push(DfmIssue {
+                check: "clearance".into(),
+                severity: FaceSeverity::Warning,
+                message: format!(
+                    "clearance exemption {} / {}: no part named {}; it exempts nothing",
+                    ex.part_a,
+                    ex.part_b,
+                    missing.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(" or ")
+                ),
+                count: 1,
+                affected_faces: Vec::new(),
+                location_mm: None,
+                measured_value: None,
+                threshold_value: None,
+            });
+        }
+    }
     if !empty_part_names.is_empty() {
         report.checks.insert("watertight".into(), DfmCheckStatus::Fail);
         report.issues.push(DfmIssue {
@@ -5516,6 +5538,27 @@ mod tests {
         assert!(rep_ok.printable, "issues: {:?}", rep_ok.issues);
         assert_eq!(rep_ok.checks["clearance"], DfmCheckStatus::Pass);
         assert!((rep_ok.stats.min_part_clearance_mm.unwrap() - 0.80).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_exemption_naming_a_missing_part_warns_instead_of_silently_doing_nothing() {
+        let p1s = get_printer("bambu_p1s").unwrap();
+        let pla = get_material("PLA").unwrap();
+        let mut s = Scene::new();
+        let mut a = make_box(20.0, 20.0, 20.0, 1);
+        a.translate(Vec3::new(-10.18, 0.0, 10.0));
+        let mut b = make_box(20.0, 20.0, 20.0, 2);
+        b.translate(Vec3::new(10.18, 0.0, 10.0));
+        s.set_part("pad", a).unwrap();
+        s.set_part("bone", b).unwrap();
+        let opts = DfmOptions {
+            min_clearance_mm: Some(0.75),
+            clearance_exemptions: vec![ClearanceExemption { part_a: "pad".into(), part_b: "bnoe".into(), min_mm: 0.3, max_mm: 0.6, region: None }],
+            ..Default::default()
+        };
+        let rep = audit_scene(&s, p1s, pla, &opts);
+        assert!(rep.issues.iter().any(|i| i.message.contains("no part named 'bnoe'")), "{:?}", rep.issues);
+        assert_ne!(rep.checks["clearance"], DfmCheckStatus::Pass);
     }
 
     #[test]

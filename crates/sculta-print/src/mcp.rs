@@ -191,18 +191,35 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_features",
-            "description": "Apply compliance and fit features to one part, in order. ops: graded_lattice {cell, strut, strut_end, axis 0-2, shell?, kind? cubic|gyroid, voxel?} (strut thickness grades along the axis); living_hinge {at:{point,normal}, along, length, width, depth} (a groove leaving a thin web); hole {at, radius, depth, clearance?, compensation?} (modelled so it prints at radius + clearance); pin {at, radius, length, compensation?} (modelled so it prints at radius). Sites are a surface point and the outward normal; a feature off the surface is refused. Writes the result as STL and returns each step's volume.",
+            "description": "Apply compliance and fit features to one part, in order. ops: shell {t_start, t_end, axis? default 2, voxel?} (hollow wall that grades along the axis); wrap {thickness, gap?, voxel?} (a sleeve around the part); graded_lattice {cell, strut, strut_end, axis 0-2, shell?, kind? cubic|gyroid, voxel?} (strut thickness grades along the axis); living_hinge {at:{point,normal}, along, length, width, depth} (a groove leaving a thin web); hole {at, radius, depth, clearance?, compensation?} (modelled so it prints at radius + clearance); pin {at, radius, length, compensation?} (modelled so it prints at radius). Sites are a surface point and the outward normal; a feature off the surface is refused. Writes the result as STL and returns each step's volume.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "input": { "type": "string" },
                     "part": { "type": "string", "description": "Part name when input is a scene of several parts." },
-                    "ops": { "type": "array", "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["graded_lattice", "living_hinge", "hole", "pin"] } }, "required": ["op"] } },
+                    "ops": { "type": "array", "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["graded_lattice", "shell", "wrap", "living_hinge", "hole", "pin"] } }, "required": ["op"] } },
                     "out": { "type": "string", "description": "Output STL path (must be inside the server's roots)." },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }
                 },
                 "required": ["input", "ops", "out"]
+            }
+        },
+        {
+            "name": "print_thickness",
+            "description": "Wall-thickness map of one part: at every face, how far the material runs inward before it ends. Returns min, max, mean, a 10-bin histogram up to cap, and the ten thinnest spots with positions. Accurate to about half a voxel; walls thicker than cap read as cap.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "part": { "type": "string", "description": "Part name when input is a scene of several parts." },
+                    "cap": { "type": "number", "description": "Largest wall to measure, mm (default 20)." },
+                    "voxel": { "type": "number", "description": "Voxel size in mm (default: automatic)." },
+                    "below": { "type": "number", "description": "Also count faces thinner than this, mm." },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input"]
             }
         },
         {
@@ -736,6 +753,14 @@ fn handle_print_features(args: &Value, opts: McpOptions<'_>) -> std::result::Res
         .map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_thickness(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let common = resolve_common(args, opts)?;
+    let cap = opt_f64_arg(args, "cap")?.unwrap_or(20.0);
+    let voxel = opt_f64_arg(args, "voxel")?.unwrap_or(0.0);
+    let rep = common.loaded_mm.thickness_report(opt_str_arg(args, &["part"])?, cap, voxel, opt_f64_arg(args, "below")?)?;
+    serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
     let tech = match opt_str_arg(args, &["tech", "technology"])? {
         Some(t) => Some(parse_tech(t).map_err(|e| e.to_string())?),
@@ -749,6 +774,26 @@ fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
     serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialization failed: {e}"))
 }
 
+/// A misspelt argument must not be silently ignored (it would run with defaults and look fine):
+/// every key has to be one the tool's own schema lists.
+fn reject_unknown_arguments(name: &str, args: &Value) -> std::result::Result<(), String> {
+    let tools = tools_list_json();
+    let Some(props) = tools
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == name))
+        .and_then(|t| t["inputSchema"]["properties"].as_object())
+    else {
+        return Ok(());
+    };
+    let known: Vec<&str> = props.keys().map(String::as_str).collect();
+    for key in args.as_object().into_iter().flatten().map(|(k, _)| k) {
+        if !known.contains(&key.as_str()) {
+            return Err(format!("unknown argument '{key}' for {name} (known: {})", known.join(", ")));
+        }
+    }
+    Ok(())
+}
+
 fn handle_tool_call(
     name: &str,
     args: &Value,
@@ -757,6 +802,7 @@ fn handle_tool_call(
     if !args.is_object() {
         return Err("'arguments' must be an object".into());
     }
+    reject_unknown_arguments(name, args)?;
     match name {
         "print_check" => handle_print_check(args, opts),
         "print_mass" => handle_print_mass(args, opts),
@@ -765,6 +811,7 @@ fn handle_tool_call(
         "print_route" => handle_print_route(args, opts),
         "print_split" => handle_print_split(args, opts),
         "print_features" => handle_print_features(args, opts),
+        "print_thickness" => handle_print_thickness(args, opts),
         "print_prep" => handle_print_prep(args, opts),
         "print_export" => handle_print_export(args, opts),
         "print_profiles" => handle_print_profiles(args),

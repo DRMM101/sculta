@@ -6,6 +6,7 @@
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use smallvec::smallvec;
+use std::collections::{HashMap, HashSet};
 
 struct HullFace {
     v: [usize; 3],
@@ -105,8 +106,21 @@ pub fn convex_hull(points: &[Vec3], op_id: u32) -> Result<PolyMesh, String> {
         }
     }
 
+    // Directed edge -> the live face that owns it. A face's neighbour across edge (u, w) is the
+    // face owning (w, u), so the visible region can be grown from one face instead of scanning all.
+    let mut edge_owner: HashMap<(usize, usize), usize> = HashMap::with_capacity(faces.len() * 6);
+    for (k, f) in faces.iter().enumerate() {
+        for e in 0..3 {
+            edge_owner.insert((f.v[e], f.v[(e + 1) % 3]), k);
+        }
+    }
+    let mut work: Vec<usize> = (0..faces.len()).filter(|&k| !faces[k].outside.is_empty()).collect();
+
     let mut guard = 0usize;
-    while let Some(fi) = faces.iter().position(|f| f.alive && !f.outside.is_empty()) {
+    while let Some(fi) = work.pop() {
+        if !faces[fi].alive || faces[fi].outside.is_empty() {
+            continue;
+        }
         guard += 1;
         if guard > 4 * pts.len() + 64 {
             return Err("hull: did not converge (degenerate input)".into());
@@ -121,26 +135,51 @@ pub fn convex_hull(points: &[Vec3], op_id: u32) -> Result<PolyMesh, String> {
                 dp.total_cmp(&dq)
             })
             .expect("non-empty");
-        let visible: Vec<usize> = (0..faces.len())
-            .filter(|&k| faces[k].alive && faces[k].normal.dot(pts[apex]) - faces[k].offset > eps)
-            .collect();
-        // Horizon: directed edges of visible faces whose reverse is not on another visible face.
-        let mut edges: Vec<(usize, usize)> = Vec::new();
+        // The faces that can see the apex form one connected patch around `fi`.
+        let sees = |faces: &[HullFace], k: usize| faces[k].normal.dot(pts[apex]) - faces[k].offset > eps;
+        let mut visible: Vec<usize> = vec![fi];
+        let mut seen: HashSet<usize> = HashSet::from([fi]);
+        let mut next = 0;
+        while next < visible.len() {
+            let v = faces[visible[next]].v;
+            next += 1;
+            for e in 0..3 {
+                if let Some(&nb) = edge_owner.get(&(v[(e + 1) % 3], v[e])) {
+                    if !seen.contains(&nb) && sees(&faces, nb) {
+                        seen.insert(nb);
+                        visible.push(nb);
+                    }
+                }
+            }
+        }
+        // Horizon: directed edges of visible faces whose neighbour cannot see the apex.
+        let mut horizon: Vec<(usize, usize)> = Vec::new();
         for &k in &visible {
             let v = faces[k].v;
             for e in 0..3 {
-                edges.push((v[e], v[(e + 1) % 3]));
+                let (u, w) = (v[e], v[(e + 1) % 3]);
+                if edge_owner.get(&(w, u)).is_none_or(|nb| !seen.contains(nb)) {
+                    horizon.push((u, w));
+                }
             }
         }
-        let horizon: Vec<(usize, usize)> = edges.iter().copied().filter(|&(u, w)| !edges.contains(&(w, u))).collect();
         let mut orphans: Vec<usize> = Vec::new();
         for &k in &visible {
             orphans.append(&mut faces[k].outside);
             faces[k].alive = false;
+            let v = faces[k].v;
+            for e in 0..3 {
+                edge_owner.remove(&(v[e], v[(e + 1) % 3]));
+            }
         }
         let first_new = faces.len();
         for (u, w) in horizon {
             faces.push(make_face(&pts, u, w, apex));
+        }
+        for (k, f) in faces.iter().enumerate().skip(first_new) {
+            for e in 0..3 {
+                edge_owner.insert((f.v[e], f.v[(e + 1) % 3]), k);
+            }
         }
         for p in orphans {
             if p == apex {
@@ -153,6 +192,7 @@ pub fn convex_hull(points: &[Vec3], op_id: u32) -> Result<PolyMesh, String> {
         if faces[first_new..].iter().any(|f| f.normal == Vec3::ZERO) {
             return Err("hull: degenerate face (points too close to collinear)".into());
         }
+        work.extend((first_new..faces.len()).filter(|&k| !faces[k].outside.is_empty()));
     }
 
     let mut out = PolyMesh::new();
@@ -220,5 +260,29 @@ mod tests {
         assert!(convex_hull(&flat[..3], 1).is_err());
         let line = [Vec3::ZERO, Vec3::X, Vec3::X * 2.0, Vec3::X * 3.0];
         assert!(convex_hull(&line, 1).unwrap_err().contains("line"));
+    }
+
+    #[test]
+    fn hull_of_many_points_on_a_sphere_is_fast_and_a_valid_solid() {
+        // Every point is on the hull: the worst case for the old quadratic search.
+        let n = 40_000usize;
+        let golden = std::f64::consts::PI * (3.0 - 5f64.sqrt());
+        let pts: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let z = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
+                let r = (1.0 - z * z).sqrt();
+                let a = golden * i as f64;
+                Vec3::new(10.0 * r * a.cos(), 10.0 * r * a.sin(), 10.0 * z)
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let h = convex_hull(&pts, 1).unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        assert!(secs < 10.0, "hull of {n} points took {secs:.1} s");
+        let inv = MeshInvariants::compute(&h);
+        assert!(inv.is_valid_solid());
+        let ideal = 4.0 / 3.0 * std::f64::consts::PI * 1000.0;
+        assert!(inv.signed_volume < ideal && inv.signed_volume > ideal * 0.999, "{}", inv.signed_volume);
+        assert_eq!(h.faces.len(), 2 * n - 4);
     }
 }

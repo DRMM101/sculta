@@ -134,4 +134,13 @@ A site is a point on the surface and the normal pointing out of the part. Every 
 - `living_hinge`: a straight groove `length` x `width`, `depth` deep, leaving the remaining thickness as the web that bends. A groove that cuts through the part is refused.
 - `graded_lattice`: lattice infill whose strut thickness runs linearly from `strut` to `strut_end` along `axis` (0 x, 1 y, 2 z); thicker is stiffer. Optional `shell`, `kind` (`cubic` or `gyroid`) and `voxel`.
 
-Not built yet: variable-thickness shells and a thickness map (the wall check in `sculta-print check` already reports thin walls).
+- `shell`: hollows the part to a wall that runs from `t_start` to `t_end` along `axis` (default 2, z). The void is closed inside, so add a drain hole (`hole` op) for resin or powder printing. Wall must be at least about 3 voxels.
+- `wrap`: a sleeve following the part's outside, from `gap` to `gap + thickness` off the surface. It closes around the part; split it with `split` to get a cover that can be fitted.
+
+## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
+
+```
+sculta-print thickness part.stl --cap 20 --below 1.2 [--voxel 0.2] [--part <name>] [--unit mm]
+```
+
+For every face, measures how far the material runs inward along the normal before it ends, and reports min, max, mean, a 10-bin histogram up to `--cap`, the ten thinnest spots with positions, and how many faces are under `--below`. Readings are good to about half a voxel; the report gives `voxel_mm`, and thin walls on large parts need a smaller `--voxel`. Walls thicker than the cap read as the cap and are counted in `capped`.

@@ -7,10 +7,14 @@
 
 use serde::{Deserialize, Serialize};
 use sculta_core::fit::{add_pin, cut_groove, cut_hole, fit_radii, Site};
-use sculta_core::sdf::{graded_lattice_mesh, LatticeKind, LatticeSpec};
+use sculta_core::sdf::{graded_lattice_mesh, shell_mesh, wrap_mesh, LatticeKind, LatticeSpec};
 
 fn zero() -> f64 {
     0.0
+}
+
+fn two() -> usize {
+    2
 }
 
 /// One step. Unknown fields are rejected.
@@ -28,6 +32,23 @@ pub enum FeatureOp {
         #[serde(default)]
         kind: Option<String>,
         /// Voxel size in mm; 0 picks one.
+        #[serde(default = "zero")]
+        voxel: f64,
+    },
+    /// Hollow the part to a wall that runs from `t_start` to `t_end` along `axis` (default z).
+    Shell {
+        t_start: f64,
+        t_end: f64,
+        #[serde(default = "two")]
+        axis: usize,
+        #[serde(default = "zero")]
+        voxel: f64,
+    },
+    /// A sleeve around the part: material from `gap` to `gap + thickness` off its surface.
+    Wrap {
+        thickness: f64,
+        #[serde(default = "zero")]
+        gap: f64,
         #[serde(default = "zero")]
         voxel: f64,
     },
@@ -88,6 +109,14 @@ impl crate::LoadedInput {
                     let spec = LatticeSpec { cell: *cell, strut: *strut, shell: *shell, kind };
                     mesh = graded_lattice_mesh(&mesh, &spec, *axis, *strut_end, *voxel, false, id)?;
                     ("graded_lattice", None)
+                }
+                FeatureOp::Shell { t_start, t_end, axis, voxel } => {
+                    mesh = shell_mesh(&mesh, *t_start, *t_end, *axis, *voxel, false, id)?;
+                    ("shell", None)
+                }
+                FeatureOp::Wrap { thickness, gap, voxel } => {
+                    mesh = wrap_mesh(&mesh, *gap, *thickness, *voxel, false, id)?;
+                    ("wrap", None)
                 }
                 FeatureOp::LivingHinge { at, along, length, width, depth } => {
                     mesh = cut_groove(&mesh, at, *along, *length, *width, *depth, id)?;
