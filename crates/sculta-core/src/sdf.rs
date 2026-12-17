@@ -1350,6 +1350,70 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(Pol
     Ok((m, grid.h))
 }
 
+/// The two-sided version of [`blend_patch_mesh`]: one gyroid field runs across the interface, from all rigid `back` mm
+/// inside the rigid solid to all soft `depth` mm inside the soft one, so the rigid network thins out into the soft side
+/// while the soft network thins out into the rigid side, and the two lock into each other through the middle with no
+/// flat plane to peel along. Returns `(rigid_net, soft_net, voxel)`: `rigid_net` fills the soft side of the zone
+/// (`0..depth`) and is unioned into the rigid solid; `soft_net` fills the rigid side (`-back..0`) and is unioned into the
+/// soft solid. Both come from the same field and meet on the interface plane. Subtract `rigid_net` from the soft solid
+/// and `soft_net` from the rigid one. `spec.reach` and `spec.end_cut` are not used.
+pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u32) -> Result<(PolyMesh, PolyMesh, f64), String> {
+    let PatchSpec { origin, frame: (fu, fv, fn_), shape, cell, depth, phase, .. } = *spec;
+    let (hx, hy) = match shape {
+        PatchShape::Rect { half } => (half[0], half[1]),
+        PatchShape::Round { radius } => (radius, radius),
+    };
+    if !([cell, depth, back, hx, hy].iter().all(|v| v.is_finite() && *v > 0.0)) {
+        return Err("blend: cell, depth, back_depth and the patch size must be > 0".into());
+    }
+    if depth < cell || back < cell {
+        return Err("blend: the weave must be at least one cell deep on each side".into());
+    }
+    if hx.min(hy) < cell * 0.5 {
+        return Err("blend: the patch must be at least one cell across".into());
+    }
+    let mut bb = Aabb::empty();
+    for &x in &[-hx, hx] {
+        for &y in &[-hy, hy] {
+            for &z in &[-back, depth] {
+                bb.include(origin + fu * x + fv * y + fn_ * z);
+            }
+        }
+    }
+    let (h, auto) = pick_voxel(&bb, voxel, cell, 0.1);
+    let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("blend: {e}"))?;
+    let [nx, ny, nz] = grid.n;
+    let mut fr = vec![0f32; nx * ny * nz];
+    let mut fs = vec![0f32; nx * ny * nz];
+    let two_pi = std::f64::consts::TAU;
+    for i in 0..fr.len() {
+        let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+        let q = grid.point(x, y, z) - origin;
+        let (lx, ly, lz) = (q.dot(fu), q.dot(fv), q.dot(fn_));
+        let foot = match shape {
+            PatchShape::Rect { .. } => (lx.abs() - hx).max(ly.abs() - hy),
+            PatchShape::Round { radius } => lx.hypot(ly) - radius,
+        };
+        let pw = phase.map_or(Vec3::new(lx, ly, lz), |o| grid.point(x, y, z) - o);
+        let (a, b, c) = (two_pi * pw.x / cell, two_pi * pw.y / cell, two_pi * pw.z / cell);
+        let g = a.sin() * b.cos() + b.sin() * c.cos() + c.sin() * a.cos();
+        // One ramp across the whole zone: rigid wherever g is above the cut, and the cut climbs from below every value
+        // (all rigid) at -back to above every value (none) at `depth`. g spans +-1.5.
+        let cut = -1.7 + 3.4 * ((lz + back) / (depth + back)).clamp(0.0, 1.0);
+        let lattice = (cut - g) * cell / (two_pi * 1.2);
+        fr[i] = foot.max(-lz).max(lz - depth).max(lattice) as f32;
+        fs[i] = foot.max(lz).max(-back - lz).max(-lattice) as f32;
+    }
+    let net = |f: &[f32], name: &str| -> Result<PolyMesh, String> {
+        let m = extract(f, &grid, op_id, name, None, false).map_err(|e| format!("blend: {e}"))?;
+        if !crate::invariants::MeshInvariants::compute(&m).is_valid_solid() {
+            return Err("blend: the weave did not come out as a closed solid; try another voxel size or cell".into());
+        }
+        Ok(m)
+    };
+    Ok((net(&fr, "blend")?, net(&fs, "blend")?, grid.h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

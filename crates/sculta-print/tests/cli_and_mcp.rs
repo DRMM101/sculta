@@ -2190,6 +2190,17 @@ fn test_interface_blend_and_patterns_weave_the_materials_and_refuse_a_thin_soft_
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let v: Value = serde_json::from_slice(&r.stdout).unwrap();
     assert!((v["report"]["blends"][0]["depth_mm"].as_f64().unwrap() - 8.0).abs() < 1e-9, "{v}");
+    // Two-sided: soft also reaches back into the rigid side, in one pass, and a rigid side too thin for it is refused.
+    let two = weave.replace("\"voxel\":0.5", "\"voxel\":0.5,\"two_sided\":true");
+    let (r, out2) = run(&format!(r#"{{"rigid":"frame","soft":"skin","blends":[{two}]}}"#), "a3");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["report"]["status"], "blended");
+    assert_eq!(v["report"]["blends"][0]["back_depth_mm"], 6.0, "{v}");
+    assert!(out2.join("soft.stl").exists());
+    let too_deep = two.replace("\"two_sided\":true", "\"two_sided\":true,\"back_depth\":14");
+    let (r, _) = run(&format!(r#"{{"rigid":"frame","soft":"skin","blends":[{too_deep}]}}"#), "a4");
+    assert!(!r.status.success());
     // Patterns for small patches, and a pattern plus a weave together.
     let grid = r#"{"pattern":"posts_grid","at":{"point":[-12,0,0],"normal":[0,0,1]},"nu":2,"nv":2,"pitch":6,"shaft_radius":1,"head_radius":2,"length":4,"head_length":1}"#;
     let rows = r#"{"pattern":"rails_row","at":{"point":[12,0,0],"normal":[0,0,1]},"along":[0,1,0],"count":2,"pitch":8,"neck":2,"head":4,"depth":3,"length":20}"#;
