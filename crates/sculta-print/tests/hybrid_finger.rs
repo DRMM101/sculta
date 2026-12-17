@@ -9,13 +9,16 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct Dir(PathBuf);
 
 impl Dir {
     fn new() -> Self {
-        let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("hybrid_finger_{}", std::process::id()));
+        let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("hybrid_finger_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&p).expect("create temp dir");
         Dir(p)
     }
@@ -151,4 +154,30 @@ fn test_synthetic_finger_builds_end_to_end_inside_the_time_budget() {
     // The whole chain is small; it took about a second in release. A generous bound still catches a blow-up.
     let took = started.elapsed().as_secs_f64();
     assert!(took < 60.0, "the finger fixture took {took:.1} s");
+}
+
+#[test]
+fn test_harness_widens_channels_for_the_joint_sweep_and_keeps_solids_closed() {
+    let d = Dir::new();
+    let base = d.write("finger.sculta", "bone_p = box(30, 12, 10, at=(15, 0, 0))\nbone_d = box(22, 10, 8, at=(44, 0, 0))\n");
+    let spec = |widen: bool| {
+        json!({
+            "wires": [{"name": "power", "diameter": 1.0, "min_bend_radius": 6}],
+            "segments": [{"name": "trunk", "points": [[-3, 3.0, 0], [10, 3.0, 0], [25, 3.0, 0], [36, 3.0, 0], [50, 3.0, 0]],
+                          "wires": [{"wire": "power", "count": 2}], "joint": "pip", "moves_part": "bone_d", "moving_from": 3}],
+            "joints": serde_json::from_str::<Value>(&JOINTS.replace("\"upper\":45", "\"upper\":12")).unwrap(), "widen_for_motion": widen
+        })
+    };
+    let run_with = |widen: bool, name: &str| {
+        let sp = d.write(&format!("{name}.json"), &spec(widen).to_string());
+        ok(&["harness", &base, "--spec", &sp, "--out-dir", &d.p(name), "--unit", "mm"])
+    };
+    let plain = run_with(false, "plain");
+    let wide = run_with(true, "wide");
+    let removed = |v: &Value, part: &str| v["report"]["parts"].as_array().unwrap().iter().find(|p| p["part"] == part).map(|p| p["removed_mm3"].as_f64().unwrap()).unwrap();
+    assert!(plain["report"]["segments"][0].get("widened_poses").is_none());
+    assert_eq!(wide["report"]["segments"][0]["widened_poses"], 6);
+    // The swept channel takes more material from both bones than the rest-pose one.
+    assert!(removed(&wide, "bone_p") > removed(&plain, "bone_p") + 1.0, "{plain} {wide}");
+    assert!(removed(&wide, "bone_d") > removed(&plain, "bone_d") + 1.0, "{plain} {wide}");
 }

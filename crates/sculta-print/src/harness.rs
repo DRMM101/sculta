@@ -13,6 +13,7 @@ use sculta_core::kinematics::{JointKind, KinematicTree};
 use sculta_core::math::Vec3;
 use sculta_core::mesh::PolyMesh;
 use sculta_core::routing::{channel_solid, route_path, Route, RoutedPath};
+use sculta_core::sdf::swept_tube_mesh;
 
 fn one() -> usize {
     1
@@ -22,6 +23,9 @@ fn max_fill() -> f64 {
 }
 fn clearance() -> f64 {
     0.3
+}
+fn widen_steps() -> usize {
+    6
 }
 fn steps() -> usize {
     20
@@ -106,6 +110,13 @@ pub struct HarnessSpec {
     /// Parts to cut the channels from; all of a scene's parts by default.
     #[serde(default)]
     pub parts: Vec<String>,
+    /// Widen the channels of segments that cross a joint so the wire's path through the whole range fits, not just at
+    /// rest: the channel as routed at several poses is cut, each in the frame of the part it is cut from.
+    #[serde(default)]
+    pub widen_for_motion: bool,
+    /// Poses across the range used to widen (plus rest); the more, the smoother the swept channel.
+    #[serde(default = "widen_steps")]
+    pub widen_steps: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -135,6 +146,9 @@ pub struct SegmentReport {
     pub branch_angle_deg: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack: Option<Slack>,
+    /// Poses (besides rest) whose channel was added to the cut, when `widen_for_motion` is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub widened_poses: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,6 +168,9 @@ pub struct HarnessOutput {
     pub parts: Vec<(String, PolyMesh)>,
     pub report: HarnessReport,
 }
+
+/// A wire's centreline at one joint pose, with every part's transform at that pose.
+type PoseLine = (BTreeMap<String, sculta_core::kinematics::Rigid>, Vec<Vec3>);
 
 fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -225,6 +242,9 @@ impl crate::LoadedInput {
         let mut done: BTreeMap<String, (RoutedPath, f64)> = BTreeMap::new();
         let mut reports = Vec::new();
         let mut solids = Vec::new();
+        // Per segment: the wire's path as routed at other poses, with every part's transform at that pose.
+        let mut swept: Vec<Vec<PoseLine>> = Vec::new();
+        let mut rest_lines: Vec<(Vec<Vec3>, f64)> = Vec::new();
         let mut warnings = Vec::new();
         for (si, seg) in spec.segments.iter().enumerate() {
             let sn = &seg.name;
@@ -302,6 +322,7 @@ impl crate::LoadedInput {
             }
 
             // Slack across a joint.
+            let mut seg_swept = Vec::new();
             let slack = match (&seg.joint, &seg.moves_part, seg.moving_from) {
                 (None, None, None) => None,
                 (Some(jn), Some(mp), Some(from)) => {
@@ -331,6 +352,21 @@ impl crate::LoadedInput {
                         tightest = tightest.min(pa.tightest_bend);
                         lens.push((*q, pa.length));
                     }
+                    if spec.widen_for_motion {
+                        let w = spec.widen_steps.clamp(1, 24);
+                        for k in 0..=w {
+                            let q = lo + (hi - lo) * k as f64 / w as f64;
+                            // The rest pose is already the base cutter; a second identical copy would make coincident faces.
+                            if q.abs() < 1e-9 {
+                                continue;
+                            }
+                            let t = tree.link_transforms(&name_set, &BTreeMap::from([(jn.clone(), q)]), false)?;
+                            let rigid = t.get(mp).ok_or_else(|| format!("harness: no transform for '{mp}'"))?;
+                            let moved: Vec<[f64; 3]> = points.iter().enumerate().map(|(i, p)| if i >= from { let m = rigid.apply(v3(*p)); [m.x, m.y, m.z] } else { *p }).collect();
+                            let pa = route_path(&route(moved)).map_err(|e| format!("harness: at joint '{jn}' = {q:.1}: {e}"))?;
+                            seg_swept.push((t, pa.centerline));
+                        }
+                    }
                     let rest = lens.last().map_or(path.length, |l| l.1);
                     let (mn, mx) = lens.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, l| (a.0.min(l.1), a.1.max(l.1)));
                     Some(Slack {
@@ -348,6 +384,9 @@ impl crate::LoadedInput {
 
             let (solid, _) = channel_solid(&route(points), 1 + si as u32).map_err(|e| format!("harness: {e}"))?;
             solids.push(solid);
+            let widened_poses = (!seg_swept.is_empty()).then_some(seg_swept.len());
+            swept.push(seg_swept);
+            rest_lines.push((path.centerline.clone(), radius));
             reports.push(SegmentReport {
                 name: sn.clone(),
                 length_mm: path.length,
@@ -357,6 +396,7 @@ impl crate::LoadedInput {
                 tightest_bend_mm: path.tightest_bend.is_finite().then_some(path.tightest_bend),
                 branch_angle_deg: branch_angle,
                 slack,
+                widened_poses,
             });
             if fill > 0.9 * spec.max_fill {
                 warnings.push(format!("segment '{sn}' is close to its fill limit ({:.0}%); the wires will be hard to pull", fill * 100.0));
@@ -371,10 +411,25 @@ impl crate::LoadedInput {
             let mut mesh = self.pick_part(Some(p)).map_err(|e| format!("harness: {e}"))?;
             let before = mesh.signed_volume().abs();
             for (i, s) in solids.iter().enumerate() {
-                let next = boolean_op(&mesh, s, BoolOp::Difference, Some("harness"), 100 + i as u32).map_err(|e| format!("harness: cutting '{}' from '{p}' failed: {e}", spec.segments[i].name))?;
+                // Widened: one tube around the wire's path at rest and at every sampled pose, each taken back into this
+                // part's own frame (the part moves with the joint, so a path fixed in the world is not fixed in it).
+                // It comes from one distance field because tubes differing by a hair cannot be unioned reliably.
+                let cutter = if swept[i].is_empty() {
+                    s.clone()
+                } else {
+                    let (rest, r) = &rest_lines[i];
+                    let mut lines = vec![rest.clone()];
+                    for (t, line) in &swept[i] {
+                        let inv = t.get(p).map(sculta_core::kinematics::Rigid::inverse);
+                        lines.push(line.iter().map(|q| inv.as_ref().map_or(*q, |m| m.apply(*q))).collect());
+                    }
+                    swept_tube_mesh(&lines, *r, 0.0, 5000 + i as u32).map_err(|e| format!("harness: widening '{}' for '{p}' failed: {e}", spec.segments[i].name))?
+                };
+                let next = boolean_op(&mesh, &cutter, BoolOp::Difference, Some("harness"), 100 + i as u32).map_err(|e| format!("harness: cutting '{}' from '{p}' failed: {e}", spec.segments[i].name))?;
                 if (mesh.signed_volume().abs() - next.signed_volume().abs()).abs() > 1e-9 {
                     if !sculta_core::invariants::MeshInvariants::compute(&next).is_valid_solid() {
-                        return Err(format!("harness: cutting '{}' left '{p}' not a closed solid", spec.segments[i].name));
+                        let hint = if swept[i].is_empty() { "" } else { " (with widen_for_motion the wire's path at the ends of the joint's range may break through the part's wall: move the path away from the surface, narrow the range, or leave widening off)" };
+                        return Err(format!("harness: cutting '{}' left '{p}' not a closed solid{hint}", spec.segments[i].name));
                     }
                     mesh = next;
                 }

@@ -1271,6 +1271,53 @@ pub enum PatchShape {
     Round { radius: f64 },
 }
 
+/// Distance from `p` to the segment `a`-`b`.
+fn point_segment_dist(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab = b - a;
+    let l2 = ab.len_sq();
+    let t = if l2 > 0.0 { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    (p - (a + ab * t)).len()
+}
+
+/// A solid tube of `radius` around the union of several polylines (a wire's path at several poses, say). It is made
+/// from one distance field, so the near-coincident surfaces of tubes that differ by a hair do not meet in a boolean.
+/// The surface is within about half a voxel of the exact tube; `voxel` 0 picks a sixth of the radius.
+pub fn swept_tube_mesh(paths: &[Vec<Vec3>], radius: f64, voxel: f64, op_id: u32) -> Result<PolyMesh, String> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err("swept tube: radius must be above zero".into());
+    }
+    let mut bb = Aabb::empty();
+    let mut segs: Vec<(Vec3, Vec3)> = Vec::new();
+    for p in paths {
+        for w in p.windows(2) {
+            segs.push((w[0], w[1]));
+        }
+        for q in p {
+            if !(q.x.is_finite() && q.y.is_finite() && q.z.is_finite()) {
+                return Err("swept tube: a path point is not finite".into());
+            }
+            bb.include(*q);
+        }
+    }
+    if segs.is_empty() {
+        return Err("swept tube: needs a path of at least two points".into());
+    }
+    let (h, auto) = pick_voxel(&bb, voxel, radius, 1.0 / 6.0);
+    let grid = Grid::covering(&bb, radius + 3.0 * h, h, auto).map_err(|e| format!("swept tube: {e}"))?;
+    let [nx, ny, nz] = grid.n;
+    let mut f = vec![0f32; nx * ny * nz];
+    for (i, v) in f.iter_mut().enumerate() {
+        let p = grid.point(i % nx, (i / nx) % ny, i / (nx * ny));
+        let d = segs.iter().map(|(a, b)| point_segment_dist(p, *a, *b)).fold(f64::INFINITY, f64::min);
+        *v = (d - radius) as f32;
+    }
+    let m = extract(&f, &grid, op_id, "swept_tube", None, false).map_err(|e| format!("swept tube: {e}"))?;
+    if !crate::invariants::MeshInvariants::compute(&m).is_valid_solid() {
+        return Err("swept tube: the tube did not come out as a closed solid; try another voxel size".into());
+    }
+    Ok(m)
+}
+
 /// A woven transition patch standing on a flat interface: `origin` is on the rigid surface, `frame.2` points into the soft side.
 #[derive(Debug, Clone, Copy)]
 pub struct PatchSpec {

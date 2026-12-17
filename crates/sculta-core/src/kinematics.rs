@@ -42,6 +42,18 @@ impl Rigid {
         Rigid { r, t: self.apply(first.t) }
     }
 
+    /// The motion that undoes `self`: `self.inverse().apply(self.apply(p)) == p`.
+    pub fn inverse(&self) -> Rigid {
+        let mut r = [[0.0; 3]; 3];
+        for (i, row) in r.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = self.r[j][i];
+            }
+        }
+        let back = Rigid { r, t: Vec3::ZERO };
+        Rigid { r, t: back.apply(self.t) * -1.0 }
+    }
+
     /// Rotation by `angle_deg` about the line through `origin` along unit `axis` (Rodrigues).
     pub fn rotation_about(origin: Vec3, axis: Vec3, angle_deg: f64) -> Rigid {
         let (s, c) = angle_deg.to_radians().sin_cos();
