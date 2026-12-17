@@ -2042,9 +2042,38 @@ fn test_features_pocket_reports_the_component_and_refuses_a_thin_wall() {
     assert_eq!(steps[0]["placed"]["name"], "servo");
     assert_eq!(steps[0]["placed"]["mass_g"].as_f64().unwrap(), 9.0);
     assert!((steps[0]["placed"]["centre"][2].as_f64().unwrap() - 8.0).abs() < 1e-9);
+    assert_eq!(steps[0]["insertion"]["mode"], "after_print");
     std::fs::write(&spec, format!(r#"{{"ops":[{{"op":"pocket","at":{{"point":[18,0,10],"normal":[0,0,1]}},"component":{comp}}}]}}"#)).unwrap();
     let bad = dir.join("bad.stl");
     assert!(!run_cli(&["features", p, "--spec", sp, "--out", bad.to_str().unwrap(), "--unit", "mm"], None).status.success());
+    assert!(!bad.exists());
+}
+
+#[test]
+fn test_features_pocket_closed_over_needs_a_pause_layer_or_is_refused() {
+    let dir = TempDirGuard::new("pocket_pause");
+    let part = dir.join("host.sculta");
+    std::fs::write(&part, "host = box(40, 40, 20, at=(0, 0, 0), z0=-10)").unwrap();
+    let spec = dir.join("spec.json");
+    let comp = r#"{"name":"servo","envelope":{"kind":"box","size":[10,6,4]},"mass_g":9}"#;
+    // A round cap over the pocket mouth closes the way in.
+    let ops = format!(r#""ops":[{{"op":"pocket","at":{{"point":[0,0,10],"normal":[0,0,1]}},"component":{comp}}},{{"op":"pin","at":{{"point":[0,0,10],"normal":[0,0,1]}},"radius":8,"length":2}}]"#);
+    std::fs::write(&spec, format!("{{{ops}}}")).unwrap();
+    let out = dir.join("out.stl");
+    let (p, sp, o) = (part.to_str().unwrap(), spec.to_str().unwrap(), out.to_str().unwrap());
+    let r = run_cli(&["features", p, "--spec", sp, "--out", o, "--unit", "mm"], None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let steps: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(steps[0]["insertion"]["mode"], "pause_layer");
+    // Host bed at z = -10, component top flush at z = 10: pause at 20 mm, after 100 layers of 0.2.
+    assert!((steps[0]["insertion"]["pause_z_mm"].as_f64().unwrap() - 20.0).abs() < 0.1, "{steps}");
+    assert_eq!(steps[0]["insertion"]["pause_after_layer"], 100);
+    // The same design on a printer that cannot pause is refused and writes nothing.
+    std::fs::write(&spec, format!(r#"{{{ops},"build":{{"pause":false}}}}"#)).unwrap();
+    let bad = dir.join("bad.stl");
+    let r = run_cli(&["features", p, "--spec", sp, "--out", bad.to_str().unwrap(), "--unit", "mm"], None);
+    assert!(!r.status.success());
+    assert!(String::from_utf8_lossy(&r.stderr).contains("cannot pause"), "{}", String::from_utf8_lossy(&r.stderr));
     assert!(!bad.exists());
 }
 

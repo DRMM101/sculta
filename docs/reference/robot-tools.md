@@ -149,6 +149,18 @@ that leaves less than `min_wall` mm of material around or under it (too near an 
 and reports the component's name, mass, centre and insertion direction under `placed`. The wall test assumes a
 roughly flat surface at the site. Insertability along a path and the pause layer come in the next roadmap phase.
 
+#### Can it be filled? (insertion check)
+
+After every op has run, each pocket is re-checked against the finished part: the component is swept straight out along its insertion direction and any material in the way is measured.
+
+- Clear path: `insertion.mode` is `after_print`. Push the component in once the print is done.
+- Blocked path (a later `wrap`, `pin` or similar closed it): `insertion.mode` is `pause_layer`. The step gives `pause_z_mm` (the top of the seated component above the bed) and `pause_after_layer`. The printer stops there, the component is dropped in, and printing carries on over it.
+- A blocked pocket is refused if the printer cannot pause, or if its opening is more than about 45 degrees off the build direction (it cannot be dropped in at a pause). The refusal names the component and how far along the way in the material starts.
+
+Set the print with an optional top-level `build` in the spec: `{"build_dir": [0,0,1], "layer_height": 0.2, "pause": true}` (these are the defaults). An opening that faces the bed is flagged in `insertion.notes` because it needs support under it.
+
+Limits: the pause height assumes the part's lowest point along the build direction is the bed, and the check treats the component as its envelope, not its real shape.
+
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 
 ```

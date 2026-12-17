@@ -6,7 +6,7 @@
 // and compensated pins and holes.
 
 use serde::{Deserialize, Serialize};
-use sculta_core::component::{cut_pocket, Component, PocketReport, PocketSpec};
+use sculta_core::component::{check_insertion, cut_pocket, BuildSpec, Component, Insertion, PocketReport, PocketSpec};
 use sculta_core::fit::{add_pin, cut_groove, cut_hole, fit_radii, Site};
 use sculta_core::sdf::{graded_lattice_mesh, shell_mesh, wrap_mesh, LatticeKind, LatticeSpec};
 
@@ -103,6 +103,9 @@ pub enum FeatureOp {
 #[serde(deny_unknown_fields)]
 pub struct FeatureSpec {
     pub ops: Vec<FeatureOp>,
+    /// Build direction, layer height and pause support, used to check every pocket can be filled.
+    #[serde(default)]
+    pub build: BuildSpec,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +117,9 @@ pub struct FeatureStep {
     /// For a pocket: the component placed in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placed: Option<PocketReport>,
+    /// For a pocket: how the component gets in, checked against the finished part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insertion: Option<Insertion>,
 }
 
 pub struct FeatureOutput {
@@ -129,6 +135,8 @@ impl crate::LoadedInput {
         }
         let mut mesh = self.pick_part(part).map_err(|e| format!("features: {e}"))?;
         let mut steps = Vec::new();
+        // Pockets to re-check on the finished part: later ops can close the way in.
+        let mut pockets: Vec<(usize, &Site, &Component, PocketSpec)> = Vec::new();
         for (i, op) in spec.ops.iter().enumerate() {
             let id = 1 + i as u32;
             let mut placed = None;
@@ -160,6 +168,7 @@ impl crate::LoadedInput {
                     let (m, report) = cut_pocket(&mesh, component, at, PocketSpec { spin_deg: *spin_deg, recess: *recess, clearance: *clearance, min_wall: *min_wall }, id)?;
                     mesh = m;
                     placed = Some(report);
+                    pockets.push((i, at, component, PocketSpec { spin_deg: *spin_deg, recess: *recess, clearance: *clearance, min_wall: *min_wall }));
                     ("pocket", None)
                 }
                 FeatureOp::Pin { at, radius, length, compensation } => {
@@ -168,7 +177,10 @@ impl crate::LoadedInput {
                     ("pin", Some(pin))
                 }
             };
-            steps.push(FeatureStep { op: name.to_string(), volume_mm3: mesh.signed_volume().abs(), modelled_radius_mm: radius, placed });
+            steps.push(FeatureStep { op: name.to_string(), volume_mm3: mesh.signed_volume().abs(), modelled_radius_mm: radius, placed, insertion: None });
+        }
+        for (i, at, comp, pocket) in pockets {
+            steps[i].insertion = Some(check_insertion(&mesh, comp, at, pocket, &spec.build, 1 + spec.ops.len() as u32 + i as u32)?);
         }
         Ok(FeatureOutput { stl: sculta_core::export::write_stl_binary_bytes(&mesh)?, steps })
     }
