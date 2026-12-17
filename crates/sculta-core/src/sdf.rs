@@ -1277,6 +1277,12 @@ pub struct PatchSpec {
     pub depth: f64,
     /// How far it reaches back into the rigid solid so the two join cleanly, mm.
     pub reach: f64,
+    /// World point the gyroid phase counts from, so the weave lines up with an infill gyroid cut from a part whose
+    /// bounding box starts there. `None` counts from the patch's own origin.
+    pub phase: Option<Vec3>,
+    /// The cut level reached at `depth` (the rigid network is gone at 1.5 and above). Matching an infill sheet of
+    /// half-width `s` ends the weave at `s`, so the rigid network meets the soft sheet there.
+    pub end_cut: f64,
 }
 
 /// A gyroid network that is solid rigid material at the interface and thins out to nothing `depth` mm into the soft
@@ -1284,7 +1290,7 @@ pub struct PatchSpec {
 /// connected networks. Union the result with the rigid solid and take it out of the soft one. Returns the patch and
 /// the voxel size used.
 pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(PolyMesh, f64), String> {
-    let PatchSpec { origin, frame: (fu, fv, fn_), shape, cell, depth, reach } = *spec;
+    let PatchSpec { origin, frame: (fu, fv, fn_), shape, cell, depth, reach, phase, end_cut } = *spec;
     let (hx, hy) = match shape {
         PatchShape::Rect { half } => (half[0], half[1]),
         PatchShape::Round { radius } => (radius, radius),
@@ -1322,11 +1328,12 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(Pol
             PatchShape::Round { radius } => lx.hypot(ly) - radius,
         };
         let band = foot.max(-reach - lz).max(lz - depth);
-        let (a, b, c) = (two_pi * lx / cell, two_pi * ly / cell, two_pi * lz / cell);
+        let pw = phase.map_or(Vec3::new(lx, ly, lz), |o| grid.point(x, y, z) - o);
+        let (a, b, c) = (two_pi * pw.x / cell, two_pi * pw.y / cell, two_pi * pw.z / cell);
         let g = a.sin() * b.cos() + b.sin() * c.cos() + c.sin() * a.cos();
         // Rigid where g is above the cut: the cut climbs from below every value (all rigid) at the surface to above
         // every value (none) at `depth`. g spans +-1.5.
-        let cut = if lz <= 0.0 { -1.7 } else { -1.7 + 3.4 * (lz / depth).min(1.0) };
+        let cut = if lz <= 0.0 { -1.7 } else { -1.7 + (end_cut + 1.7) * (lz / depth).min(1.0) };
         let lattice = (cut - g) * cell / (two_pi * 1.2);
         *v = band.max(lattice) as f32;
     }

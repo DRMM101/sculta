@@ -64,16 +64,40 @@ pub struct Blend {
     pub radius: Option<f64>,
     /// Size of one gyroid cell, mm.
     pub cell: f64,
-    /// How far the weave reaches into the soft side, mm.
-    pub depth: f64,
+    /// How far the weave reaches into the soft side, mm. Leave out to size it from the patch (see `depth_ratio`).
+    #[serde(default)]
+    pub depth: Option<f64>,
+    /// When `depth` is left out: the depth as a share of the patch's smaller width (default 0.4), because a bigger
+    /// muscle pulls harder and needs a deeper anchor. It is never less than one cell.
+    #[serde(default)]
+    pub depth_ratio: Option<f64>,
     /// Voxel size in mm; 0 picks about a tenth of a cell.
     #[serde(default = "zero")]
     pub voxel: f64,
+    /// Set when the soft part is infill (a gyroid lattice): the weave then takes the infill's cell and phase and ends
+    /// where the rigid network meets the infill sheet, so the anchor flows into the infill with no step.
+    #[serde(default)]
+    pub infill: Option<InfillMatch>,
+}
+
+/// The gyroid infill the soft part was given with `graded_lattice`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InfillMatch {
+    /// Cell size of the infill, mm (the weave uses this cell).
+    pub cell: f64,
+    /// Strut (sheet) thickness of the infill at the bone end, mm.
+    pub strut: f64,
+    /// Lowest corner of the bounding box the infill was cut from (the soft part before infill); defaults to the
+    /// soft part's own box, which is only right if the infill reaches its extremes.
+    #[serde(default)]
+    pub origin: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BlendReport {
     pub cell_mm: f64,
+    /// Depth used (given, or sized from the patch).
     pub depth_mm: f64,
     pub voxel_mm: f64,
     /// Volume moved from the soft solid to the rigid one.
@@ -96,20 +120,53 @@ pub fn add_blend(rigid: &PolyMesh, soft: &PolyMesh, blend: &Blend, op_id: u32) -
         (BlendShape::Rect, None, _) => return Err("blend: a rect patch needs `size`".into()),
         (BlendShape::Round, _, None) => return Err("blend: a round patch needs `radius`".into()),
     };
+    let patch_width = match shape {
+        PatchShape::Rect { half } => 2.0 * half[0].min(half[1]),
+        PatchShape::Round { radius } => 2.0 * radius,
+    };
+    let cell = blend.infill.as_ref().map_or(blend.cell, |i| i.cell);
+    let depth = match blend.depth {
+        Some(d) => d,
+        None => {
+            let ratio = blend.depth_ratio.unwrap_or(0.4);
+            if !(ratio.is_finite() && ratio > 0.0) {
+                return Err("blend: depth_ratio must be above zero".into());
+            }
+            (ratio * patch_width).max(cell)
+        }
+    };
+    let (phase, end_cut) = match &blend.infill {
+        None => (None, 1.7),
+        Some(i) => {
+            if !(i.cell.is_finite() && i.cell > 0.0 && i.strut.is_finite() && i.strut > 0.0 && i.strut < i.cell) {
+                return Err("blend: the infill needs a cell above zero and a strut thinner than the cell".into());
+            }
+            let o = i.origin.map_or_else(|| soft.aabb().min, |c| Vec3::new(c[0], c[1], c[2]));
+            // The infill sheet is |g| <= half the strut in field units: end the rigid network where it meets that.
+            (Some(o), (0.5 * i.strut * std::f64::consts::TAU * 1.2 / i.cell).min(1.5))
+        }
+    };
     // The weave reaches back into the rigid solid by half a cell so the two join over some depth.
-    let spec = PatchSpec { origin: o, frame: frame(n), shape, cell: blend.cell, depth: blend.depth, reach: (blend.cell * 0.5).max(0.5) };
+    let spec = PatchSpec { origin: o, frame: frame(n), shape, cell, depth, reach: (cell * 0.5).max(0.5), phase, end_cut };
     let (patch, voxel) = blend_patch_mesh(&spec, blend.voxel, op_id)?;
     let new_rigid = boolean_op(rigid, &patch, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
     let gained = vol(&new_rigid) - vol(rigid);
     let new_soft = boolean_op(soft, &patch, BoolOp::Difference, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
     let taken = vol(soft) - vol(&new_soft);
-    let slab = footprint * blend.depth;
+    let slab = footprint * depth;
     // Rooted: the patch has to run into the rigid solid, or the site is not on its surface.
     let inside = vol(&patch) - gained;
     if inside < footprint * spec.reach * 0.3 {
         return Err("blend: the site is not on the rigid solid's surface".into());
     }
-    if taken < gained * 0.95 || gained < slab * 0.05 {
+    // A solid soft side must fill the whole patch, and the match is tight because any weave that reaches past the soft
+    // solid leaves rigid material sticking out of it. An infill soft side is mostly air, so only some soft must be there.
+    let filled = if blend.infill.is_some() {
+        taken > slab * 0.02 && gained > slab * 0.05
+    } else {
+        gained - taken <= 0.5 + 1e-5 * slab && gained >= slab * 0.05
+    };
+    if !filled {
         return Err("blend: the soft solid does not fill the whole patch (it must be at least `depth` deep and wide here)".into());
     }
     for (name, m) in [("rigid", &new_rigid), ("soft", &new_soft)] {
@@ -117,7 +174,7 @@ pub fn add_blend(rigid: &PolyMesh, soft: &PolyMesh, blend: &Blend, op_id: u32) -
             return Err(format!("blend: the {name} solid is no longer a closed solid after weaving"));
         }
     }
-    Ok((new_rigid, new_soft, BlendReport { cell_mm: blend.cell, depth_mm: blend.depth, voxel_mm: voxel, volume_mm3: taken, rigid_share_pct: 100.0 * taken / slab }))
+    Ok((new_rigid, new_soft, BlendReport { cell_mm: cell, depth_mm: depth, voxel_mm: voxel, volume_mm3: taken, rigid_share_pct: 100.0 * taken / slab }))
 }
 
 /// A repeated lock laid out for you, for patches too small or too thin for a woven blend.
@@ -337,7 +394,7 @@ mod tests {
     #[test]
     fn a_woven_patch_swaps_material_and_keeps_both_solids_closed() {
         let (r, s) = pair();
-        let blend = Blend { at: top(), shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: 6.0, voxel: 0.5 };
+        let blend = Blend { at: top(), shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: Some(6.0), depth_ratio: None, voxel: 0.5, infill: None };
         let start = std::time::Instant::now();
         let (r2, s2, rep) = add_blend(&r, &s, &blend, 3).unwrap();
         assert!(start.elapsed().as_secs_f64() < 20.0, "weave took {:?}", start.elapsed());
@@ -345,20 +402,20 @@ mod tests {
         assert!(rep.rigid_share_pct > 25.0 && rep.rigid_share_pct < 75.0, "rigid share {}", rep.rigid_share_pct);
         assert!((vol(&r) + vol(&s) - vol(&r2) - vol(&s2)).abs() < 1.0);
         assert!(rep.voxel_mm > 0.0);
-        let round = Blend { at: top(), shape: BlendShape::Round, size: None, radius: Some(8.0), cell: 6.0, depth: 6.0, voxel: 0.5 };
+        let round = Blend { at: top(), shape: BlendShape::Round, size: None, radius: Some(8.0), cell: 6.0, depth: Some(6.0), depth_ratio: None, voxel: 0.5, infill: None };
         assert!(add_blend(&r, &s, &round, 3).is_ok());
     }
 
     #[test]
     fn a_woven_patch_is_refused_off_the_surface_or_where_the_soft_solid_is_too_thin() {
         let (r, s) = pair();
-        let off = Blend { at: Site { point: [0.0, 0.0, 5.0], normal: [0.0, 0.0, 1.0] }, shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: 6.0, voxel: 0.5 };
+        let off = Blend { at: Site { point: [0.0, 0.0, 5.0], normal: [0.0, 0.0, 1.0] }, shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: Some(6.0), depth_ratio: None, voxel: 0.5, infill: None };
         assert!(add_blend(&r, &s, &off, 3).is_err());
-        let deep = Blend { at: top(), shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: 14.0, voxel: 0.5 };
+        let deep = Blend { at: top(), shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: Some(14.0), depth_ratio: None, voxel: 0.5, infill: None };
         assert!(add_blend(&r, &s, &deep, 3).unwrap_err().contains("does not fill"));
-        let wide = Blend { at: Site { point: [18.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] }, shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: 6.0, voxel: 0.5 };
+        let wide = Blend { at: Site { point: [18.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0] }, shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: Some(6.0), depth_ratio: None, voxel: 0.5, infill: None };
         assert!(add_blend(&r, &s, &wide, 3).is_err());
-        let thin = Blend { at: top(), shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: 3.0, voxel: 0.5 };
+        let thin = Blend { at: top(), shape: BlendShape::Rect, size: Some([20.0, 20.0]), radius: None, cell: 6.0, depth: Some(3.0), depth_ratio: None, voxel: 0.5, infill: None };
         assert!(add_blend(&r, &s, &thin, 3).is_err());
     }
     #[test]
@@ -379,5 +436,53 @@ mod tests {
         assert!(tight.expand().is_err());
         let up = Pattern::RailsRow { at: top(), along: [0.0, 0.0, 1.0], count: 2, pitch: 8.0, neck: 2.0, head: 4.0, depth: 3.0, length: 20.0 };
         assert!(up.expand().is_err());
+    }
+    #[test]
+    fn the_anchor_gets_deeper_as_the_patch_gets_bigger() {
+        let (r, s) = pair();
+        let mk = |w: f64| Blend { at: top(), shape: BlendShape::Rect, size: Some([w, w]), radius: None, cell: 6.0, depth: None, depth_ratio: None, voxel: 0.8, infill: None };
+        let small = add_blend(&r, &s, &mk(16.0), 3).unwrap().2;
+        let big = add_blend(&r, &s, &mk(24.0), 3).unwrap().2;
+        assert!((small.depth_mm - 6.4).abs() < 1e-9 && (big.depth_mm - 9.6).abs() < 1e-9, "{} {}", small.depth_mm, big.depth_mm);
+        // Too big a patch wants more depth than the soft side has, and is refused rather than cut short.
+        assert!(add_blend(&r, &s, &mk(30.0), 3).is_err());
+        // A tiny patch never goes under one cell.
+        let tiny = Blend { size: Some([8.0, 8.0]), ..mk(8.0) };
+        assert!((add_blend(&r, &s, &tiny, 3).unwrap().2.depth_mm - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_weave_runs_into_the_soft_parts_infill_and_the_bone_stays_one_piece() {
+        use crate::sdf::{graded_lattice_mesh, LatticeKind, LatticeSpec};
+        let mut rigid = make_box(40.0, 40.0, 10.0, 1);
+        rigid.translate(Vec3::new(0.0, 0.0, -5.0));
+        let mut muscle = make_box(40.0, 40.0, 24.0, 2);
+        muscle.translate(Vec3::new(0.0, 0.0, 12.0));
+        let origin = muscle.aabb().min;
+        // Muscle infill: gyroid sheet, thick at the bone end and thinning away from it.
+        let infill = graded_lattice_mesh(&muscle, &LatticeSpec { cell: 6.0, strut: 2.0, shell: 1.0, kind: LatticeKind::Gyroid }, 2, 1.0, 0.5, false, 3).unwrap();
+        // Pieces counts closed shells, so it includes the sealed voids the thick infill leaves.
+        let before = MeshInvariants::compute(&infill).components;
+        let blend = Blend {
+            at: top(),
+            shape: BlendShape::Rect,
+            size: Some([20.0, 20.0]),
+            radius: None,
+            cell: 6.0,
+            depth: Some(10.0),
+            depth_ratio: None,
+            voxel: 0.5,
+            infill: Some(InfillMatch { cell: 6.0, strut: 2.0, origin: Some([origin.x, origin.y, origin.z]) }),
+        };
+        let (r2, s2, rep) = add_blend(&rigid, &infill, &blend, 4).unwrap();
+        assert!(rep.volume_mm3 > 0.0);
+        assert!(vol(&r2) > vol(&rigid) && vol(&s2) < vol(&infill));
+        // The bone with its weave is one piece, so nothing rigid floats free. The muscle gains separate soft pieces near
+        // the bone, where the weave leaves islands of soft entombed in the rigid network (they are supported on every
+        // side), but it keeps most of its material.
+        let (rc, sc) = (MeshInvariants::compute(&r2).components, MeshInvariants::compute(&s2).components);
+        assert_eq!(rc, 1, "bone has {rc} pieces");
+        assert!(sc >= before, "muscle {sc} pieces vs {before} for the infill alone");
+        assert!(vol(&s2) > 0.8 * vol(&infill));
     }
 }

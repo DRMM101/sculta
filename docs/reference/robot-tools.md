@@ -217,10 +217,13 @@ Different sizes and shapes of interface want different locks. All of these go in
               "cell": 6, "depth": 6, "voxel": 0.5 } ]
 ```
 
-- A round patch uses `"shape": "round", "radius": 8`. `depth` must be at least one cell; the soft solid must fill the whole patch at least `depth` deep, or it is refused.
+- A round patch uses `"shape": "round", "radius": 8`. `depth` must be at least one cell; the soft solid must fill the whole patch at least `depth` deep, or it is refused (a weave that would poke out of the soft solid is not allowed).
+- **Depth scales with size.** Leave `depth` out and it is `depth_ratio` (default 0.4) times the patch's smaller width, never under one cell: a 20 mm patch gets 8 mm, a 40 mm patch 16 mm. A bigger muscle pulls harder and needs a deeper anchor; set `depth` yourself to override.
+- **Soft into hard.** `rigid` and `soft` only say which part grows into which. Swap them and the soft part grows posts, rails or a weave into the hard one (a tendon into bone). Two calls, one each way, give a two-sided join.
+- **Into infill.** When the soft part has gyroid infill (from `graded_lattice`), add `"infill": {"cell": 6, "strut": 2.0, "origin": [x, y, z]}` to the blend. The weave then uses the infill's cell and counts its phase from `origin` (the lowest corner of the box the infill was cut from; default the soft part's own box), and it ends where the rigid network meets the infill sheet, so the anchor runs into the infill with no step. The fill check then only needs some soft material in the patch, because infill is mostly air. Grade the infill thicker toward the bone with `graded_lattice`'s `strut_end`.
 - The status becomes `blended`. Each blend reports `volume_mm3` moved and `rigid_share_pct` (about half for a full-depth weave).
 - A cell under four times `min_feature`, or a voxel coarser than a sixth of a cell, produces a warning.
-- Limits: the surface is taken as flat across a patch, so lay curved interfaces out as several patches; the weave's strength is not tested; the rigid network ends in islands near the tip where the weave thins out. A conformal weave that follows a curved interface, and a mix-ratio map for printers that can blend per voxel, are not built.
+- Limits: the surface is taken as flat across a patch, so lay curved interfaces out as several patches; the weave's strength is not tested; the rigid network ends in islands near the tip where the weave thins out; with infill, the weave leaves small islands of soft entombed in the rigid network near the bone (supported on every side), so the soft part reports more separate pieces than the infill alone; a two-sided weave in one pass (soft fingers into the hard part) is not built. A conformal weave that follows a curved interface, and a mix-ratio map for printers that can blend per voxel, are not built.
 
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 
