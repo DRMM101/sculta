@@ -1,0 +1,443 @@
+// Copyright © 2026 D.R.M Manthorpe. All rights reserved.
+// Proprietary and confidential. Unauthorised copying, modification,
+// or distribution is strictly prohibited.
+//
+// Multi-material print plan for a scene whose parts are each made of one material: which materials are present in
+// every layer, the swap schedule and what it costs in purge and time, enclosed voids that need a drain hole (with a
+// suggested site), and soft walls thin enough to tear.
+
+use serde::{Deserialize, Serialize};
+use sculta_core::math::Vec3;
+use sculta_core::mesh::PolyMesh;
+
+use crate::bvh::TriBvh;
+use crate::profiles::{MaterialProfile, PrinterProfile, Tech};
+
+/// Layers the plan will cover.
+const MAX_LAYERS: usize = 50_000;
+/// Materials the layer bitmask holds.
+const MAX_MATERIALS: usize = 32;
+/// Soft materials with no stated limit are flagged below this wall, mm.
+const DEFAULT_TEAR_WALL_MM: f64 = 0.8;
+
+fn zero() -> f64 {
+    0.0
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanMaterial {
+    pub name: String,
+    /// Scene parts made of this material.
+    pub parts: Vec<String>,
+    /// A soft material is checked for walls thin enough to tear.
+    #[serde(default)]
+    pub soft: bool,
+    /// Thinnest wall this material holds, mm (default 0.8 for a soft material).
+    #[serde(default)]
+    pub tear_min_wall_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanPause {
+    /// Pause after this many layers have printed (a component goes in here: see the pocket's `insertion`).
+    pub after_layer: u32,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanSpec {
+    pub materials: Vec<PlanMaterial>,
+    /// Layer height, mm; the printer's default when left out.
+    #[serde(default)]
+    pub layer_height: Option<f64>,
+    #[serde(default)]
+    pub pauses: Vec<PlanPause>,
+    /// Override the printer's purge per swap, mm^3.
+    #[serde(default)]
+    pub purge_mm3_per_swap: Option<f64>,
+    /// Override the printer's time per swap, s.
+    #[serde(default)]
+    pub swap_time_s: Option<f64>,
+    /// Voxel size for the thin-wall check, mm; 0 picks one.
+    #[serde(default = "zero")]
+    pub thickness_voxel: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MaterialUse {
+    pub name: String,
+    pub parts: Vec<String>,
+    pub first_layer: usize,
+    pub last_layer: usize,
+    pub layers_present: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Swap {
+    pub layer: usize,
+    pub z_mm: f64,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlannedPause {
+    pub after_layer: u32,
+    pub z_mm: f64,
+    pub note: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DrainSite {
+    /// A point on the outside of the part below the void, and the outward normal there: use as a `hole` site.
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
+    /// Depth a `hole` needs to break into the void, mm.
+    pub depth_mm: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Void {
+    pub part: String,
+    pub volume_mm3: f64,
+    pub centre: [f64; 3],
+    /// The part that fills it, when another part sits inside (then it is not a problem).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filled_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drain: Option<DrainSite>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ThinSoft {
+    pub part: String,
+    pub material: String,
+    pub min_wall_mm: f64,
+    pub tear_limit_mm: f64,
+    pub faces_below: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlanReport {
+    pub layer_height_mm: f64,
+    pub layers: usize,
+    /// Materials in the order they are first printed.
+    pub material_order: Vec<String>,
+    pub materials: Vec<MaterialUse>,
+    pub swap_count: usize,
+    /// The first swaps in print order (the rest are counted, not listed).
+    pub swaps: Vec<Swap>,
+    pub purge_mm3_per_swap: f64,
+    pub purge_volume_mm3: f64,
+    pub purge_mass_g: f64,
+    pub swap_time_min: f64,
+    pub pauses: Vec<PlannedPause>,
+    pub voids: Vec<Void>,
+    pub thin_soft: Vec<ThinSoft>,
+    pub warnings: Vec<String>,
+}
+
+/// Swaps listed in the report before it just counts.
+const LIST_SWAPS: usize = 200;
+
+fn tri_volume(m: &PolyMesh, ia: usize, ib: usize, ic: usize) -> f64 {
+    m.verts[ia].dot(m.verts[ib].cross(m.verts[ic])) / 6.0
+}
+
+/// Closed shells of a mesh (faces joined through shared vertices) as `(signed volume, face indices)`.
+/// An outer surface is positive; a void inside the material is a negative shell.
+fn shells(m: &PolyMesh) -> Vec<(f64, Vec<usize>)> {
+    let n = m.verts.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for f in &m.faces {
+        let first = f.verts[0];
+        for &v in &f.verts[1..] {
+            let (a, b) = (find(&mut parent, first), find(&mut parent, v));
+            if a != b {
+                parent[a] = b;
+            }
+        }
+    }
+    let mut by_root: std::collections::BTreeMap<usize, (f64, Vec<usize>)> = std::collections::BTreeMap::new();
+    for (fi, f) in m.faces.iter().enumerate() {
+        let root = find(&mut parent, f.verts[0]);
+        let e = by_root.entry(root).or_insert((0.0, Vec::new()));
+        for [a, b, c] in m.triangulate_face(fi) {
+            e.0 += tri_volume(m, a, b, c);
+        }
+        e.1.push(fi);
+    }
+    by_root.into_values().collect()
+}
+
+/// Whether `p` lies inside the solid `bvh` was built from (ray crossings, odd = inside).
+fn inside(bvh: &TriBvh, p: Vec3) -> bool {
+    // A skew direction so the ray does not run along a mesh edge or face.
+    let d = Vec3::new(0.577_350_3, 0.577_350_1, 0.577_349_9).normalized();
+    let (mut o, mut crossings) = (p, 0usize);
+    for _ in 0..10_000 {
+        match bvh.raycast_min_t(o, d, 1e-7, None) {
+            Some(h) => {
+                crossings += 1;
+                o = h.point + d * 1e-6;
+            }
+            None => break,
+        }
+    }
+    crossings % 2 == 1
+}
+
+impl crate::LoadedInput {
+    /// Plans the print of a scene (mm input) whose parts are each one material.
+    pub fn print_plan(&self, printer: &PrinterProfile, material: &MaterialProfile, spec: &PlanSpec) -> Result<PlanReport, String> {
+        if spec.materials.is_empty() || spec.materials.len() > MAX_MATERIALS {
+            return Err(format!("plan: list between 1 and {MAX_MATERIALS} materials"));
+        }
+        let lh = spec.layer_height.unwrap_or(printer.default_layer_height_mm);
+        if !(lh.is_finite() && lh > 0.0) {
+            return Err("plan: layer height must be above zero".into());
+        }
+        let scene_parts = crate::harness::part_names(self);
+        let mut mat_of: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for (mi, m) in spec.materials.iter().enumerate() {
+            for p in &m.parts {
+                if !scene_parts.contains(p) {
+                    return Err(format!("plan: material '{}' names part '{p}', which is not in the scene", m.name));
+                }
+                if mat_of.insert(p.as_str(), mi).is_some() {
+                    return Err(format!("plan: part '{p}' is listed under two materials"));
+                }
+            }
+        }
+        if let Some(p) = scene_parts.iter().find(|p| !mat_of.contains_key(p.as_str())) {
+            return Err(format!("plan: part '{p}' has no material; list it under one"));
+        }
+        let names: Vec<String> = spec.materials.iter().map(|m| m.name.clone()).collect();
+        let meshes: Vec<(String, usize, PolyMesh)> = scene_parts.iter().map(|p| Ok((p.clone(), mat_of[p.as_str()], self.pick_part(Some(p))?))).collect::<Result<_, String>>()?;
+        let mut warnings = Vec::new();
+
+        // Layers and which materials are in each one.
+        let (mut z0, mut z1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (_, _, m) in &meshes {
+            for v in &m.verts {
+                z0 = z0.min(v.z);
+                z1 = z1.max(v.z);
+            }
+        }
+        if !(z0.is_finite() && z1 > z0) {
+            return Err("plan: the parts have no height".into());
+        }
+        let mut layers = ((z1 - z0) / lh).ceil() as usize;
+        let mut eff = lh;
+        if layers > MAX_LAYERS {
+            layers = MAX_LAYERS;
+            eff = (z1 - z0) / MAX_LAYERS as f64;
+            warnings.push(format!("{} layers is more than the plan covers; it is computed at {eff:.3} mm layers", ((z1 - z0) / lh).ceil() as usize));
+        }
+        let layers = layers.max(1);
+        let mut diff = vec![vec![0i32; layers + 1]; spec.materials.len()];
+        for (_, mi, m) in &meshes {
+            for fi in 0..m.faces.len() {
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for &v in &m.faces[fi].verts {
+                    lo = lo.min(m.verts[v].z);
+                    hi = hi.max(m.verts[v].z);
+                }
+                let l0 = (((lo - z0) / eff).floor().max(0.0) as usize).min(layers - 1);
+                let l1 = (((hi - z0) / eff).floor().max(0.0) as usize).min(layers - 1);
+                diff[*mi][l0] += 1;
+                diff[*mi][l1 + 1] -= 1;
+            }
+        }
+        let mut present = vec![0u32; layers];
+        let mut uses: Vec<(usize, usize, usize)> = vec![(usize::MAX, 0, 0); spec.materials.len()];
+        for (mi, d) in diff.iter().enumerate() {
+            let mut run = 0;
+            for (l, slot) in present.iter_mut().enumerate() {
+                run += d[l];
+                if run > 0 {
+                    *slot |= 1 << mi;
+                    uses[mi].0 = uses[mi].0.min(l);
+                    uses[mi].1 = l;
+                    uses[mi].2 += 1;
+                }
+            }
+        }
+
+        // Swap schedule: in each layer start on the loaded material if it is there, and end on one the next layer needs.
+        let mut swaps_all: Vec<(usize, usize, usize)> = Vec::new();
+        let mut cur: Option<usize> = None;
+        let mut order_seen: Vec<usize> = Vec::new();
+        for l in 0..layers {
+            let set = present[l];
+            if set == 0 {
+                continue;
+            }
+            let members: Vec<usize> = (0..spec.materials.len()).filter(|m| set & (1 << m) != 0).collect();
+            for &m in &members {
+                if !order_seen.contains(&m) {
+                    order_seen.push(m);
+                }
+            }
+            let next = present[l + 1..].iter().copied().find(|&s| s != 0).unwrap_or(0);
+            let mut seq: Vec<usize> = Vec::new();
+            if let Some(c) = cur.filter(|c| members.contains(c)) {
+                seq.push(c);
+            }
+            let mut rest: Vec<usize> = members.iter().copied().filter(|m| !seq.contains(m)).collect();
+            // The last one printed is whichever the next layer needs, so it does not have to be swapped back.
+            rest.sort_by_key(|m| u8::from(next & (1 << m) == 0));
+            rest.reverse();
+            seq.extend(rest);
+            for &m in &seq {
+                if let Some(c) = cur {
+                    if c != m {
+                        swaps_all.push((l, c, m));
+                    }
+                }
+                cur = Some(m);
+            }
+        }
+        let swap_count = swaps_all.len();
+        let layer_z = |l: usize| z0 + l as f64 * eff;
+        let swaps: Vec<Swap> = swaps_all.iter().take(LIST_SWAPS).map(|&(l, a, b)| Swap { layer: l, z_mm: layer_z(l), from: names[a].clone(), to: names[b].clone() }).collect();
+
+        // Cost of the swaps.
+        let n_used = order_seen.len();
+        let (mut purge_each, mut time_each) = if n_used <= 1 || !printer.purge.supported {
+            (0.0, 0.0)
+        } else if printer.toolheads > 1 && (printer.toolheads as usize) < n_used {
+            (450.0, 55.0)
+        } else {
+            (printer.purge.purge_volume_mm3_per_swap, printer.purge.swap_time_s)
+        };
+        if n_used > 1 && !printer.purge.supported && spec.purge_mm3_per_swap.is_none() {
+            warnings.push(format!("'{}' has no purge model, so purge and swap time read zero; give purge_mm3_per_swap and swap_time_s", printer.id));
+        }
+        if let Some(v) = spec.purge_mm3_per_swap {
+            purge_each = v.max(0.0);
+        }
+        if let Some(v) = spec.swap_time_s {
+            time_each = v.max(0.0);
+        }
+        if n_used > printer.multi_material_slots as usize {
+            warnings.push(format!("{n_used} materials are used but '{}' has {} slot(s)", printer.id, printer.multi_material_slots));
+        }
+        let purge_volume = swap_count as f64 * purge_each;
+        let purge_mass = purge_volume * 1e-3 * material.density_g_cm3;
+
+        // Pauses.
+        let mut pauses = Vec::new();
+        for p in &spec.pauses {
+            if p.after_layer as usize > layers {
+                return Err(format!("plan: a pause after layer {} is beyond the last layer ({layers})", p.after_layer));
+            }
+            pauses.push(PlannedPause { after_layer: p.after_layer, z_mm: layer_z(p.after_layer as usize), note: p.note.clone() });
+        }
+        pauses.sort_by_key(|p| p.after_layer);
+
+        // Enclosed voids: negative shells. Filled when another part sits in them.
+        let bvhs: Vec<TriBvh> = meshes.iter().map(|(_, _, m)| TriBvh::build(m)).collect();
+        let mut voids = Vec::new();
+        for (pi, (pname, _, m)) in meshes.iter().enumerate() {
+            for (vol, faces) in shells(m) {
+                if vol >= -1e-6 {
+                    continue;
+                }
+                let mut centre = Vec3::ZERO;
+                let mut weight = 0.0;
+                let mut best = (0.0, faces[0]);
+                for &fi in &faces {
+                    let a = m.face_area(fi);
+                    centre += m.face_centroid(fi) * a;
+                    weight += a;
+                    if a > best.0 {
+                        best = (a, fi);
+                    }
+                }
+                let centre = centre * (1.0 / weight.max(1e-12));
+                // Points that lie in the void itself (not in this part's material): its centre when that is empty, and a
+                // point just off its biggest face, on the empty side.
+                let (fc, fnrm) = (m.face_centroid(best.1), m.face_normal(best.1));
+                let mut wall = fc + fnrm * 0.05;
+                if inside(&bvhs[pi], wall) {
+                    wall = fc - fnrm * 0.05;
+                }
+                let probes: Vec<Vec3> = [centre, wall].into_iter().filter(|p| !inside(&bvhs[pi], *p)).collect();
+                let filled_by = meshes.iter().enumerate().find(|(qi, _)| *qi != pi && probes.iter().any(|p| inside(&bvhs[*qi], *p))).map(|(_, (n, _, _))| n.clone());
+                // Drain: the lowest point of the void, straight down through the wall to the outside.
+                let drain = if filled_by.is_some() {
+                    None
+                } else {
+                    let low = faces.iter().flat_map(|&fi| m.faces[fi].verts.iter().copied()).map(|v| m.verts[v]).fold(None::<Vec3>, |a, v| match a {
+                        Some(b) if b.z <= v.z => Some(b),
+                        _ => Some(v),
+                    });
+                    low.and_then(|low| {
+                        let down = Vec3::new(0.0, 0.0, -1.0);
+                        let hit = bvhs[pi].raycast_min_t(low + down * 0.01, down, 1e-7, None)?;
+                        let n = if hit.normal.dot(down) > 0.0 { hit.normal } else { hit.normal * -1.0 };
+                        Some(DrainSite { point: [hit.point.x, hit.point.y, hit.point.z], normal: [n.x, n.y, n.z], depth_mm: hit.t + 0.5 })
+                    })
+                };
+                if filled_by.is_none() {
+                    let why = match printer.tech {
+                        Tech::Fdm => "supports or loose filament would be trapped inside",
+                        _ => "resin or powder would be trapped inside",
+                    };
+                    warnings.push(format!("'{pname}' has an enclosed void of {:.0} mm3 that no part fills: {why}; add a drain hole{}", -vol, if drain.is_some() { " (a site is suggested)" } else { "" }));
+                }
+                voids.push(Void { part: pname.clone(), volume_mm3: -vol, centre: [centre.x, centre.y, centre.z], filled_by, drain });
+            }
+        }
+
+        // Soft walls that could tear.
+        let mut thin_soft = Vec::new();
+        for m in spec.materials.iter().filter(|m| m.soft) {
+            let limit = m.tear_min_wall_mm.unwrap_or(DEFAULT_TEAR_WALL_MM);
+            if !(limit.is_finite() && limit > 0.0) {
+                return Err(format!("plan: '{}' needs a tear wall above zero", m.name));
+            }
+            for p in &m.parts {
+                let rep = self.thickness_report(Some(p), (limit * 4.0).max(4.0), spec.thickness_voxel, Some(limit))?;
+                let below = rep.below_count.unwrap_or(0);
+                if below > 0 {
+                    warnings.push(format!("soft part '{p}' has {below} face(s) with a wall under the {limit:.2} mm tear limit (thinnest {:.2} mm)", rep.min_mm));
+                    thin_soft.push(ThinSoft { part: p.clone(), material: m.name.clone(), min_wall_mm: rep.min_mm, tear_limit_mm: limit, faces_below: below });
+                }
+            }
+        }
+
+        let materials = order_seen
+            .iter()
+            .map(|&mi| MaterialUse { name: names[mi].clone(), parts: spec.materials[mi].parts.clone(), first_layer: uses[mi].0, last_layer: uses[mi].1, layers_present: uses[mi].2 })
+            .collect();
+        Ok(PlanReport {
+            layer_height_mm: eff,
+            layers,
+            material_order: order_seen.iter().map(|&m| names[m].clone()).collect(),
+            materials,
+            swap_count,
+            swaps,
+            purge_mm3_per_swap: purge_each,
+            purge_volume_mm3: purge_volume,
+            purge_mass_g: purge_mass,
+            swap_time_min: swap_count as f64 * time_each / 60.0,
+            pauses,
+            voids,
+            thin_soft,
+            warnings,
+        })
+    }
+}

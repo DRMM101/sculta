@@ -246,6 +246,27 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_plan",
+            "description": "Plan a multi-material print of a scene whose parts are each one material. materials: [{name, parts:[scene part names], soft? (checked for tear), tear_min_wall_mm? (default 0.8)}]; every part must be listed once. layer_height? (printer default), pauses?: [{after_layer, note}] (where components are dropped in), purge_mm3_per_swap? and swap_time_s? to override the printer. Reports each material's first and last layer, the order they are first printed, the swap schedule (planned to end each layer on the material the next layer needs) with swap count, purge volume and mass and swap time; enclosed voids that no part fills, each with a suggested drain site you can pass to a hole op; and soft walls under the tear limit. The first material loaded costs no swap.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "materials": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "parts": { "type": "array", "items": { "type": "string" } }, "soft": { "type": "boolean" }, "tear_min_wall_mm": { "type": "number" } }, "required": ["name", "parts"] } },
+                    "layer_height": { "type": "number" },
+                    "pauses": { "type": "array", "items": { "type": "object" } },
+                    "purge_mm3_per_swap": { "type": "number" },
+                    "swap_time_s": { "type": "number" },
+                    "thickness_voxel": { "type": "number" },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" },
+                    "printer": { "type": "string" },
+                    "material": { "type": "string" }
+                },
+                "required": ["input", "materials"]
+            }
+        },
+        {
             "name": "print_split",
             "description": "Split a part along a plane for printing in pieces. Half a is on the side the normal points to. keys: pin (a round pin on half a with a socket of radius + clearance in half b) and bolt (a hole through both halves). A key that is not inside the part, or a result that is not a closed solid, is refused. Writes half_a.stl and half_b.stl under out_dir.",
             "inputSchema": {
@@ -829,6 +850,19 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
     .map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_plan(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let common = resolve_common(args, opts)?;
+    let mut spec = serde_json::Map::new();
+    for k in ["materials", "layer_height", "pauses", "purge_mm3_per_swap", "swap_time_s", "thickness_voxel"] {
+        if let Some(v) = args.get(k) {
+            spec.insert(k.to_string(), v.clone());
+        }
+    }
+    let spec: crate::plan::PlanSpec = serde_json::from_value(Value::Object(spec)).map_err(|e| format!("plan spec is invalid: {e}"))?;
+    let rep = common.loaded_mm.print_plan(common.printer, common.material, &spec)?;
+    serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_stiffness(args: &Value) -> std::result::Result<String, String> {
     let mut spec = serde_json::Map::new();
     for k in ["lattices", "layers"] {
@@ -966,6 +1000,7 @@ fn handle_tool_call(
         "print_interface" => handle_print_interface(args, opts),
         "print_harness" => handle_print_harness(args, opts),
         "print_stiffness" => handle_print_stiffness(args),
+        "print_plan" => handle_print_plan(args, opts),
         "print_features" => handle_print_features(args, opts),
         "print_thickness" => handle_print_thickness(args, opts),
         "print_prep" => handle_print_prep(args, opts),

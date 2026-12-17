@@ -189,7 +189,7 @@ fn point_at_arc(path: &[Vec3], s: f64) -> Vec3 {
     path[path.len() - 1]
 }
 
-fn part_names(input: &crate::LoadedInput) -> Vec<String> {
+pub(crate) fn part_names(input: &crate::LoadedInput) -> Vec<String> {
     match &input.geometry {
         crate::LoadedGeometry::Scene(s) => s.placed_nodes().map(|n| n.name.to_string()).collect(),
         crate::LoadedGeometry::Mesh(_) => vec!["part".into()],

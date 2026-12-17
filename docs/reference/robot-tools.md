@@ -283,6 +283,27 @@ Needs no geometry. Compares graded lattices and layer stacks:
 - **Layers** (bottom to top, perfectly bonded): through-thickness modulus (series), in-plane modulus (side by side), the neutral axis and the flexural rigidity per mm of width, N*mm^2 per mm.
 - These are design estimates for comparing options. Calibrate against a printed test piece before relying on a number. Not modelled: stress limits, buckling, creep, anisotropy from print direction.
 
+## Multi-material print plan (`sculta-print plan`, MCP `print_plan`)
+
+For a scene whose parts are each made of one material (the layer stack, an interface pair, a case with a core): which materials are in each layer, what the swaps cost, voids that trap supports or resin, and soft walls that could tear.
+
+```json
+{ "materials": [ { "name": "PLA", "parts": ["frame", "case"] },
+                 { "name": "TPU", "parts": ["skin"], "soft": true, "tear_min_wall_mm": 0.8 } ],
+  "layer_height": 0.2, "pauses": [ { "after_layer": 120, "note": "drop in the battery" } ] }
+```
+
+```
+sculta-print plan scene.sculta --spec plan.json --printer <id> --unit mm
+```
+
+- Every part must be listed under exactly one material. Parts are assumed already oriented with z up.
+- **Swaps.** The materials present in each layer come from the parts' faces (as in the DFM check). The schedule starts each layer on the loaded material and ends on one the next layer needs, so it does not swap back needlessly. The first material loaded costs no swap. The report gives the swap count, the first 200 swaps (layer, height, from, to), purge volume and mass, and swap time, from the printer's purge model (`purge_mm3_per_swap` and `swap_time_s` override it; a printer with no purge model warns). Using more materials than the printer has slots warns.
+- **Voids.** A closed cavity inside a part (a hollowed case) is reported with its volume and centre. If another part sits in it, `filled_by` names it and nothing is flagged. Otherwise it warns that supports or resin would be trapped and suggests a `drain` site: the outside of the part straight below the void's lowest point, with the outward normal and the depth to break through. Pass it to a `hole` op in `features` and plan again to confirm.
+- **Tear.** For `soft` materials the wall thickness is measured (as in `thickness`) and parts with faces under the tear limit are listed with their thinnest wall.
+- **Pauses** from the spec are carried into the report with their height; set them from the pocket's `insertion.pause_after_layer`.
+- Limits: layer contents come from face heights, not slicing, so a layer is marked if any face of a part touches it; the plan does not model purge towers, print time apart from swaps, or the purge saved by a tool-changer; a void partly filled by a smaller part counts as filled.
+
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 
 ```

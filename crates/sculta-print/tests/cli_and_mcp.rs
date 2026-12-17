@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (15 tools)
+    // 3. tools/list (16 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -2367,6 +2367,103 @@ fn test_stiffness_cli_and_mcp_grade_monotonically_and_match_a_layer_stack() {
     let m = run_mcp_calls(&[], &[("print_stiffness", json!({"layers": [{"name":"a","thickness":3,"e_mpa":200}]}))]);
     assert!(!m[0].0, "{}", m[0].1);
     assert!(m[0].1.contains("flexural_rigidity"));
+}
+
+#[test]
+fn test_plan_counts_swaps_and_purge_flags_voids_with_a_drain_site_and_thin_soft_walls() {
+    let dir = TempDirGuard::new("plan");
+    let spec = dir.join("spec.json");
+    let write_scene = |name: &str, body: &str| {
+        let f = dir.join(name);
+        std::fs::write(&f, body).unwrap();
+        f
+    };
+    let run = |scene: &std::path::Path, body: &str| {
+        std::fs::write(&spec, body).unwrap();
+        run_cli(&["plan", scene.to_str().unwrap(), "--spec", spec.to_str().unwrap(), "--unit", "mm"], None)
+    };
+    let err = |r: &std::process::Output| String::from_utf8_lossy(&r.stderr).to_string();
+    let base = r#""layer_height":0.2,"purge_mm3_per_swap":300,"swap_time_s":40"#;
+
+    // A rigid block under a soft block: one swap, so 300 mm3 of purge and 40 s, with rigid printed first.
+    let two = write_scene("two.sculta", "rigid = box(40, 40, 10, at=(0, 0, 0), z0=0)\nsoft = box(40, 40, 10, at=(0, 0, 0), z0=10)");
+    let mats = r#""materials":[{"name":"PLA","parts":["rigid"]},{"name":"TPU","parts":["soft"],"soft":true}]"#;
+    let r = run(&two, &format!("{{{mats},{base}}}"));
+    assert!(r.status.success(), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["layers"], 100);
+    assert_eq!(v["swap_count"], 1, "{v}");
+    assert_eq!(v["material_order"], json!(["PLA", "TPU"]));
+    assert!((v["purge_volume_mm3"].as_f64().unwrap() - 300.0).abs() < 1e-9);
+    assert!((v["swap_time_min"].as_f64().unwrap() - 40.0 / 60.0).abs() < 1e-9);
+    assert_eq!(v["swaps"][0]["from"], "PLA");
+    assert_eq!(v["swaps"][0]["to"], "TPU");
+    assert!((v["swaps"][0]["z_mm"].as_f64().unwrap() - 10.0).abs() < 0.21, "{v}");
+    assert!(v["voids"].as_array().unwrap().is_empty() && v["thin_soft"].as_array().unwrap().is_empty());
+
+    // Rigid, soft, rigid: two swaps; a pause is carried through.
+    let three = write_scene("three.sculta", "a1 = box(40, 40, 10, at=(0, 0, 0), z0=0)\nb = box(40, 40, 10, at=(0, 0, 0), z0=10)\na3 = box(40, 40, 10, at=(0, 0, 0), z0=20)");
+    let mats3 = r#""materials":[{"name":"PLA","parts":["a1","a3"]},{"name":"TPU","parts":["b"]}]"#;
+    let r = run(&three, &format!(r#"{{{mats3},{base},"pauses":[{{"after_layer":50,"note":"drop in the battery"}}]}}"#));
+    assert!(r.status.success(), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["swap_count"], 2, "{v}");
+    assert_eq!(v["pauses"][0]["note"], "drop in the battery");
+    assert!((v["pauses"][0]["z_mm"].as_f64().unwrap() - 10.0).abs() < 0.21);
+
+    // A hollow case: the closed void is flagged with a drain site at the bottom, unless a core part fills it.
+    let hollow = write_scene("hollow.sculta", "case = box(30, 30, 30, at=(0, 0, 0), z0=-15) | hollow(3)");
+    let case = r#""materials":[{"name":"PLA","parts":["case"]}]"#;
+    let start = std::time::Instant::now();
+    let r = run(&hollow, &format!("{{{case},{base}}}"));
+    assert!(start.elapsed().as_secs_f64() < 20.0, "plan took {:?}", start.elapsed());
+    assert!(r.status.success(), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    let voids = v["voids"].as_array().unwrap();
+    assert_eq!(voids.len(), 1, "{v}");
+    assert!((voids[0]["volume_mm3"].as_f64().unwrap() - 13824.0).abs() / 13824.0 < 0.1, "{v}");
+    assert!(voids[0].get("filled_by").is_none());
+    let drain = &voids[0]["drain"];
+    assert!((drain["point"][2].as_f64().unwrap() + 15.0).abs() < 0.5 && drain["normal"][2].as_f64().unwrap() < -0.9, "{v}");
+    assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("enclosed void")));
+    // Cut a hole at the suggested site with `features` and plan again: the void is open to the outside, so no longer a trap.
+    let hole = serde_json::json!({"ops":[{"op":"hole","at":{"point":drain["point"],"normal":drain["normal"]},"radius":1.5,"depth":drain["depth_mm"]}]});
+    std::fs::write(&spec, hole.to_string()).unwrap();
+    let drained = dir.join("drained.stl");
+    let f = run_cli(&["features", hollow.to_str().unwrap(), "--part", "case", "--spec", spec.to_str().unwrap(), "--out", drained.to_str().unwrap(), "--unit", "mm"], None);
+    assert!(f.status.success(), "{}", err(&f));
+    let r = run(&drained, r#"{"materials":[{"name":"PLA","parts":["part"]}],"layer_height":0.2,"purge_mm3_per_swap":300}"#);
+    assert!(r.status.success(), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert!(v["voids"].as_array().unwrap().is_empty(), "the drain hole should open the void: {v}");
+    let filled = write_scene("filled.sculta", "case = box(30, 30, 30, at=(0, 0, 0), z0=-15) | hollow(3)\ncore = box(24, 24, 24, at=(0, 0, 0), z0=-12)");
+    let both = r#""materials":[{"name":"PLA","parts":["case"]},{"name":"TPU","parts":["core"],"soft":true}]"#;
+    let r = run(&filled, &format!("{{{both},{base}}}"));
+    assert!(r.status.success(), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["voids"][0]["filled_by"], "core", "{v}");
+    assert!(!v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("enclosed void")), "{v}");
+
+    // A soft sheet under the tear limit is flagged; at the limit it is not.
+    let sheet = write_scene("sheet.sculta", "rigid = box(40, 40, 10, at=(0, 0, 0), z0=0)\nskin = box(40, 40, 0.5, at=(0, 0, 0), z0=10)");
+    let sm = |limit: f64| format!(r#"{{"materials":[{{"name":"PLA","parts":["rigid"]}},{{"name":"TPU","parts":["skin"],"soft":true,"tear_min_wall_mm":{limit}}}],{base},"thickness_voxel":0.1}}"#);
+    let r = run(&sheet, &sm(0.8));
+    assert!(r.status.success(), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["thin_soft"][0]["part"], "skin", "{v}");
+    assert!(v["thin_soft"][0]["min_wall_mm"].as_f64().unwrap() < 0.8);
+    let r = run(&sheet, &sm(0.3));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert!(v["thin_soft"].as_array().unwrap().is_empty(), "{v}");
+
+    // Every part needs one material; unknown and doubled parts are refused.
+    assert!(!run(&two, &format!(r#"{{"materials":[{{"name":"PLA","parts":["rigid"]}}],{base}}}"#)).status.success());
+    assert!(!run(&two, &format!(r#"{{"materials":[{{"name":"A","parts":["rigid","soft"]}},{{"name":"B","parts":["soft"]}}],{base}}}"#)).status.success());
+    assert!(!run(&two, &format!(r#"{{"materials":[{{"name":"A","parts":["rigid","soft","ghost"]}}],{base}}}"#)).status.success());
+    // MCP
+    let m = run_mcp_calls(&[], &[("print_plan", json!({"input": two.to_str().unwrap(), "unit": "mm", "layer_height": 0.2, "purge_mm3_per_swap": 300, "materials": [{"name":"PLA","parts":["rigid"]},{"name":"TPU","parts":["soft"],"soft":true}]}))]);
+    assert!(!m[0].0, "{}", m[0].1);
+    assert!(m[0].1.contains("swap_count"));
 }
 
 #[test]
