@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (17 tools)
+    // 3. tools/list (18 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_assembly", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_assembly", "print_skin", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -2537,6 +2537,73 @@ fn test_assembly_orders_a_buried_core_checks_screw_access_and_reports_a_sealed_c
     let m = run_mcp_calls(&[], &[("print_assembly", json!({"input": f.to_str().unwrap(), "unit": "mm"}))]);
     assert!(!m[0].0, "{}", m[0].1);
     assert!(m[0].1.contains("free_directions"));
+}
+
+#[test]
+fn test_skin_stretch_grows_with_the_bend_and_a_clear_skin_passes() {
+    let dir = TempDirGuard::new("skin");
+    let spec = dir.join("spec.json");
+    let scene = dir.join("finger.sculta");
+    // A hinge at x=0 about y, a sleeve over both links, and a thin patch lying on the distal link.
+    std::fs::write(
+        &scene,
+        "proximal = box(30, 12, 12, at=(-15, 0, 0))\ndistal = box(30, 12, 12, at=(15, 0, 0))\n\
+         sleeve = box(60, 16, 16, at=(0, 0, 0))\npatch = box(20, 12, 1, at=(20, 0, 6.5))",
+    )
+    .unwrap();
+    let joints = r#""joints":{"joints":[{"name":"knuckle","type":"revolute","parent":"proximal","child":"distal","origin":[0,0,0],"axis":[0,1,0],"lower":0,"upper":90}]}"#;
+    let run = |body: &str| {
+        std::fs::write(&spec, body).unwrap();
+        run_cli(&["skin", scene.to_str().unwrap(), "--spec", spec.to_str().unwrap(), "--unit", "mm"], None)
+    };
+    let err = |r: &std::process::Output| String::from_utf8_lossy(&r.stderr).to_string();
+
+    // Over the hinge the skin stretches more the further it bends, so the default limits fail.
+    let start = std::time::Instant::now();
+    let r = run(&format!(r#"{{"skin":"sleeve","under":["proximal","distal"],{joints},"steps":6,"sample_mm":3}}"#));
+    assert!(start.elapsed().as_secs_f64() < 30.0, "skin took {:?}", start.elapsed());
+    assert_eq!(r.status.code(), Some(3), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    let j = &v["joints"][0];
+    let max: Vec<f64> = j["samples"].as_array().unwrap().iter().map(|s| s["max_ratio"].as_f64().unwrap()).collect();
+    assert_eq!(max.len(), 7);
+    assert!((max[0] - 1.0).abs() < 1e-9, "rest is unstretched: {max:?}");
+    assert!(max.windows(2).all(|w| w[1] > w[0]), "stretch should grow with the angle: {max:?}");
+    assert!(j["worst_stretch"]["at_value"].as_f64().unwrap() > 89.0);
+    assert!(j["worst_bunch"]["ratio"].as_f64().unwrap() < 0.7);
+    // The skin follows each link over its own end and has a blend zone over the joint.
+    let anchors: Vec<&str> = v["anchors"].as_array().unwrap().iter().map(|a| a["part"].as_str().unwrap()).collect();
+    assert_eq!(anchors, ["proximal", "distal"], "{v}");
+    assert!(v["blend_zone"]["vertices"].as_u64().unwrap() > 0);
+    let bz = &v["blend_zone"];
+    assert!(bz["min"][0].as_f64().unwrap() < -1.0 && bz["max"][0].as_f64().unwrap() > 1.0, "{bz}");
+
+    // Looser limits pass the same skin.
+    let r = run(&format!(r#"{{"skin":"sleeve","under":["proximal","distal"],{joints},"steps":6,"sample_mm":3,"max_stretch":3,"min_ratio":0.05}}"#));
+    assert!(r.status.success(), "{}{}", err(&r), String::from_utf8_lossy(&r.stdout));
+
+    // A patch lying on the distal link rides it rigidly: its edges stay within a percent.
+    let r = run(&format!(r#"{{"skin":"patch","under":["proximal","distal"],{joints},"steps":6,"sample_mm":3}}"#));
+    assert!(r.status.success(), "{}{}", err(&r), String::from_utf8_lossy(&r.stdout));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert!(v["joints"][0]["worst_stretch"]["ratio"].as_f64().unwrap() < 1.02, "{v}");
+    assert!(v["joints"][0]["worst_bunch"]["ratio"].as_f64().unwrap() > 0.98, "{v}");
+
+    // Bad specs are refused: skin in the joint tree, unknown part, unknown joint, bad limits, too many samples.
+    assert!(!run(&format!(r#"{{"skin":"distal",{joints}}}"#)).status.success());
+    assert!(!run(&format!(r#"{{"skin":"ghost",{joints}}}"#)).status.success());
+    assert!(!run(&format!(r#"{{"skin":"sleeve","joint":"ghost",{joints}}}"#)).status.success());
+    assert!(!run(&format!(r#"{{"skin":"sleeve","max_stretch":0.5,{joints}}}"#)).status.success());
+    assert!(!run(&format!(r#"{{"skin":"sleeve","sample_mm":0.01,"max_samples":1000,{joints}}}"#)).status.success());
+    // MCP carries it.
+    let m = run_mcp_calls(
+        &[],
+        &[("print_skin", json!({"input": scene.to_str().unwrap(), "unit": "mm", "skin": "patch", "steps": 3, "sample_mm": 4,
+            "joints": {"joints": [{"name": "knuckle", "type": "revolute", "parent": "proximal", "child": "distal", "origin": [0, 0, 0], "axis": [0, 1, 0], "lower": 0, "upper": 90}]}}))],
+    );
+    assert!(!m[0].0, "{}", m[0].1);
+    assert!(m[0].1.contains("worst_stretch"));
 }
 
 #[test]

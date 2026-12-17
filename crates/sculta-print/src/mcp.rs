@@ -285,6 +285,30 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_skin",
+            "description": "Check a skin part over the motion of a joint tree. The skin's surface is resampled (sample_mm), each sample is tied to the parts under it by closeness (blend_power, blend_floor_mm; a sample over a joint follows both links), and each moving joint is swept through its range in steps. Reports per step the longest and shortest edge as a ratio of its rest length, the worst stretch and the worst bunching with where they happen, and a pass or fail against max_stretch (default 1.5) and min_ratio (default 0.7). Also reports anchor zones where the skin follows one part and can be bonded, and the blend zone where it must stretch or slide and should stay unbonded. A kinematic estimate, not a soft-body solve. skin: the skin part name (must not be in the joint tree). joints: a kinematic tree. under? (default all other parts), joint? (default every moving joint), steps?, sample_mm?, max_samples?.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Scene file or inline source holding the skin and the parts under it." },
+                    "skin": { "type": "string" },
+                    "joints": { "type": "object", "description": "Joint tree, as for print_sweep." },
+                    "under": { "type": "array", "items": { "type": "string" } },
+                    "joint": { "type": "string" },
+                    "steps": { "type": "integer" },
+                    "sample_mm": { "type": "number" },
+                    "blend_power": { "type": "number" },
+                    "blend_floor_mm": { "type": "number" },
+                    "max_stretch": { "type": "number" },
+                    "min_ratio": { "type": "number" },
+                    "max_samples": { "type": "integer" },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input", "skin", "joints"]
+            }
+        },
+        {
             "name": "print_split",
             "description": "Split a part along a plane for printing in pieces. Half a is on the side the normal points to. keys: pin (a round pin on half a with a socket of radius + clearance in half b) and bolt (a hole through both halves). A key that is not inside the part, or a result that is not a closed solid, is refused. Writes half_a.stl and half_b.stl under out_dir.",
             "inputSchema": {
@@ -881,6 +905,19 @@ fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Res
     serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_skin(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let common = resolve_common(args, opts)?;
+    let mut spec = serde_json::Map::new();
+    for k in ["skin", "joints", "under", "joint", "steps", "sample_mm", "blend_power", "blend_floor_mm", "max_stretch", "min_ratio", "max_samples"] {
+        if let Some(v) = args.get(k) {
+            spec.insert(k.to_string(), v.clone());
+        }
+    }
+    let spec: crate::skin::SkinSpec = serde_json::from_value(Value::Object(spec)).map_err(|e| format!("skin spec is invalid: {e}"))?;
+    let rep = common.loaded_mm.skin_check(&spec)?;
+    serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_plan(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
@@ -1033,6 +1070,7 @@ fn handle_tool_call(
         "print_stiffness" => handle_print_stiffness(args),
         "print_plan" => handle_print_plan(args, opts),
         "print_assembly" => handle_print_assembly(args, opts),
+        "print_skin" => handle_print_skin(args, opts),
         "print_features" => handle_print_features(args, opts),
         "print_thickness" => handle_print_thickness(args, opts),
         "print_prep" => handle_print_prep(args, opts),

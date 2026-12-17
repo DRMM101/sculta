@@ -325,6 +325,27 @@ sculta-print assembly scene.sculta --spec assembly.json --unit mm      # the spe
 - Exit code 3 when `ok` is false or any fastener is blocked; the report is still printed.
 - Limits: parts move by a straight slide along fixed directions only, so assemblies that need a turn, a snap or two parts moving together are reported stuck; the slide is checked in steps no smaller than `min_step_mm` (default a few hundredths of the scene size), so a wall thinner than that could be skipped; parts overlapping in place are treated as a press fit, not a block; touching parts that slide along each other cost many steps on large meshes.
 
+## Skin over motion (`sculta-print skin`, MCP `print_skin`)
+
+Shows where a skin part is asked to stretch or squash as joints move, before anything is printed.
+
+```
+sculta-print skin finger.sculta --spec skin.json --unit mm
+```
+
+`skin.json`: `skin` (the skin part; it must not be in the joint tree, because it follows the parts under it), `joints` (a kinematic tree, as for `sweep`), and optionally `under` (the parts it rides on, default every other part), `joint` (one joint; default every moving joint, one at a time), `steps` (default 12), `sample_mm` (default 2), `max_stretch` (default 1.5, so 50% longer than rest), `min_ratio` (default 0.7), `blend_power` (default 4), `blend_floor_mm` (default 0.5), `max_samples` (default 200000).
+
+How it works: the skin surface is split until no edge is longer than `sample_mm`. Each sample point is tied to the parts under it, weighted by `1 / (distance + floor)^power` (only the strongest four count). Over one part it follows that part; over a joint it follows both links. Each joint is swept across its range, every sample is moved, and each surface edge is compared with its rest length.
+
+The report gives, per step, the longest and shortest edge as a ratio of rest length and how many edges are past the limits; the worst stretch and the worst squash with the joint value and the rest position where they happen; and a pass or fail. It also gives the **anchor zones** (samples that follow one part with at least 95% of their weight, one box per part, safe to bond to it) and the **blend zone** (everything else, where the skin has to stretch or slide and should be left unbonded). The command exits with code 3 when any joint is past a limit.
+
+Limits to know:
+
+* It is a kinematic estimate: a weighted blend of the rigid link motions, not a soft-body solve. It shows where and by how much the skin is asked to stretch; it does not predict how the material settles.
+* A ratio near 0 means the surface folded through itself, which a real skin would bunch up instead. Treat the number as "much too tight", not as a measurement.
+* The skin should sit outside the links. Skin surface buried inside a link follows its nearest surface, so a closed skin with end faces inside a link reports stretch that is not real.
+* Weights are by distance to each part's surface, so a skin far from every link follows the closest one and ignores the rest.
+
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 
 ```

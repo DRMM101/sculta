@@ -72,6 +72,7 @@ fn print_help() {
            sculta-print interface <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print harness <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print plan <input|-> --spec <file.json> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print skin <input|-> --spec <file.json> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print assembly <input|-> [--spec <file.json>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print stiffness --spec <file.json>\n\
            sculta-print thickness <input|-> [--part <name>] [--cap <mm>] [--voxel <mm>] [--below <mm>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
@@ -922,6 +923,43 @@ fn run_interface(args: &[String]) -> Result<ExitCode, CliErr> {
     Ok(ExitCode::Ok)
 }
 
+fn run_skin(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut common = CommonFlags::default();
+    let mut spec_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        if parse_common_flag(flag, inline, args, &mut i, &mut common)? {
+            continue;
+        }
+        match flag {
+            "--spec" => spec_path = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!("unknown flag '{raw}' for skin")));
+            }
+            _ => {
+                if common.input.is_some() {
+                    return Err(CliErr::usage(format!("unexpected positional argument '{raw}'")));
+                }
+                common.input = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+    let input_arg = common.input.as_deref().ok_or_else(|| CliErr::usage("missing <input> path (or '-' for stdin)"))?;
+    let sp = spec_path.ok_or_else(|| CliErr::usage("skin needs --spec <file.json> naming the skin part and the joint tree"))?;
+    let raw = std::fs::read_to_string(&sp).map_err(|e| CliErr::usage(format!("--spec: cannot read '{sp}': {e}")))?;
+    let spec: sculta_print::skin::SkinSpec = serde_json::from_str(&raw).map_err(|e| CliErr::usage(format!("--spec is not a skin spec: {e}")))?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
+    let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
+    let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
+    let rep = mm_input.skin_check(&spec).map_err(CliErr::usage)?;
+    println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| CliErr::usage(format!("json serialization failed: {e}")))?);
+    // A skin stretched or squashed past its limits anywhere in a joint's range is a failed check.
+    Ok(if rep.ok { ExitCode::Ok } else { ExitCode::DfmFail })
+}
+
 fn run_assembly(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut spec_path: Option<String> = None;
@@ -1528,6 +1566,7 @@ fn run() -> Result<ExitCode, CliErr> {
         "stiffness" => run_stiffness(&args[1..]),
         "plan" => run_plan(&args[1..]),
         "assembly" => run_assembly(&args[1..]),
+        "skin" => run_skin(&args[1..]),
         "thickness" => run_thickness(&args[1..]),
         "orient" => run_orient(&args[1..]),
         "export" => run_export(&args[1..]),

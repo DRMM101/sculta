@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 pub mod assembly;
+pub mod skin;
 pub mod bvh;
 pub mod dfm;
 pub mod export_3mf;
