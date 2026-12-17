@@ -167,6 +167,29 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_split",
+            "description": "Split a part along a plane for printing in pieces. Half a is on the side the normal points to. keys: pin (a round pin on half a with a socket of radius + clearance in half b) and bolt (a hole through both halves). A key that is not inside the part, or a result that is not a closed solid, is refused. Writes half_a.stl and half_b.stl under out_dir.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "part": { "type": "string", "description": "Part name when input is a scene of several parts." },
+                    "plane": { "type": "object", "properties": { "point": { "type": "array", "items": { "type": "number" } }, "normal": { "type": "array", "items": { "type": "number" } } }, "required": ["point", "normal"] },
+                    "keys": { "type": "array", "items": { "type": "object", "properties": {
+                        "kind": { "type": "string", "enum": ["pin", "bolt"] },
+                        "at": { "type": "array", "items": { "type": "number" } },
+                        "radius": { "type": "number" },
+                        "depth": { "type": "number" }
+                    }, "required": ["kind", "at", "radius", "depth"] } },
+                    "clearance": { "type": "number", "description": "Pin-to-socket radial gap in mm (default 0.2)." },
+                    "out_dir": { "type": "string", "description": "Directory to write into (must be inside the server's roots)." },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input", "plane", "out_dir"]
+            }
+        },
+        {
             "name": "print_prep",
             "description": "Auto-orient part for minimal overhangs/islands and bed stability; optional oriented mesh or heatmap PNG.",
             "inputSchema": {
@@ -657,6 +680,33 @@ fn handle_print_route(args: &Value, opts: McpOptions<'_>) -> std::result::Result
         .map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let out_dir = opt_str_arg(args, &["out_dir"])?.ok_or_else(|| "missing 'out_dir'".to_string())?;
+    sculta_core::fs_roots::check_inside_roots(opts.roots, out_dir, "output path")?;
+    let common = resolve_common(args, opts)?;
+    let mut spec = serde_json::Map::new();
+    for k in ["plane", "keys", "clearance"] {
+        if let Some(v) = args.get(k) {
+            spec.insert(k.to_string(), v.clone());
+        }
+    }
+    let spec: crate::split_part::SplitSpec =
+        serde_json::from_value(Value::Object(spec)).map_err(|e| format!("split spec is invalid: {e}"))?;
+    let out = common.loaded_mm.split_part(opt_str_arg(args, &["part"])?, &spec)?;
+    let d = std::path::Path::new(out_dir);
+    std::fs::create_dir_all(d).map_err(|e| format!("cannot create '{out_dir}': {e}"))?;
+    for (n, b) in [("half_a.stl", &out.a_stl), ("half_b.stl", &out.b_stl)] {
+        std::fs::write(d.join(n), b).map_err(|e| format!("cannot write '{n}': {e}"))?;
+    }
+    serde_json::to_string_pretty(&json!({
+        "half_a": d.join("half_a.stl").display().to_string(),
+        "half_b": d.join("half_b.stl").display().to_string(),
+        "volume_a_mm3": out.volume_a_mm3,
+        "volume_b_mm3": out.volume_b_mm3,
+    }))
+    .map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_profiles(args: &Value) -> std::result::Result<String, String> {
     let tech = match opt_str_arg(args, &["tech", "technology"])? {
         Some(t) => Some(parse_tech(t).map_err(|e| e.to_string())?),
@@ -684,6 +734,7 @@ fn handle_tool_call(
         "print_sweep" => handle_print_sweep(args, opts),
         "print_robot" => handle_print_robot(args, opts),
         "print_route" => handle_print_route(args, opts),
+        "print_split" => handle_print_split(args, opts),
         "print_prep" => handle_print_prep(args, opts),
         "print_export" => handle_print_export(args, opts),
         "print_profiles" => handle_print_profiles(args),

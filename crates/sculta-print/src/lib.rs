@@ -15,6 +15,7 @@ pub mod orient;
 pub mod profiles;
 pub mod robot_export;
 pub mod route;
+pub mod split_part;
 pub mod units;
 
 pub use bvh::{BvhTri, ClosestPointHit, RayHit, TriBvh};

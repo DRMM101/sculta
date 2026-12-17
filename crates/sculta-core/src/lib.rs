@@ -34,6 +34,7 @@ pub mod hull;
 pub mod remesh;
 pub mod routing;
 pub mod sdf;
+pub mod split;
 pub mod render;
 pub mod scene;
 pub mod selector;

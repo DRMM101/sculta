@@ -23,27 +23,34 @@ pub struct RouteResult {
 }
 
 impl crate::LoadedInput {
+    /// The one part to operate on: the single mesh, the named scene part, or a scene's only part.
+    pub(crate) fn pick_part(&self, part: Option<&str>) -> Result<PolyMesh, String> {
+        match (&self.geometry, part) {
+            (crate::LoadedGeometry::Mesh(m), _) => Ok(m.clone()),
+            (crate::LoadedGeometry::Scene(s), Some(p)) => s
+                .placed_nodes()
+                .find(|n| n.name == p)
+                .map(|n| n.world_mesh().into_owned())
+                .ok_or_else(|| format!("no part named '{p}'")),
+            (crate::LoadedGeometry::Scene(s), None) => {
+                let mut it = s.placed_nodes();
+                match (it.next(), it.next()) {
+                    (Some(n), None) => Ok(n.world_mesh().into_owned()),
+                    _ => Err("a scene of several parts needs a part name".into()),
+                }
+            }
+        }
+    }
+}
+
+impl crate::LoadedInput {
     /// Cuts `routes` from `part` (a scene part name; optional for a single mesh). The input must
     /// already be in mm.
     pub fn cut_routes(&self, part: Option<&str>, routes: &[Route]) -> Result<RouteResult, String> {
         if routes.is_empty() {
             return Err("route: no routes given".into());
         }
-        let mesh = match (&self.geometry, part) {
-            (crate::LoadedGeometry::Mesh(m), _) => m.clone(),
-            (crate::LoadedGeometry::Scene(s), Some(p)) => s
-                .placed_nodes()
-                .find(|n| n.name == p)
-                .map(|n| n.world_mesh().into_owned())
-                .ok_or_else(|| format!("route: no part named '{p}'"))?,
-            (crate::LoadedGeometry::Scene(s), None) => {
-                let mut it = s.placed_nodes();
-                match (it.next(), it.next()) {
-                    (Some(n), None) => n.world_mesh().into_owned(),
-                    _ => return Err("route: a scene of several parts needs a part name".into()),
-                }
-            }
-        };
+        let mesh = self.pick_part(part)?;
         let (out, paths) = cut_channels(&mesh, routes, 1)?;
         let routes = routes
             .iter()

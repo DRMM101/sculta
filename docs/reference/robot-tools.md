@@ -86,3 +86,25 @@ sculta-print route finger.sculta --routes routes.json --out finger_cut.stl --uni
 - A channel that does not touch the part, or a cut that leaves a non-closed solid, is an error.
 - Output is the cut part as STL, plus a JSON report of each route's length and tightest bend (null for a straight run).
 - Wall thickness around a channel is not checked here; run `sculta-print check` on the output. To round the eyelets, apply `fillet` before cutting or run the fillet operator on the result.
+
+
+## Split with keys (`sculta-print split`, MCP `print_split`)
+
+Cuts a part along a plane so it fits the bed, with alignment features.
+
+```
+sculta-print split thigh.sculta --spec spec.json --out-dir pieces --unit mm [--part <name>]
+```
+
+```json
+{"plane": {"point": [0,0,0], "normal": [1,0,0]},
+ "keys": [{"kind": "pin", "at": [0,0,0], "radius": 3, "depth": 6},
+          {"kind": "bolt", "at": [0,6,0], "radius": 1.6, "depth": 8}],
+ "clearance": 0.25}
+```
+
+- Half A is on the side the normal points to; output is `half_a.stl` and `half_b.stl`.
+- `pin`: a round pin on A reaching `depth` into B, and a socket in B of `radius + clearance`, `depth + clearance` deep. `clearance` defaults to 0.2 mm and is the exact radial gap.
+- `bolt`: a hole of `radius` going `depth` into each half. For a heat-set insert, use the insert's hole size.
+- Positions are projected onto the plane. A key that is not inside the part, a plane that misses it, an unknown kind, or a half that is not a closed solid is an error and nothing is written.
+- Without keys the two halves' volumes sum to the original.

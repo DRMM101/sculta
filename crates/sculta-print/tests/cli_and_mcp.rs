@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (8 tools)
+    // 3. tools/list (9 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_split", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -1955,5 +1955,32 @@ fn test_route_cli_and_mcp_cut_a_channel_and_refuse_a_tight_bend() {
     let outside = std::env::temp_dir().join("sculta_route_outside_root.stl");
     let bad = run_mcp_calls(&["--root", &root], &[("print_route", json!({"input": p, "routes": routes_json, "out": outside.to_str().unwrap(), "unit": "mm"}))]);
     assert!(bad[0].0);
+    assert!(!outside.exists());
+}
+
+#[test]
+fn test_split_cli_and_mcp_write_two_halves_and_refuse_a_key_off_the_part() {
+    let dir = TempDirGuard::new("split");
+    let part = dir.join("thigh.sculta");
+    std::fs::write(&part, "thigh = box(40, 20, 20, at=(0, 0, 0), z0=-10)").unwrap();
+    let spec = dir.join("spec.json");
+    std::fs::write(&spec, r#"{"plane":{"point":[0,0,0],"normal":[1,0,0]},"keys":[{"kind":"pin","at":[0,0,0],"radius":3,"depth":6},{"kind":"bolt","at":[0,6,0],"radius":1.6,"depth":8}],"clearance":0.25}"#).unwrap();
+    let out = dir.join("out");
+    let (p, sp, o) = (part.to_str().unwrap(), spec.to_str().unwrap(), out.to_str().unwrap());
+    let r = run_cli(&["split", p, "--spec", sp, "--out-dir", o, "--unit", "mm"], None);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(out.join("half_a.stl").exists() && out.join("half_b.stl").exists());
+    std::fs::write(&spec, r#"{"plane":{"point":[0,0,0],"normal":[1,0,0]},"keys":[{"kind":"pin","at":[0,50,0],"radius":3,"depth":6}]}"#).unwrap();
+    let bad = run_cli(&["split", p, "--spec", sp, "--out-dir", dir.join("bad").to_str().unwrap(), "--unit", "mm"], None);
+    assert!(!bad.status.success());
+    assert!(!dir.join("bad/half_a.stl").exists());
+    let root = dir.path.to_str().unwrap().to_string();
+    let call = |od: &str| run_mcp_calls(&["--root", &root], &[("print_split", json!({"input": p, "unit": "mm", "plane": {"point": [0,0,0], "normal": [1,0,0]}, "out_dir": od}))]);
+    let inside = dir.join("mcp");
+    let ok = call(inside.to_str().unwrap());
+    assert!(!ok[0].0, "{}", ok[0].1);
+    assert!(inside.join("half_b.stl").exists());
+    let outside = std::env::temp_dir().join("sculta_split_outside_root");
+    assert!(call(outside.to_str().unwrap())[0].0);
     assert!(!outside.exists());
 }
