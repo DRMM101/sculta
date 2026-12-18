@@ -1510,7 +1510,13 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
             // the network's flat end, nearly coplanar, and the boolean between them breaks. The soft network stops at
             // the plane and is added to the infill as its own shells (see `add_two_sided`).
             fr[i] = foot.max(-lz - lap).max(lz - depth).max((cut.max(if lz < 0.0 { 0.0 } else { cut }) - g) * k) as f32;
-            fs[i] = foot.max(lz).max(-back - lz).max((g - cut) * k) as f32;
+            // The soft network stops a voxel under the plane. From there a thin sheet (g between -0.8 and -0.3 of the
+            // sheet's half width, so wholly inside what is left of the infill) runs up two voxels into the infill: the
+            // two meet across overlapping volume with nested surfaces instead of face to face, which a boolean union can
+            // resolve, and the soft fingers become part of the infill.
+            let wide = foot.max(lz + grid.h).max(-back - lz).max((g - cut) * k);
+            let stitch = foot.max(-lz - 2.0 * grid.h).max(lz - lap).max((g + 0.3 * sg) * k).max((-0.8 * sg - g) * k);
+            fs[i] = wide.min(stitch) as f32;
             continue;
         }
         let cut = -1.7 + 3.4 * ((lz + back) / (depth + back)).clamp(0.0, 1.0);

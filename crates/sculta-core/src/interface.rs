@@ -230,17 +230,13 @@ fn add_two_sided(
     let tol = |v: f64| 0.5 + 1e-5 * v + sliver;
     // An infill soft side is mostly air, so the rigid network only has to take some soft out of it (and may reach into air).
     let soft_ok = if infill { taken > footprint * depth * 0.02 && taken <= v_rigid_net + tol(footprint * depth) } else { (taken - v_rigid_net).abs() <= tol(footprint * depth) };
-    if !soft_ok || (carved - v_soft_net).abs() > tol(footprint * back) {
+    // With infill the soft network's stitch sheet reaches two voxels into the infill, outside the rigid solid.
+    let stitch_allow = if infill { 2.0 * voxel * footprint } else { 0.0 };
+    if !soft_ok || carved > v_soft_net + tol(footprint * back) || carved < v_soft_net - tol(footprint * back) - stitch_allow {
         return Err("blend: the weave zone is not all inside the two solids (the soft side must be at least `depth` deep and the rigid side at least `back_depth` deep, over the whole patch)".into());
     }
     let new_rigid = boolean_op(&rigid_cut, &rigid_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
-    let new_soft = if infill {
-        let mut m = soft_cut;
-        m.append_mesh(&soft_net);
-        m
-    } else {
-        boolean_op(&soft_cut, &soft_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?
-    };
+    let new_soft = boolean_op(&soft_cut, &soft_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
     for (name, m) in [("rigid", &new_rigid), ("soft", &new_soft)] {
         if !MeshInvariants::compute(m).is_valid_solid() {
             return Err(format!("blend: the {name} solid is no longer a closed solid after weaving"));
@@ -699,11 +695,11 @@ mod tests {
         // Soft fingers go into the bone: it loses material that the one-sided weave leaves alone, and the soft part gains it.
         assert!(vol(&r2) < vol(&r1) - 10.0, "bone {} vs {}", vol(&r2), vol(&r1));
         assert!(vol(&s2) > vol(&s1) + 10.0, "muscle {} vs {}", vol(&s2), vol(&s1));
-        // The soft fingers are their own closed shells touching the infill, and the bone's shell count includes the sealed
-        // pockets where thinned-out fingertips end inside it: both stay a handful, not a crumble.
+        // The soft fingers are unioned into the infill, so the muscle gains no pieces over the one-sided weave; the bone's
+        // shell count includes the sealed pockets where thinned-out fingertips end inside it, and stays a handful.
         let (rc, sc) = (MeshInvariants::compute(&r2).components, MeshInvariants::compute(&s2).components);
         let sc1 = MeshInvariants::compute(&s1).components;
         assert!(rc <= 12, "bone has {rc} shells");
-        assert!(sc <= sc1 + 12, "muscle {sc} pieces vs {sc1} one-sided and {before} for the infill alone");
+        assert!(sc <= sc1, "muscle {sc} pieces vs {sc1} one-sided and {before} for the infill alone");
     }
 }
