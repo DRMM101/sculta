@@ -165,7 +165,7 @@ pub fn add_blend(rigid: &PolyMesh, soft: &PolyMesh, blend: &Blend, op_id: u32) -
         return Err("blend: follow_surface needs two_sided".into());
     }
     if blend.two_sided {
-        return add_two_sided(rigid, soft, blend, (o, n, shape, footprint, cell, depth), phase, op_id);
+        return add_two_sided(rigid, soft, blend, (o, n, shape, footprint, cell, depth), (phase, end_cut), op_id);
     }
     // The weave reaches back into the rigid solid by half a cell so the two join over some depth.
     let spec = PatchSpec { origin: o, frame: frame(n), shape, cell, depth, reach: (cell * 0.5).max(0.5), phase, end_cut };
@@ -205,18 +205,16 @@ fn add_two_sided(
     soft: &PolyMesh,
     blend: &Blend,
     geo: (Vec3, Vec3, PatchShape, f64, f64, f64),
-    phase: Option<Vec3>,
+    (phase, end_cut): (Option<Vec3>, f64),
     op_id: u32,
 ) -> Result<(PolyMesh, PolyMesh, BlendReport), String> {
     let (o, n, shape, footprint, cell, depth) = geo;
-    if blend.infill.is_some() || phase.is_some() {
-        return Err("blend: a two-sided weave needs a solid soft side; leave out `infill`".into());
-    }
+    let infill = blend.infill.is_some();
     let back = blend.back_depth.unwrap_or(depth);
     if !(back.is_finite() && back > 0.0) {
         return Err("blend: back_depth must be above zero".into());
     }
-    let spec = PatchSpec { origin: o, frame: frame(n), shape, cell, depth, reach: 0.0, phase: None, end_cut: 1.7 };
+    let spec = PatchSpec { origin: o, frame: frame(n), shape, cell, depth, reach: 0.0, phase, end_cut };
     let (rigid_net, soft_net, voxel) = blend_two_sided_meshes(&spec, back, blend.voxel, op_id, blend.follow_surface.then_some(rigid))?;
     let (v_rigid_net, v_soft_net) = (vol(&rigid_net), vol(&soft_net));
     // Soft side: the rigid network replaces soft material.
@@ -230,20 +228,28 @@ fn add_two_sided(
     // a soft side that is a tenth too shallow still fails.
     let sliver = if blend.follow_surface { 0.02 * voxel * footprint } else { 0.0 };
     let tol = |v: f64| 0.5 + 1e-5 * v + sliver;
-    if (taken - v_rigid_net).abs() > tol(footprint * depth) || (carved - v_soft_net).abs() > tol(footprint * back) {
+    // An infill soft side is mostly air, so the rigid network only has to take some soft out of it (and may reach into air).
+    let soft_ok = if infill { taken > footprint * depth * 0.02 && taken <= v_rigid_net + tol(footprint * depth) } else { (taken - v_rigid_net).abs() <= tol(footprint * depth) };
+    if !soft_ok || (carved - v_soft_net).abs() > tol(footprint * back) {
         return Err("blend: the weave zone is not all inside the two solids (the soft side must be at least `depth` deep and the rigid side at least `back_depth` deep, over the whole patch)".into());
     }
     let new_rigid = boolean_op(&rigid_cut, &rigid_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
-    let new_soft = boolean_op(&soft_cut, &soft_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
+    let new_soft = if infill {
+        let mut m = soft_cut;
+        m.append_mesh(&soft_net);
+        m
+    } else {
+        boolean_op(&soft_cut, &soft_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?
+    };
     for (name, m) in [("rigid", &new_rigid), ("soft", &new_soft)] {
         if !MeshInvariants::compute(m).is_valid_solid() {
             return Err(format!("blend: the {name} solid is no longer a closed solid after weaving"));
         }
     }
-    // The two parts only trade material, so the total cannot change.
+    // The two parts only trade material, so the total cannot change (unless the rigid network fills air in an infill).
     let before = vol(rigid) + vol(soft);
     let after = vol(&new_rigid) + vol(&new_soft);
-    if (after - before).abs() > 1.0 + 1e-5 * before + 2.0 * sliver {
+    if !infill && (after - before).abs() > 1.0 + 1e-5 * before + 2.0 * sliver {
         return Err(format!("blend: the weave changed the total volume ({before:.1} to {after:.1} mm3); try another voxel size or cell"));
     }
     let slab = footprint * depth;
@@ -501,10 +507,8 @@ mod tests {
         let one = Blend { two_sided: false, ..mk(None) };
         let (_, s1, _) = add_blend(&r, &s, &one, 3).unwrap();
         assert!(s1.aabb().min.z > -1e-6);
-        // Refused: rigid side too thin for the reach, an infill soft side, no depth.
+        // Refused: rigid side too thin for the reach, no depth.
         assert!(add_blend(&r, &s, &mk(Some(14.0)), 3).unwrap_err().contains("not all inside"));
-        let with_infill = Blend { infill: Some(InfillMatch { cell: 6.0, strut: 2.0, origin: None }), ..mk(None) };
-        assert!(add_blend(&r, &s, &with_infill, 3).is_err());
         assert!(add_blend(&r, &s, &mk(Some(-1.0)), 3).is_err());
     }
 
@@ -663,5 +667,43 @@ mod tests {
         assert_eq!(rc, 1, "bone has {rc} pieces");
         assert!(sc >= before, "muscle {sc} pieces vs {before} for the infill alone");
         assert!(vol(&s2) > 0.8 * vol(&infill));
+    }
+
+    #[test]
+    fn a_two_sided_weave_runs_into_infill_and_the_soft_fingers_join_the_infill() {
+        use crate::sdf::{graded_lattice_mesh, LatticeKind, LatticeSpec};
+        let mut rigid = make_box(40.0, 40.0, 10.0, 1);
+        rigid.translate(Vec3::new(0.0, 0.0, -5.0));
+        let mut muscle = make_box(40.0, 40.0, 24.0, 2);
+        muscle.translate(Vec3::new(0.0, 0.0, 12.0));
+        let origin = muscle.aabb().min;
+        let infill = graded_lattice_mesh(&muscle, &LatticeSpec { cell: 6.0, strut: 2.0, shell: 1.0, kind: LatticeKind::Gyroid }, 2, 1.0, 0.5, false, 3).unwrap();
+        let before = MeshInvariants::compute(&infill).components;
+        let mk = |two: bool| Blend {
+            at: top(),
+            shape: BlendShape::Rect,
+            size: Some([20.0, 20.0]),
+            radius: None,
+            cell: 6.0,
+            depth: Some(10.0),
+            depth_ratio: None,
+            voxel: 0.5,
+            infill: Some(InfillMatch { cell: 6.0, strut: 2.0, origin: Some([origin.x, origin.y, origin.z]) }),
+            two_sided: two,
+            follow_surface: false,
+            back_depth: Some(6.0),
+        };
+        let (r1, s1, _) = add_blend(&rigid, &infill, &mk(false), 4).unwrap();
+        let (r2, s2, rep) = add_blend(&rigid, &infill, &mk(true), 4).unwrap();
+        assert_eq!(rep.back_depth_mm, Some(6.0));
+        // Soft fingers go into the bone: it loses material that the one-sided weave leaves alone, and the soft part gains it.
+        assert!(vol(&r2) < vol(&r1) - 10.0, "bone {} vs {}", vol(&r2), vol(&r1));
+        assert!(vol(&s2) > vol(&s1) + 10.0, "muscle {} vs {}", vol(&s2), vol(&s1));
+        // The soft fingers are their own closed shells touching the infill, and the bone's shell count includes the sealed
+        // pockets where thinned-out fingertips end inside it: both stay a handful, not a crumble.
+        let (rc, sc) = (MeshInvariants::compute(&r2).components, MeshInvariants::compute(&s2).components);
+        let sc1 = MeshInvariants::compute(&s1).components;
+        assert!(rc <= 12, "bone has {rc} shells");
+        assert!(sc <= sc1 + 12, "muscle {sc} pieces vs {sc1} one-sided and {before} for the infill alone");
     }
 }

@@ -1403,7 +1403,13 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(Pol
 /// flat plane to peel along. Returns `(rigid_net, soft_net, voxel)`: `rigid_net` fills the soft side of the zone
 /// (`0..depth`) and is unioned into the rigid solid; `soft_net` fills the rigid side (`-back..0`) and is unioned into the
 /// soft solid. Both come from the same field and meet on the interface plane. Subtract `rigid_net` from the soft solid
-/// and `soft_net` from the rigid one. `spec.reach` and `spec.end_cut` are not used.
+/// and `soft_net` from the rigid one. `spec.reach` is not used.
+///
+/// With `spec.phase` set the soft solid is a gyroid infill sheet (`|g|` up to `spec.end_cut` in field units, counted
+/// from that point) and not a solid: the ramp is then centred on the sheet. The cut rises from the sheet's lower face
+/// at `-back` through the middle at the interface to its upper face at `depth`, so the rigid network wraps the sheet
+/// less and less going out; the soft network is the other side of the same field, so its fingers meet the sheet at the
+/// interface. `rigid_net` then reaches into air as well as soft, and a little below the plane into the rigid solid.
 ///
 /// With `follow` (the rigid solid) the depth is measured from that solid's actual surface instead of the flat plane
 /// through `origin`, so the weave hugs a curved bone; the patch outline is still the flat footprint along the normal.
@@ -1450,6 +1456,14 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
     if let Some(f) = &sdf {
         probe_rigid_depth(f, &grid, (origin, fu, fv, fn_), shape, (hx, hy), (depth, back, slack))?;
     }
+    // Infill: the sheet's half width in field units, and the distance it stands for.
+    let sheet = phase.map(|_| spec.end_cut);
+    if let Some(sg) = sheet {
+        if !(sg.is_finite() && sg > 0.0) || sg * cell / (std::f64::consts::TAU * 1.2) < 2.0 * grid.h {
+            return Err(format!("blend: the infill sheet is thinner than two voxels ({:.2} mm); use a smaller voxel or a thicker strut", sg * cell / (std::f64::consts::TAU * 1.2)));
+        }
+    }
+    let lap = 2.0 * grid.h;
     let mut fr = vec![0f32; nx * ny * nz];
     let mut fs = vec![0f32; nx * ny * nz];
     let two_pi = std::f64::consts::TAU;
@@ -1487,8 +1501,20 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
         let g = a.sin() * b.cos() + b.sin() * c.cos() + c.sin() * a.cos();
         // One ramp across the whole zone: rigid wherever g is above the cut, and the cut climbs from below every value
         // (all rigid) at -back to above every value (none) at `depth`. g spans +-1.5.
+        let k = cell / (two_pi * 1.2);
+        if let Some(sg) = sheet {
+            // Infill: the cut runs from below every value at -back, through 0 (the sheet's middle) at the interface, to the
+            // sheet's upper face (sg) at depth.
+            let cut = if lz >= 0.0 { sg * (lz / depth).min(1.0) } else { 1.7 * (lz / back).max(-1.0) };
+            // The rigid network goes a couple of voxels down into the bone: the infill's flat end would otherwise sit on
+            // the network's flat end, nearly coplanar, and the boolean between them breaks. The soft network stops at
+            // the plane and is added to the infill as its own shells (see `add_two_sided`).
+            fr[i] = foot.max(-lz - lap).max(lz - depth).max((cut.max(if lz < 0.0 { 0.0 } else { cut }) - g) * k) as f32;
+            fs[i] = foot.max(lz).max(-back - lz).max((g - cut) * k) as f32;
+            continue;
+        }
         let cut = -1.7 + 3.4 * ((lz + back) / (depth + back)).clamp(0.0, 1.0);
-        let lattice = (cut - g) * cell / (two_pi * 1.2);
+        let lattice = (cut - g) * k;
         fr[i] = foot.max(-lz).max(lz - depth).max(lattice) as f32;
         fs[i] = foot.max(lz).max(-back - lz).max(-lattice) as f32;
     }
