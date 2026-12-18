@@ -136,6 +136,9 @@ fn test_synthetic_finger_builds_end_to_end_inside_the_time_budget() {
     let v = ok(&["assembly", &s5, "--spec", &asm, "--unit", "mm"]);
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["order"].as_array().unwrap().len(), 4);
+    // The fused pair is assembled one straight after the other.
+    let step_of = |n: &str| v["order"].as_array().unwrap().iter().find(|s| s["part"] == n).and_then(|s| s["step"].as_i64()).expect("part in order");
+    assert_eq!((step_of("bone_p") - step_of("fat")).abs(), 1, "fused pair should be adjacent: {v}");
     let bad = d.write("asm_bad.json", r#"{"fused":[["bone_p","nope"]]}"#);
     assert_ne!(run(&["assembly", &s5, "--spec", &bad, "--unit", "mm"]).0, 0);
 

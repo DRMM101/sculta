@@ -288,12 +288,15 @@ impl crate::LoadedInput {
         let mut remaining: BTreeSet<usize> = (0..names.len()).collect();
         let mut removed: Vec<(usize, Vec3)> = Vec::new();
         while !remaining.is_empty() {
-            // Among the parts that can leave now: hanging-off parts first, then the one whose first free way out is
-            // the earliest in the direction list (from above), then by name so the answer is the same every run.
+            // Among the parts that can leave now: the fused partner of the part just taken out first (so a fused pair
+            // is assembled one straight after the other), then hanging-off parts, then the one whose first free way
+            // out is the earliest in the direction list (from above), then by name so the answer is the same every run.
+            let last = removed.last().map(|&(q, _)| q);
+            let not_partner = |pi: usize| !last.is_some_and(|l| is_fused(&names[pi], &names[l]));
             let pick = remaining
                 .iter()
                 .filter_map(|&pi| blockers[pi].iter().enumerate().find(|(_, (_, s))| s.is_disjoint(&remaining)).map(|(di, (d, _))| (pi, *d, di)))
-                .min_by(|a, b| depth[b.0].cmp(&depth[a.0]).then(a.2.cmp(&b.2)).then(names[a.0].cmp(&names[b.0])))
+                .min_by(|a, b| not_partner(a.0).cmp(&not_partner(b.0)).then(depth[b.0].cmp(&depth[a.0])).then(a.2.cmp(&b.2)).then(names[a.0].cmp(&names[b.0])))
                 .map(|(pi, d, _)| (pi, d));
             match pick {
                 Some((pi, d)) => {
@@ -312,6 +315,14 @@ impl crate::LoadedInput {
                 AssemblyStep { step: k + 1, part: names[*pi].clone(), move_in: [m.x, m.y, m.z], direction: dir_label(m) }
             })
             .collect();
+        for pair in &spec.fused {
+            let at = |n: &str| order.iter().find(|s| s.part == n).map(|s| s.step);
+            if let (Some(a), Some(b)) = (at(&pair[0]), at(&pair[1])) {
+                if a.abs_diff(b) != 1 {
+                    warnings.push(format!("fused pair '{}' + '{}' could not be assembled one straight after the other (steps {a} and {b})", pair[0], pair[1]));
+                }
+            }
+        }
         let stuck: Vec<Stuck> = remaining
             .iter()
             .map(|&pi| {
