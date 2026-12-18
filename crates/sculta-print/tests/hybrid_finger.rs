@@ -320,3 +320,29 @@ fn test_plan_estimates_print_time_from_slices_and_a_slow_soft_material_costs_mor
     let n = plan(json!({"slice": false}));
     assert!(n.get("print_time_min").is_none(), "{n}");
 }
+
+#[test]
+fn test_assembly_finds_a_two_leg_path_for_a_pin_in_an_l_shaped_tunnel() {
+    let d = Dir::new();
+    // A pin in a cavity with a shaft up from it and a side tunnel off the top of the shaft: no straight way out.
+    let scene = d.write(
+        "dog.sculta",
+        "cage = box(30, 12, 20, at=(0, 0, 5)) | cut(box(5, 5, 5), at=[(0, 0, 0)]) | cut(box(5, 5, 10), at=[(0, 0, 7.5)]) | cut(box(40, 5, 5), at=[(15, 0, 10)])\npin = box(4, 4, 4, at=(0, 0, 0))\n",
+    );
+    let off = d.write("off.json", &json!({"dogleg": false}).to_string());
+    let (_, stuck, _) = run(&["assembly", &scene, "--spec", &off, "--unit", "mm"]);
+    assert_eq!(stuck["ok"], false, "straight slides only must leave the pin stuck: {stuck}");
+    let on = d.write("on.json", &json!({}).to_string());
+    let v = ok(&["assembly", &scene, "--spec", &on, "--unit", "mm"]);
+    assert_eq!(v["ok"], true, "{v}");
+    // The pin goes in first; the cage then comes in along +x so its open tunnel end passes over the pin, and is seated
+    // by lifting it the height of the shaft (the pin sits in the cavity, tunnel and cavity are 9.5 to 10.5 mm apart).
+    let cage = v["order"].as_array().unwrap().iter().find(|s| s["part"] == "cage").cloned().expect("cage step");
+    assert_eq!(v["order"][0]["part"], "pin", "{v}");
+    assert_eq!(cage["direction"], "+x", "{cage}");
+    assert_eq!(cage["then"]["direction"], "+z", "{cage}");
+    let dist = cage["then"]["distance_mm"].as_f64().unwrap();
+    assert!((9.0..=10.6).contains(&dist), "{cage}");
+    assert!(v["order"][0].get("then").is_none(), "the pin is a straight slide: {v}");
+    assert!(v["warnings"].to_string().contains("two-leg"), "{v}");
+}

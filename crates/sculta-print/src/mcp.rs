@@ -278,7 +278,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_assembly",
-            "description": "Find an assembly order for a scene of parts in their final positions, and check screw access. Each part is slid straight out along a few directions (the six axes, plus directions you give for all parts or for one part, such as its pocket's insertion direction); parts are taken out one at a time from a free direction and the reversed list is the assembly order, fitted from above first where several orders work, and parts that hang off another in the joint tree after it. Reports the order with each part's move-in direction, which directions each part can leave in with everything in place (none = buried), and parts that lock each other in with the fewest parts blocking each. fasteners: [{name, part (driven once this part is in), head [x,y,z], axis (out toward the driver), tool_radius, tool_length, screw_part?}] are checked for a clear driver path against the parts in at that step. Parts that overlap in place are treated as a fit, not a block. fused: [[a, b], ...] names pairs printed as one unit (a woven interface): they do not block each other.",
+            "description": "Find an assembly order for a scene of parts in their final positions, and check screw access. Each part is slid straight out along a few directions (the six axes, plus directions you give for all parts or for one part, such as its pocket's insertion direction); parts are taken out one at a time from a free direction and the reversed list is the assembly order, fitted from above first where several orders work, and parts that hang off another in the joint tree after it. Reports the order with each part's move-in direction, which directions each part can leave in with everything in place (none = buried), and parts that lock each other in with the fewest parts blocking each. fasteners: [{name, part (driven once this part is in), head [x,y,z], axis (out toward the driver), tool_radius, tool_length, screw_part?}] are checked for a clear driver path against the parts in at that step. Parts that overlap in place are treated as a fit, not a block. fused: [[a, b], ...] names pairs printed as one unit (a woven interface): they do not block each other. dogleg? (default true): a part with no straight way out is tried with a two-leg path, out along one direction for a distance and then away along another (a pin in an L-shaped tunnel); the step then carries then: {move_in, distance_mm}, the slide that seats it after move_in.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -287,6 +287,7 @@ pub fn tools_list_json() -> Value {
                     "part_directions": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } } },
                     "fasteners": { "type": "array", "items": { "type": "object" } },
                     "fused": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+                    "dogleg": { "type": "boolean" },
                     "joints": { "type": "object" },
                     "min_step_mm": { "type": "number" },
                     "unit": { "type": "string" },
@@ -906,7 +907,7 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
 fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["directions", "part_directions", "fasteners", "fused", "joints", "min_step_mm"] {
+    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "joints", "min_step_mm"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }

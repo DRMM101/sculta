@@ -4,7 +4,8 @@
 //
 // Assembly order and access for a scene of parts in their final positions. Each part is taken out by sliding it
 // straight along one of a few directions; parts are removed one at a time from a free direction, and the order
-// reversed is the order to assemble in. Fasteners are checked for a clear path for the tool.
+// reversed is the order to assemble in. A part with no straight way out is tried with a two-leg path (slide out of
+// its pocket, then away). Fasteners are checked for a clear path for the tool.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,6 +22,9 @@ const TOOL_SIDES: usize = 16;
 
 fn default_step() -> f64 {
     0.0
+}
+fn yes() -> bool {
+    true
 }
 
 /// A screw or bolt, with the path its driver needs.
@@ -59,6 +63,10 @@ pub struct AssemblySpec {
     /// With a joint tree, a part is fitted after the part it hangs off.
     #[serde(default)]
     pub joints: Option<KinematicTree>,
+    /// Try a two-leg path (out along one direction for some distance, then away along another) for a part with no
+    /// straight way out. On by default; off keeps to straight slides.
+    #[serde(default = "yes")]
+    pub dogleg: bool,
     /// Smallest step along a slide, mm; thinner walls than this can be skipped over. 0 picks one from the scene size.
     #[serde(default = "default_step")]
     pub min_step_mm: f64,
@@ -71,6 +79,16 @@ pub struct AssemblyStep {
     /// Direction the part moves in to go into place, unit vector.
     pub move_in: [f64; 3],
     pub direction: String,
+    /// For a part that goes in by a two-leg path: after `move_in`, slide this way for this far to seat it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub then: Option<AssemblyLeg>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssemblyLeg {
+    pub move_in: [f64; 3],
+    pub direction: String,
+    pub distance_mm: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -204,6 +222,51 @@ fn slides_clear(p: &PolyMesh, other: &PolyMesh, other_prep: &PreparedMesh, dir: 
     false
 }
 
+/// A part taken out: its index, the direction it finally leaves in, and for a two-leg path the first leg and how far.
+type Removal = (usize, Vec3, Option<(Vec3, f64)>);
+
+/// Samples along the first leg of a two-leg path.
+const DOGLEG_SAMPLES: usize = 24;
+
+/// A way out for a part with no straight one: slide along `d1` for `len`, then free along `d2`, against `others`.
+fn dogleg_path(p: &PolyMesh, others: &[(&PolyMesh, &PreparedMesh)], dirs: &[Vec3], reach: f64, min_step: f64) -> Option<(Vec3, f64, Vec3)> {
+    let clear = |m: &PolyMesh, d: Vec3, r: f64| others.iter().all(|(q, prep)| slides_clear(m, q, prep, d, r, min_step));
+    for &d1 in dirs {
+        // How far it goes along d1 before something stops it.
+        if !clear(p, d1, min_step) {
+            continue;
+        }
+        let (mut lo, mut hi) = (min_step, reach);
+        if clear(p, d1, hi) {
+            lo = hi;
+        } else {
+            for _ in 0..14 {
+                let mid = 0.5 * (lo + hi);
+                if clear(p, d1, mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        let max_len = lo;
+        for k in 1..=DOGLEG_SAMPLES {
+            let len = max_len * k as f64 / DOGLEG_SAMPLES as f64;
+            let mut moved = p.clone();
+            moved.translate(d1 * len);
+            for &d2 in dirs {
+                if d2.dot(d1).abs() > 0.999 {
+                    continue;
+                }
+                if clear(&moved, d2, reach) {
+                    return Some((d1, len, d2));
+                }
+            }
+        }
+    }
+    None
+}
+
 impl crate::LoadedInput {
     /// Finds an assembly order for the scene (mm input) and checks fastener access.
     pub fn assembly_plan(&self, spec: &AssemblySpec) -> Result<AssemblyReport, String> {
@@ -303,12 +366,14 @@ impl crate::LoadedInput {
 
         // Take parts out one at a time from a free direction; reversed, that is the assembly order.
         let mut remaining: BTreeSet<usize> = (0..names.len()).collect();
-        let mut removed: Vec<(usize, Vec3)> = Vec::new();
+        let mut dogleg_parts: Vec<String> = Vec::new();
+        // (part, the direction it finally leaves in, and for a two-leg path the first leg out and how far).
+        let mut removed: Vec<Removal> = Vec::new();
         while !remaining.is_empty() {
             // Among the parts that can leave now: the fused partner of the part just taken out first (so a fused pair
             // is assembled one straight after the other), then hanging-off parts, then the one whose first free way
             // out is the earliest in the direction list (from above), then by name so the answer is the same every run.
-            let last = removed.last().map(|&(q, _)| q);
+            let last = removed.last().map(|&(q, _, _)| q);
             let not_partner = |pi: usize| !last.is_some_and(|l| is_fused(&names[pi], &names[l]));
             let pick = remaining
                 .iter()
@@ -318,7 +383,29 @@ impl crate::LoadedInput {
             match pick {
                 Some((pi, d)) => {
                     remaining.remove(&pi);
-                    removed.push((pi, d));
+                    removed.push((pi, d, None));
+                }
+                None if spec.dogleg => {
+                    // No part can leave straight: try a part with a two-leg path, in the usual order (hanging-off parts first).
+                    let mut cands: Vec<usize> = remaining.iter().copied().collect();
+                    cands.sort_by(|&a, &b| depth[b].cmp(&depth[a]).then(names[a].cmp(&names[b])));
+                    let mut found = None;
+                    for pi in cands {
+                        let others: Vec<(&PolyMesh, &PreparedMesh)> = remaining.iter().filter(|&&q| q != pi && !is_fused(&names[pi], &names[q])).map(|&q| (&meshes[q], &preps[q])).collect();
+                        let dirs = dirs_of(pi)?;
+                        if let Some((d1, len, d2)) = dogleg_path(&meshes[pi], &others, &dirs, reach, min_step) {
+                            found = Some((pi, d1, len, d2));
+                            break;
+                        }
+                    }
+                    match found {
+                        Some((pi, d1, len, d2)) => {
+                            remaining.remove(&pi);
+                            removed.push((pi, d2, Some((d1, len))));
+                            dogleg_parts.push(names[pi].clone());
+                        }
+                        None => break,
+                    }
                 }
                 None => break,
             }
@@ -327,9 +414,14 @@ impl crate::LoadedInput {
             .iter()
             .rev()
             .enumerate()
-            .map(|(k, (pi, d))| {
+            .map(|(k, (pi, d, leg))| {
                 let m = *d * -1.0;
-                AssemblyStep { step: k + 1, part: names[*pi].clone(), move_in: [m.x, m.y, m.z], direction: dir_label(m) }
+                // Two legs: it comes in along the way it left last, then is seated by the way it left first.
+                let then = leg.map(|(d1, len)| {
+                    let s = d1 * -1.0;
+                    AssemblyLeg { move_in: [s.x, s.y, s.z], direction: dir_label(s), distance_mm: len }
+                });
+                AssemblyStep { step: k + 1, part: names[*pi].clone(), move_in: [m.x, m.y, m.z], direction: dir_label(m), then }
             })
             .collect();
         for pair in &spec.fused {
@@ -339,6 +431,9 @@ impl crate::LoadedInput {
                     warnings.push(format!("fused pair '{}' + '{}' could not be assembled one straight after the other (steps {a} and {b})", pair[0], pair[1]));
                 }
             }
+        }
+        for n in &dogleg_parts {
+            warnings.push(format!("part '{n}' has no straight way out and goes in by a two-leg path (see `then`)"));
         }
         let stuck: Vec<Stuck> = remaining
             .iter()
