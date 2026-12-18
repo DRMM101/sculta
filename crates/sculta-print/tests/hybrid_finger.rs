@@ -247,3 +247,60 @@ fn test_plan_slices_layer_middles_for_volumes_and_flags_parts_thinner_than_a_lay
     assert_eq!(q["sliced"], false, "{q}");
     assert!(q["materials"][0].get("sliced_volume_mm3").is_none(), "{q}");
 }
+
+#[test]
+fn test_plan_reports_mixed_layer_hotspots_and_what_if_layer_heights() {
+    let d = Dir::new();
+    // Two parts overlap in height over z 5..10, so every layer there holds both materials.
+    let scene = d.write("m.sculta", "a = box(10, 10, 10, at=(0, 0, 5))\nb = box(10, 10, 10, at=(20, 0, 10))\n");
+    let body = json!({"materials": [{"name": "PLA", "parts": ["a"]}, {"name": "TPU", "parts": ["b"], "soft": true}], "layer_height": 0.2, "what_if_layer_heights": [0.5, 1.0]}).to_string();
+    let sp = d.write("plan.json", &body);
+    let p = ok(&["plan", &scene, "--spec", &sp, "--unit", "mm"]);
+    let mixed = p["mixed_layers"].as_u64().expect("mixed_layers");
+    assert!((24..=26).contains(&mixed), "mixed {mixed}: {p}");
+    let hs = p["hotspots"].as_array().expect("hotspots");
+    assert_eq!(hs.len(), 1, "{p}");
+    assert!((hs[0]["z_from_mm"].as_f64().unwrap() - 5.0).abs() < 0.21 && (hs[0]["z_to_mm"].as_f64().unwrap() - 10.0).abs() < 0.21, "{p}");
+    assert!(hs[0]["swaps"].as_u64().unwrap() >= 20, "{p}");
+    // Thicker layers mean fewer mixed layers and fewer swaps.
+    let w = p["what_if"].as_array().expect("what_if");
+    assert_eq!(w.len(), 2, "{p}");
+    let (s0, s1, s2) = (p["swap_count"].as_u64().unwrap(), w[0]["swap_count"].as_u64().unwrap(), w[1]["swap_count"].as_u64().unwrap());
+    assert!(s0 > s1 && s1 > s2, "swaps {s0} {s1} {s2}: {p}");
+    assert!(w[0]["mixed_layers"].as_u64().unwrap() < mixed, "{p}");
+    // Too many or bad heights are refused.
+    let bad = d.write("bad.json", &json!({"materials": [{"name": "PLA", "parts": ["a", "b"]}], "what_if_layer_heights": [0.0]}).to_string());
+    let (code, _, _) = run(&["plan", &scene, "--spec", &bad, "--unit", "mm"]);
+    assert_ne!(code, 0, "zero what-if height must be refused");
+}
+
+#[test]
+fn test_plan_estimates_print_time_from_slices_and_a_slow_soft_material_costs_more() {
+    let d = Dir::new();
+    let scene = d.write("t.sculta", "a = box(20, 20, 10, at=(0, 0, 5))\nb = box(20, 20, 10, at=(40, 0, 5))\n");
+    let plan = |extra: serde_json::Value| {
+        let mut body = json!({"materials": [{"name": "PLA", "parts": ["a"]}, {"name": "TPU", "parts": ["b"], "soft": true}], "layer_height": 0.2, "infill_fraction": 1.0});
+        for (k, v) in extra.as_object().expect("object") {
+            body[k] = v.clone();
+        }
+        let sp = d.write("plan.json", &body.to_string());
+        ok(&["plan", &scene, "--spec", &sp, "--unit", "mm"])
+    };
+    let p = plan(json!({}));
+    let mat = |p: &serde_json::Value, n: &str| p["materials"].as_array().unwrap().iter().find(|m| m["name"] == n).cloned().expect("material");
+    // Solid infill: the deposit is the sliced volume (4000 mm^3 each).
+    let dep = mat(&p, "PLA")["deposit_mm3"].as_f64().expect("deposit");
+    assert!((dep - 4000.0).abs() < 40.0, "deposit {dep}: {p}");
+    let t = p["print_time_min"].as_f64().expect("time");
+    assert!(t > 1.0, "{p}");
+    // A soft filament limited to 3 mm^3/s takes far longer than the PLA, and the total follows.
+    let q = plan(json!({"materials": [{"name": "PLA", "parts": ["a"]}, {"name": "TPU", "parts": ["b"], "soft": true, "max_flow_mm3_s": 3.0}]}));
+    assert!(mat(&q, "TPU")["extrude_time_min"].as_f64().unwrap() > 1.5 * mat(&q, "PLA")["extrude_time_min"].as_f64().unwrap(), "{q}");
+    assert!(q["print_time_min"].as_f64().unwrap() > t, "{q}");
+    // Less infill deposits less.
+    let r = plan(json!({"infill_fraction": 0.2}));
+    assert!(mat(&r, "PLA")["deposit_mm3"].as_f64().unwrap() < 0.5 * dep, "{r}");
+    // Without slicing there is no estimate.
+    let n = plan(json!({"slice": false}));
+    assert!(n.get("print_time_min").is_none(), "{n}");
+}

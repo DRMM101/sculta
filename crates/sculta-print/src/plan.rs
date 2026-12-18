@@ -28,6 +28,18 @@ fn zero() -> f64 {
 fn yes() -> bool {
     true
 }
+fn two() -> u32 {
+    2
+}
+fn fifth() -> f64 {
+    0.2
+}
+fn sixty() -> f64 {
+    60.0
+}
+fn four() -> f64 {
+    4.0
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +53,12 @@ pub struct PlanMaterial {
     /// Thinnest wall this material holds, mm (default 0.8 for a soft material).
     #[serde(default)]
     pub tear_min_wall_mm: Option<f64>,
+    /// Volumetric flow this material can be pushed at, mm^3/s (a soft filament is much slower than the profile's).
+    #[serde(default)]
+    pub max_flow_mm3_s: Option<f64>,
+    /// Print speed for this material, mm/s (the plan's `speed_mm_s` when left out).
+    #[serde(default)]
+    pub speed_mm_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -87,7 +105,32 @@ pub struct PlanSpec {
     /// Voxel size for the thin-wall check, mm; 0 picks one.
     #[serde(default = "zero")]
     pub thickness_voxel: f64,
+    /// Perimeter loops laid on every section, for the print-time estimate.
+    #[serde(default = "two")]
+    pub walls: u32,
+    /// Fraction of the interior (inside the walls) that is filled, for the estimate; modelled lattices are already in
+    /// the geometry, so this is for solid interiors only.
+    #[serde(default = "fifth")]
+    pub infill_fraction: f64,
+    /// Default print speed, mm/s.
+    #[serde(default = "sixty")]
+    pub speed_mm_s: f64,
+    /// Time added to each layer for travel, retraction and the layer change, s.
+    #[serde(default = "four")]
+    pub layer_overhead_s: f64,
+    /// Other base layer heights to try (at most `MAX_WHAT_IF`): each is planned again with the same zones and the
+    /// swap count, purge and time reported beside the real plan.
+    #[serde(default)]
+    pub what_if_layer_heights: Vec<f64>,
+    /// Internal: a what-if run skips the void and tear checks, which do not depend on the layer height.
+    #[serde(skip)]
+    quick: bool,
 }
+
+/// Layer heights a plan will try as what-ifs.
+const MAX_WHAT_IF: usize = 6;
+/// Hotspots listed in the report.
+const LIST_HOTSPOTS: usize = 20;
 
 #[derive(Debug, Serialize)]
 pub struct MaterialUse {
@@ -102,6 +145,12 @@ pub struct MaterialUse {
     /// Largest cross-section in any layer, mm^2 (only when the plan slices).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_area_mm2: Option<f64>,
+    /// Plastic laid down, mm^3: walls plus the filled share of the interior (only when the time model runs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deposit_mm3: Option<f64>,
+    /// Time spent extruding this material, min.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extrude_time_min: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -110,6 +159,30 @@ pub struct Swap {
     pub z_mm: f64,
     pub from: String,
     pub to: String,
+}
+
+/// A run of consecutive layers that each hold more than one material: where the swaps pile up.
+#[derive(Debug, Serialize)]
+pub struct Hotspot {
+    pub first_layer: usize,
+    pub last_layer: usize,
+    pub z_from_mm: f64,
+    pub z_to_mm: f64,
+    pub swaps: usize,
+    pub materials: Vec<String>,
+}
+
+/// The plan as it would come out at another base layer height.
+#[derive(Debug, Serialize)]
+pub struct WhatIf {
+    pub layer_height_mm: f64,
+    pub layers: usize,
+    pub mixed_layers: usize,
+    pub swap_count: usize,
+    pub purge_volume_mm3: f64,
+    pub swap_time_min: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub print_time_min: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -162,6 +235,13 @@ pub struct PlanReport {
     /// Materials in the order they are first printed.
     pub material_order: Vec<String>,
     pub materials: Vec<MaterialUse>,
+    /// Layers holding more than one material.
+    pub mixed_layers: usize,
+    /// The worst runs of mixed layers, most swaps first.
+    pub hotspots: Vec<Hotspot>,
+    /// The plan at the layer heights asked for in `what_if_layer_heights`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub what_if: Vec<WhatIf>,
     pub swap_count: usize,
     /// The first swaps in print order (the rest are counted, not listed).
     pub swaps: Vec<Swap>,
@@ -169,6 +249,13 @@ pub struct PlanReport {
     pub purge_volume_mm3: f64,
     pub purge_mass_g: f64,
     pub swap_time_min: f64,
+    /// Estimated print time, min: extrusion, per-layer overhead and swaps (not pauses, heating or supports). Only when
+    /// the plan slices and the printer extrudes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub print_time_min: Option<f64>,
+    /// Total plastic laid down, mm^3, and with purge added.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deposit_mm3: Option<f64>,
     pub pauses: Vec<PlannedPause>,
     pub voids: Vec<Void>,
     pub thin_soft: Vec<ThinSoft>,
@@ -220,8 +307,9 @@ fn shells(m: &PolyMesh) -> Vec<(f64, Vec<usize>)> {
 /// that the plane crosses gives one directed segment with the solid on its left, and the area is half the sum of
 /// their cross products with the origin (the shoelace formula over every loop at once), so no loops are assembled.
 /// A vertex exactly on the plane counts as above it, so two triangles sharing it agree.
-fn section_areas(m: &PolyMesh, layers: usize, mid: &dyn Fn(usize) -> f64, layer_of: &dyn Fn(f64) -> usize) -> Vec<f64> {
+fn section_areas(m: &PolyMesh, layers: usize, mid: &dyn Fn(usize) -> f64, layer_of: &dyn Fn(f64) -> usize) -> (Vec<f64>, Vec<f64>) {
     let mut area = vec![0.0f64; layers];
+    let mut perim = vec![0.0f64; layers];
     // A mesh wound inwards would read as all holes.
     let sign = if m.signed_volume() < 0.0 { -1.0 } else { 1.0 };
     for fi in 0..m.faces.len() {
@@ -236,7 +324,7 @@ fn section_areas(m: &PolyMesh, layers: usize, mid: &dyn Fn(usize) -> f64, layer_
             if dir.0 == 0.0 && dir.1 == 0.0 {
                 continue;
             }
-            for (l, slot) in area.iter_mut().enumerate().take(layer_of(hi) + 1).skip(layer_of(lo)) {
+            for (l, (slot, per)) in area.iter_mut().zip(perim.iter_mut()).enumerate().take(layer_of(hi) + 1).skip(layer_of(lo)) {
                 let h = mid(l);
                 if h < lo || h >= hi {
                     continue;
@@ -255,11 +343,12 @@ fn section_areas(m: &PolyMesh, layers: usize, mid: &dyn Fn(usize) -> f64, layer_
                         std::mem::swap(&mut p, &mut q);
                     }
                     *slot += 0.5 * sign * (p.0 * q.1 - q.0 * p.1);
+                    *per += (q.0 - p.0).hypot(q.1 - p.1);
                 }
             }
         }
     }
-    area
+    (area, perim)
 }
 
 fn inside(bvh: &TriBvh, p: Vec3) -> bool {
@@ -283,6 +372,12 @@ impl crate::LoadedInput {
     pub fn print_plan(&self, printer: &PrinterProfile, material: &MaterialProfile, spec: &PlanSpec) -> Result<PlanReport, String> {
         if spec.materials.is_empty() || spec.materials.len() > MAX_MATERIALS {
             return Err(format!("plan: list between 1 and {MAX_MATERIALS} materials"));
+        }
+        if spec.what_if_layer_heights.len() > MAX_WHAT_IF {
+            return Err(format!("plan: try at most {MAX_WHAT_IF} what-if layer heights"));
+        }
+        if spec.what_if_layer_heights.iter().any(|h| !(h.is_finite() && *h > 0.0)) {
+            return Err("plan: a what-if layer height must be above zero".into());
         }
         let lh = spec.layer_height.unwrap_or(printer.default_layer_height_mm);
         if !(lh.is_finite() && lh > 0.0) {
@@ -363,6 +458,7 @@ impl crate::LoadedInput {
         let mid = |l: usize| 0.5 * (layer_start(l) + layer_start(l + 1).min(z1.max(layer_start(l))));
         // Cross-section of each material in each layer, from the middle plane.
         let mut sect: Vec<Vec<f64>> = vec![vec![0.0; layers]; spec.materials.len()];
+        let mut perim: Vec<Vec<f64>> = vec![vec![0.0; layers]; spec.materials.len()];
         // Faces reaching into a layer: for every part when not slicing, and for a part the slice loses altogether.
         let by_faces = |diff: &mut Vec<Vec<i32>>, m: &PolyMesh, mi: usize| {
             for fi in 0..m.faces.len() {
@@ -381,10 +477,11 @@ impl crate::LoadedInput {
                 by_faces(&mut diff, m, *mi);
                 continue;
             }
-            let a = section_areas(m, layers, &mid, &layer_of);
+            let (a, pm) = section_areas(m, layers, &mid, &layer_of);
             let mut any = false;
             for (l, v) in a.iter().enumerate() {
                 sect[*mi][l] += v;
+                perim[*mi][l] += pm[l];
                 if *v > MIN_SECTION_MM2 {
                     diff[*mi][l] += 1;
                     diff[*mi][l + 1] -= 1;
@@ -448,6 +545,34 @@ impl crate::LoadedInput {
         }
         let swap_count = swaps_all.len();
         let layer_z = layer_start;
+        // Runs of layers that hold more than one material.
+        let mut hotspots: Vec<Hotspot> = Vec::new();
+        let mut mixed_layers = 0;
+        let mut l = 0;
+        while l < layers {
+            if present[l].count_ones() < 2 {
+                l += 1;
+                continue;
+            }
+            let first = l;
+            let mut mask = 0u32;
+            while l < layers && present[l].count_ones() >= 2 {
+                mask |= present[l];
+                mixed_layers += 1;
+                l += 1;
+            }
+            let last = l - 1;
+            hotspots.push(Hotspot {
+                first_layer: first,
+                last_layer: last,
+                z_from_mm: layer_z(first),
+                z_to_mm: layer_z(last + 1),
+                swaps: swaps_all.iter().filter(|s| s.0 >= first && s.0 <= last).count(),
+                materials: (0..spec.materials.len()).filter(|m| mask & (1 << m) != 0).map(|m| names[m].clone()).collect(),
+            });
+        }
+        hotspots.sort_by(|a, b| b.swaps.cmp(&a.swaps).then(a.first_layer.cmp(&b.first_layer)));
+        hotspots.truncate(LIST_HOTSPOTS);
         let swaps: Vec<Swap> = swaps_all.iter().take(LIST_SWAPS).map(|&(l, a, b)| Swap { layer: l, z_mm: layer_z(l), from: names[a].clone(), to: names[b].clone() }).collect();
 
         // Cost of the swaps.
@@ -485,9 +610,9 @@ impl crate::LoadedInput {
         pauses.sort_by_key(|p| p.after_layer);
 
         // Enclosed voids: negative shells. Filled when another part sits in them.
-        let bvhs: Vec<TriBvh> = meshes.iter().map(|(_, _, m)| TriBvh::build(m)).collect();
+        let bvhs: Vec<TriBvh> = if spec.quick { Vec::new() } else { meshes.iter().map(|(_, _, m)| TriBvh::build(m)).collect() };
         let mut voids = Vec::new();
-        for (pi, (pname, _, m)) in meshes.iter().enumerate() {
+        for (pi, (pname, _, m)) in meshes.iter().enumerate().filter(|_| !spec.quick) {
             for (vol, faces) in shells(m) {
                 if vol >= -1e-6 {
                     continue;
@@ -541,7 +666,7 @@ impl crate::LoadedInput {
 
         // Soft walls that could tear.
         let mut thin_soft = Vec::new();
-        for m in spec.materials.iter().filter(|m| m.soft) {
+        for m in spec.materials.iter().filter(|m| m.soft && !spec.quick) {
             let limit = m.tear_min_wall_mm.unwrap_or(DEFAULT_TEAR_WALL_MM);
             if !(limit.is_finite() && limit > 0.0) {
                 return Err(format!("plan: '{}' needs a tear wall above zero", m.name));
@@ -556,6 +681,43 @@ impl crate::LoadedInput {
             }
         }
 
+        // Print-time estimate from the slices: walls plus a share of the interior, at the slower of the speed limit and
+        // the material's flow limit. It is not a slicer (no skins, supports or toolpath): a guide for comparing plans.
+        let mut deposit = vec![0.0f64; spec.materials.len()];
+        let mut extrude_s = vec![0.0f64; spec.materials.len()];
+        let mut time_model = spec.slice && printer.tech == Tech::Fdm;
+        if time_model {
+            if !(spec.speed_mm_s.is_finite() && spec.speed_mm_s > 0.0 && spec.infill_fraction.is_finite() && (0.0..=1.0).contains(&spec.infill_fraction) && spec.layer_overhead_s.is_finite() && spec.layer_overhead_s >= 0.0) {
+                return Err("plan: speed above zero, infill_fraction 0..1 and layer_overhead_s 0 or more".into());
+            }
+            let w = printer.default_nozzle_mm * 1.1;
+            for (mi, m) in spec.materials.iter().enumerate() {
+                let flow_cap = m.max_flow_mm3_s.unwrap_or(material.max_volumetric_flow_mm3_s);
+                if !(flow_cap.is_finite() && flow_cap > 0.0) {
+                    if present.iter().any(|s| s & (1 << mi) != 0) {
+                        warnings.push(format!("no flow limit for '{}', so no print time is estimated; give max_flow_mm3_s", m.name));
+                        time_model = false;
+                    }
+                    continue;
+                }
+                let speed = m.speed_mm_s.unwrap_or(spec.speed_mm_s);
+                for l in 0..layers {
+                    let a = sect[mi][l];
+                    if a <= MIN_SECTION_MM2 {
+                        continue;
+                    }
+                    let lh_l = (layer_start(l + 1) - layer_start(l)).max(0.0);
+                    let shell = (perim[mi][l] * w * f64::from(spec.walls)).min(a);
+                    let dep = (shell + (a - shell) * spec.infill_fraction) * lh_l;
+                    let flow = flow_cap.min(speed * w * lh_l);
+                    deposit[mi] += dep;
+                    extrude_s[mi] += dep / flow.max(1e-9);
+                }
+            }
+        }
+        let layers_used = present.iter().filter(|s| **s != 0).count();
+        let print_time_min = time_model.then(|| (extrude_s.iter().sum::<f64>() + layers_used as f64 * spec.layer_overhead_s) / 60.0 + swap_count as f64 * time_each / 60.0);
+        let deposit_total = time_model.then(|| deposit.iter().sum::<f64>());
         let materials = order_seen
             .iter()
             .map(|&mi| {
@@ -569,9 +731,20 @@ impl crate::LoadedInput {
                     layers_present: uses[mi].2,
                     sliced_volume_mm3: spec.slice.then_some(vol),
                     peak_area_mm2: spec.slice.then(|| sect[mi].iter().copied().fold(0.0, f64::max)),
+                    deposit_mm3: time_model.then_some(deposit[mi]),
+                    extrude_time_min: time_model.then(|| extrude_s[mi] / 60.0),
                 }
             })
             .collect();
+        let mut what_if = Vec::new();
+        for &h in &spec.what_if_layer_heights {
+            let mut s = spec.clone();
+            s.layer_height = Some(h);
+            s.what_if_layer_heights.clear();
+            s.quick = true;
+            let r = self.print_plan(printer, material, &s)?;
+            what_if.push(WhatIf { layer_height_mm: r.layer_height_mm, layers: r.layers, mixed_layers: r.mixed_layers, swap_count: r.swap_count, purge_volume_mm3: r.purge_volume_mm3, swap_time_min: r.swap_time_min, print_time_min: r.print_time_min });
+        }
         Ok(PlanReport {
             layer_height_mm: eff,
             layer_zones: zones.clone(),
@@ -579,12 +752,17 @@ impl crate::LoadedInput {
             sliced: spec.slice,
             material_order: order_seen.iter().map(|&m| names[m].clone()).collect(),
             materials,
+            mixed_layers,
+            hotspots,
+            what_if,
             swap_count,
             swaps,
             purge_mm3_per_swap: purge_each,
             purge_volume_mm3: purge_volume,
             purge_mass_g: purge_mass,
             swap_time_min: swap_count as f64 * time_each / 60.0,
+            print_time_min,
+            deposit_mm3: deposit_total,
             pauses,
             voids,
             thin_soft,

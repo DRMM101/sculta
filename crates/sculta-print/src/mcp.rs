@@ -250,14 +250,19 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_plan",
-            "description": "Plan a multi-material print of a scene whose parts are each one material. materials: [{name, parts:[scene part names], soft? (checked for tear), tear_min_wall_mm? (default 0.8)}]; every part must be listed once. layer_height? (printer default), layer_zones?: [{z_from, z_to, layer_height}] (bands of model z printed at their own layer height, such as thick layers through a woven interface so fewer swaps are needed; they may not overlap), pauses?: [{after_layer, note}] (where components are dropped in), purge_mm3_per_swap? and swap_time_s? to override the printer. Reports each material's first and last layer, the order they are first printed, the swap schedule (planned to end each layer on the material the next layer needs) with swap count, purge volume and mass and swap time; enclosed voids that no part fills, each with a suggested drain site you can pass to a hole op; and soft walls under the tear limit. The first material loaded costs no swap. slice? default true decides which materials are in each layer from a slice through the middle of it (so a sliver that only grazes a layer no longer costs a swap) and reports each material's sliced volume and peak cross-section; a part thinner than a layer everywhere is flagged. false counts a part in every layer any face of it reaches into.",
+            "description": "Plan a multi-material print of a scene whose parts are each one material. materials: [{name, parts:[scene part names], soft? (checked for tear), tear_min_wall_mm? (default 0.8)}]; every part must be listed once. layer_height? (printer default), layer_zones?: [{z_from, z_to, layer_height}] (bands of model z printed at their own layer height, such as thick layers through a woven interface so fewer swaps are needed; they may not overlap), pauses?: [{after_layer, note}] (where components are dropped in), purge_mm3_per_swap? and swap_time_s? to override the printer. Reports each material's first and last layer, the order they are first printed, the swap schedule (planned to end each layer on the material the next layer needs) with swap count, purge volume and mass and swap time; enclosed voids that no part fills, each with a suggested drain site you can pass to a hole op; and soft walls under the tear limit. The first material loaded costs no swap. slice? default true decides which materials are in each layer from a slice through the middle of it (so a sliver that only grazes a layer no longer costs a swap) and reports each material's sliced volume and peak cross-section; a part thinner than a layer everywhere is flagged. false counts a part in every layer any face of it reaches into. Reports mixed_layers and hotspots (runs of layers holding more than one material, most swaps first); what_if_layer_heights? [h, ...] (up to 6) plans again at each base height with the same zones and reports layers, mixed layers, swaps, purge and time, so a thicker height through a weave can be compared before committing. With slice on and an extruding printer it also estimates print_time_min and plastic deposited per material from the slices (walls loops, infill_fraction of the interior, speed_mm_s, layer_overhead_s; per material max_flow_mm3_s and speed_mm_s, because a soft filament is far slower): a guide for comparing plans, not a slicer (no skins, supports or travel).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "input": { "type": "string" },
-                    "materials": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "parts": { "type": "array", "items": { "type": "string" } }, "soft": { "type": "boolean" }, "tear_min_wall_mm": { "type": "number" } }, "required": ["name", "parts"] } },
+                    "materials": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "parts": { "type": "array", "items": { "type": "string" } }, "soft": { "type": "boolean" }, "tear_min_wall_mm": { "type": "number" }, "max_flow_mm3_s": { "type": "number" }, "speed_mm_s": { "type": "number" } }, "required": ["name", "parts"] } },
                     "layer_height": { "type": "number" },
                     "slice": { "type": "boolean" },
+                    "what_if_layer_heights": { "type": "array", "items": { "type": "number" } },
+                    "walls": { "type": "integer" },
+                    "infill_fraction": { "type": "number" },
+                    "speed_mm_s": { "type": "number" },
+                    "layer_overhead_s": { "type": "number" },
                     "layer_zones": { "type": "array", "items": { "type": "object", "properties": { "z_from": { "type": "number" }, "z_to": { "type": "number" }, "layer_height": { "type": "number" } }, "required": ["z_from", "z_to", "layer_height"] } },
                     "pauses": { "type": "array", "items": { "type": "object" } },
                     "purge_mm3_per_swap": { "type": "number" },
@@ -927,7 +932,7 @@ fn handle_print_skin(args: &Value, opts: McpOptions<'_>) -> std::result::Result<
 fn handle_print_plan(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["materials", "layer_height", "layer_zones", "slice", "pauses", "purge_mm3_per_swap", "swap_time_s", "thickness_voxel"] {
+    for k in ["materials", "layer_height", "layer_zones", "slice", "what_if_layer_heights", "walls", "infill_fraction", "speed_mm_s", "layer_overhead_s", "pauses", "purge_mm3_per_swap", "swap_time_s", "thickness_voxel"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }
