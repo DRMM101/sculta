@@ -226,3 +226,24 @@ fn test_strain_relief_clamp_pinches_a_straight_run_and_refuses_bad_places() {
     }
     assert_ne!(go("bad_w", spec(json!([{"segment": "trunk", "at": 0.2}]), true)).0, 0);
 }
+
+#[test]
+fn test_plan_slices_layer_middles_for_volumes_and_flags_parts_thinner_than_a_layer() {
+    let d = Dir::new();
+    let scene = d.write("p.sculta", "a = box(10, 10, 10, at=(0, 0, 5))\nb = box(10, 10, 4, at=(0, 0, 12))\nfilm = box(6, 6, 0.05, at=(20, 0, 3.0))\n");
+    let body = |slice: bool| json!({"materials": [{"name": "PLA", "parts": ["a"]}, {"name": "TPU", "parts": ["b"], "soft": true}, {"name": "FILM", "parts": ["film"]}], "layer_height": 0.2, "slice": slice}).to_string();
+    let sp = d.write("plan.json", &body(true));
+    let p = ok(&["plan", &scene, "--spec", &sp, "--unit", "mm"]);
+    assert_eq!(p["sliced"], true, "{p}");
+    let mat = |n: &str| p["materials"].as_array().unwrap().iter().find(|m| m["name"] == n).cloned().expect("material");
+    let (a, b) = (mat("PLA")["sliced_volume_mm3"].as_f64().unwrap(), mat("TPU")["sliced_volume_mm3"].as_f64().unwrap());
+    assert!((a - 1000.0).abs() < 10.0 && (b - 400.0).abs() < 4.0, "volumes {a} {b}: {p}");
+    assert!((mat("PLA")["peak_area_mm2"].as_f64().unwrap() - 100.0).abs() < 0.5, "{p}");
+    // The film is thinner than a layer: the slice misses it and says so.
+    assert!(p["warnings"].to_string().contains("thinner than a layer"), "{p}");
+    // Without slicing the report carries no slice figures.
+    let sp2 = d.write("plan2.json", &body(false));
+    let q = ok(&["plan", &scene, "--spec", &sp2, "--unit", "mm"]);
+    assert_eq!(q["sliced"], false, "{q}");
+    assert!(q["materials"][0].get("sliced_volume_mm3").is_none(), "{q}");
+}

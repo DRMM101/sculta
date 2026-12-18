@@ -17,11 +17,16 @@ use crate::profiles::{MaterialProfile, PrinterProfile, Tech};
 const MAX_LAYERS: usize = 50_000;
 /// Materials the layer bitmask holds.
 const MAX_MATERIALS: usize = 32;
+/// A layer holds a material when its middle section is over this, mm^2 (below it is numerical dust).
+const MIN_SECTION_MM2: f64 = 1e-3;
 /// Soft materials with no stated limit are flagged below this wall, mm.
 const DEFAULT_TEAR_WALL_MM: f64 = 0.8;
 
 fn zero() -> f64 {
     0.0
+}
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -67,6 +72,10 @@ pub struct PlanSpec {
     /// Bands printed at a different layer height from `layer_height`.
     #[serde(default)]
     pub layer_zones: Vec<LayerZone>,
+    /// Decide which materials are in a layer from a slice through the middle of it (the default). Off, a layer counts a
+    /// part as soon as any face of it reaches into the layer, which finds every sliver but counts a swap for each.
+    #[serde(default = "yes")]
+    pub slice: bool,
     #[serde(default)]
     pub pauses: Vec<PlanPause>,
     /// Override the printer's purge per swap, mm^3.
@@ -87,6 +96,12 @@ pub struct MaterialUse {
     pub first_layer: usize,
     pub last_layer: usize,
     pub layers_present: usize,
+    /// Volume of the material as sliced, mm^3 (only when the plan slices).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sliced_volume_mm3: Option<f64>,
+    /// Largest cross-section in any layer, mm^2 (only when the plan slices).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_area_mm2: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -142,6 +157,8 @@ pub struct PlanReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub layer_zones: Vec<LayerZone>,
     pub layers: usize,
+    /// True when layers were decided from slices through their middles.
+    pub sliced: bool,
     /// Materials in the order they are first printed.
     pub material_order: Vec<String>,
     pub materials: Vec<MaterialUse>,
@@ -199,6 +216,52 @@ fn shells(m: &PolyMesh) -> Vec<(f64, Vec<usize>)> {
 }
 
 /// Whether `p` lies inside the solid `bvh` was built from (ray crossings, odd = inside).
+/// Cross-section area of a closed mesh in the middle plane of each layer, mm^2 (holes count negative). Each triangle
+/// that the plane crosses gives one directed segment with the solid on its left, and the area is half the sum of
+/// their cross products with the origin (the shoelace formula over every loop at once), so no loops are assembled.
+/// A vertex exactly on the plane counts as above it, so two triangles sharing it agree.
+fn section_areas(m: &PolyMesh, layers: usize, mid: &dyn Fn(usize) -> f64, layer_of: &dyn Fn(f64) -> usize) -> Vec<f64> {
+    let mut area = vec![0.0f64; layers];
+    // A mesh wound inwards would read as all holes.
+    let sign = if m.signed_volume() < 0.0 { -1.0 } else { 1.0 };
+    for fi in 0..m.faces.len() {
+        for [ia, ib, ic] in m.triangulate_face(fi) {
+            let (a, b, c) = (m.verts[ia], m.verts[ib], m.verts[ic]);
+            let (lo, hi) = (a.z.min(b.z).min(c.z), a.z.max(b.z).max(c.z));
+            if hi <= lo {
+                continue;
+            }
+            let n = (b - a).cross(c - a);
+            let dir = (-n.y, n.x);
+            if dir.0 == 0.0 && dir.1 == 0.0 {
+                continue;
+            }
+            for (l, slot) in area.iter_mut().enumerate().take(layer_of(hi) + 1).skip(layer_of(lo)) {
+                let h = mid(l);
+                if h < lo || h >= hi {
+                    continue;
+                }
+                let (mut hit, mut k) = ([(0.0, 0.0); 2], 0);
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    if (u.z >= h) != (v.z >= h) && k < 2 {
+                        let t = (h - u.z) / (v.z - u.z);
+                        hit[k] = (u.x + (v.x - u.x) * t, u.y + (v.y - u.y) * t);
+                        k += 1;
+                    }
+                }
+                if k == 2 {
+                    let (mut p, mut q) = (hit[0], hit[1]);
+                    if (q.0 - p.0) * dir.0 + (q.1 - p.1) * dir.1 < 0.0 {
+                        std::mem::swap(&mut p, &mut q);
+                    }
+                    *slot += 0.5 * sign * (p.0 * q.1 - q.0 * p.1);
+                }
+            }
+        }
+    }
+    area
+}
+
 fn inside(bvh: &TriBvh, p: Vec3) -> bool {
     // A skew direction so the ray does not run along a mesh edge or face.
     let d = Vec3::new(0.577_350_3, 0.577_350_1, 0.577_349_9).normalized();
@@ -296,7 +359,12 @@ impl crate::LoadedInput {
             }
         };
         let mut diff = vec![vec![0i32; layers + 1]; spec.materials.len()];
-        for (_, mi, m) in &meshes {
+        let layer_start = |l: usize| bounds.as_ref().map_or_else(|| z0 + l as f64 * eff, |b| b[l.min(b.len() - 1)]);
+        let mid = |l: usize| 0.5 * (layer_start(l) + layer_start(l + 1).min(z1.max(layer_start(l))));
+        // Cross-section of each material in each layer, from the middle plane.
+        let mut sect: Vec<Vec<f64>> = vec![vec![0.0; layers]; spec.materials.len()];
+        // Faces reaching into a layer: for every part when not slicing, and for a part the slice loses altogether.
+        let by_faces = |diff: &mut Vec<Vec<i32>>, m: &PolyMesh, mi: usize| {
             for fi in 0..m.faces.len() {
                 let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
                 for &v in &m.faces[fi].verts {
@@ -304,8 +372,29 @@ impl crate::LoadedInput {
                     hi = hi.max(m.verts[v].z);
                 }
                 let (l0, l1) = (layer_of(lo), layer_of(hi));
-                diff[*mi][l0] += 1;
-                diff[*mi][l1 + 1] -= 1;
+                diff[mi][l0] += 1;
+                diff[mi][l1 + 1] -= 1;
+            }
+        };
+        for (pname, mi, m) in &meshes {
+            if !spec.slice {
+                by_faces(&mut diff, m, *mi);
+                continue;
+            }
+            let a = section_areas(m, layers, &mid, &layer_of);
+            let mut any = false;
+            for (l, v) in a.iter().enumerate() {
+                sect[*mi][l] += v;
+                if *v > MIN_SECTION_MM2 {
+                    diff[*mi][l] += 1;
+                    diff[*mi][l + 1] -= 1;
+                    any = true;
+                }
+            }
+            if !any {
+                // Thinner than a layer everywhere: the slice never meets it, but a printer may still lay it down.
+                warnings.push(format!("part '{pname}' is thinner than a layer everywhere, so no layer's middle meets it; it is counted in every layer it reaches into, and may not print as drawn"));
+                by_faces(&mut diff, m, *mi);
             }
         }
         let mut present = vec![0u32; layers];
@@ -358,7 +447,7 @@ impl crate::LoadedInput {
             }
         }
         let swap_count = swaps_all.len();
-        let layer_z = |l: usize| bounds.as_ref().map_or_else(|| z0 + l as f64 * eff, |b| b[l.min(b.len() - 1)]);
+        let layer_z = layer_start;
         let swaps: Vec<Swap> = swaps_all.iter().take(LIST_SWAPS).map(|&(l, a, b)| Swap { layer: l, z_mm: layer_z(l), from: names[a].clone(), to: names[b].clone() }).collect();
 
         // Cost of the swaps.
@@ -469,12 +558,25 @@ impl crate::LoadedInput {
 
         let materials = order_seen
             .iter()
-            .map(|&mi| MaterialUse { name: names[mi].clone(), parts: spec.materials[mi].parts.clone(), first_layer: uses[mi].0, last_layer: uses[mi].1, layers_present: uses[mi].2 })
+            .map(|&mi| {
+                // Volume of each layer is its middle section times the layer's own thickness.
+                let vol: f64 = (0..layers).map(|l| sect[mi][l].max(0.0) * (layer_start(l + 1) - layer_start(l)).max(0.0)).sum();
+                MaterialUse {
+                    name: names[mi].clone(),
+                    parts: spec.materials[mi].parts.clone(),
+                    first_layer: uses[mi].0,
+                    last_layer: uses[mi].1,
+                    layers_present: uses[mi].2,
+                    sliced_volume_mm3: spec.slice.then_some(vol),
+                    peak_area_mm2: spec.slice.then(|| sect[mi].iter().copied().fold(0.0, f64::max)),
+                }
+            })
             .collect();
         Ok(PlanReport {
             layer_height_mm: eff,
             layer_zones: zones.clone(),
             layers,
+            sliced: spec.slice,
             material_order: order_seen.iter().map(|&m| names[m].clone()).collect(),
             materials,
             swap_count,
