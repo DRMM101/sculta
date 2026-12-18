@@ -132,26 +132,38 @@ fn tool_mesh(from: Vec3, axis: Vec3, radius: f64, len: f64) -> PolyMesh {
 
 /// The same with a chosen number of sides.
 pub(crate) fn prism_mesh(from: Vec3, axis: Vec3, radius: f64, len: f64, sides: usize) -> PolyMesh {
+    revolved_mesh(from, axis, &[(0.0, radius), (len, radius)], sides)
+}
+
+/// A solid of revolution about `axis` from `from`: `stations` are (distance along the axis, radius), in increasing
+/// distance, and neighbours are joined by straight cone or cylinder walls with flat caps at the two ends.
+pub(crate) fn revolved_mesh(from: Vec3, axis: Vec3, stations: &[(f64, f64)], sides: usize) -> PolyMesh {
     let w = axis.normalized();
     let helper = if w.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
     let u = w.cross(helper).normalized();
     let v = w.cross(u);
     let mut m = PolyMesh::new();
-    let ring = |m: &mut PolyMesh, z: f64| -> Vec<usize> {
-        (0..sides)
-            .map(|i| {
-                let a = std::f64::consts::TAU * i as f64 / sides as f64;
-                m.add_vert(from + u * (radius * a.cos()) + v * (radius * a.sin()) + w * z)
-            })
-            .collect()
-    };
-    let (lo, hi) = (ring(&mut m, 0.0), ring(&mut m, len));
-    for i in 0..sides {
-        let j = (i + 1) % sides;
-        m.add_face(vec![lo[i], lo[j], hi[j], hi[i]], 1, Some("side"));
+    let rings: Vec<Vec<usize>> = stations
+        .iter()
+        .map(|&(z, radius)| {
+            (0..sides)
+                .map(|i| {
+                    let a = std::f64::consts::TAU * i as f64 / sides as f64;
+                    m.add_vert(from + u * (radius * a.cos()) + v * (radius * a.sin()) + w * z)
+                })
+                .collect()
+        })
+        .collect();
+    for pair in rings.windows(2) {
+        for i in 0..sides {
+            let j = (i + 1) % sides;
+            m.add_face(vec![pair[0][i], pair[0][j], pair[1][j], pair[1][i]], 1, Some("side"));
+        }
     }
-    m.add_face(lo.iter().rev().copied().collect::<Vec<usize>>(), 1, Some("cap_lo"));
-    m.add_face(hi, 1, Some("cap_hi"));
+    if let (Some(lo), Some(hi)) = (rings.first(), rings.last()) {
+        m.add_face(lo.iter().rev().copied().collect::<Vec<usize>>(), 1, Some("cap_lo"));
+        m.add_face(hi.clone(), 1, Some("cap_hi"));
+    }
     m.ensure_outward_winding();
     m
 }

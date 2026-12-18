@@ -224,7 +224,23 @@ fn test_strain_relief_clamp_pinches_a_straight_run_and_refuses_bad_places() {
     for bad in [json!([{"segment": "trunk", "at": 0.0, "length": 4}]), json!([{"segment": "trunk", "at": 0.2, "grip": 0.9}]), json!([{"segment": "nope", "at": 0.2}])] {
         assert_ne!(go("bad", spec(bad, false)).0, 0);
     }
-    assert_ne!(go("bad_w", spec(json!([{"segment": "trunk", "at": 0.2}]), true)).0, 0);
+    // A taper ramps the bore in over each end, so it leaves less material than a square step of the same length; one
+    // too long for the pinch is refused.
+    let (code, tapered, _) = go("tapered", spec(json!([{"segment": "trunk", "at": 0.2, "length": 6, "grip": 0.15, "taper": 2}]), false));
+    assert_eq!(code, 0, "{tapered}");
+    assert_eq!(tapered["report"]["clamps"][0]["taper_mm"], 2.0);
+    let (_, square6, _) = go("square6", spec(json!([{"segment": "trunk", "at": 0.2, "length": 6, "grip": 0.15}]), false));
+    assert!(removed(&tapered) > removed(&square6) + 0.05 && removed(&tapered) < removed(&plain) - 0.2, "{plain} {square6} {tapered}");
+    assert_ne!(go("bad_t", spec(json!([{"segment": "trunk", "at": 0.2, "length": 4, "taper": 2}]), false)).0, 0);
+    // On a segment widened for the joint's motion, a clamp is fine on the fixed run every pose shares, and refused where
+    // the wire moves.
+    let (code, wide_plain, _) = go("wide_plain", spec(json!([]), true));
+    assert_eq!(code, 0, "{wide_plain}");
+    let (code, wide, _) = go("wide", spec(json!([{"segment": "trunk", "at": 0.15, "length": 4, "grip": 0.15}]), true));
+    assert_eq!(code, 0, "{wide}");
+    assert_eq!(wide["report"]["clamps"][0]["on_fixed_run"], true, "{wide}");
+    assert!(removed(&wide) < removed(&wide_plain) - 0.3, "{wide_plain} {wide}");
+    assert_ne!(go("bad_w", spec(json!([{"segment": "trunk", "at": 0.9, "length": 4}]), true)).0, 0);
 }
 
 #[test]

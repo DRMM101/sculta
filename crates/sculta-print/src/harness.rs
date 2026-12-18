@@ -15,7 +15,7 @@ use sculta_core::mesh::PolyMesh;
 use sculta_core::routing::{channel_solid, route_path, Route, RoutedPath};
 use sculta_core::sdf::swept_tube_mesh;
 
-use crate::assembly::prism_mesh;
+use crate::assembly::{prism_mesh, revolved_mesh};
 
 fn one() -> usize {
     1
@@ -96,6 +96,10 @@ pub struct Clamp {
     /// How much the bundle is squeezed, as a fraction of its diameter.
     #[serde(default = "clamp_grip")]
     pub grip: f64,
+    /// Ramp at each end, mm: the bore closes down to the grip over this distance instead of in a square step, so the
+    /// insulation is not cut by an edge (0 is a square step). The ramps are inside `length`.
+    #[serde(default)]
+    pub taper: f64,
 }
 
 fn clamp_len() -> f64 {
@@ -187,6 +191,10 @@ pub struct ClampReport {
     pub channel_radius_mm: f64,
     /// How much the bundle is squeezed (as asked).
     pub grip_pct: f64,
+    /// Ramp at each end, mm (0 for a square step).
+    pub taper_mm: f64,
+    /// True when the wire is also routed at other joint poses and the pinch sits on the run they share.
+    pub on_fixed_run: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -248,10 +256,13 @@ fn point_at_arc(path: &[Vec3], s: f64) -> Vec3 {
 
 /// The ring of material that pinches a channel into a clamp, as a solid to take out of the channel's cutter: a wide
 /// tube (reaching past the channel wall, so no two faces coincide) with the bore the bundle is squeezed into.
-fn clamp_ring(c: &Clamp, path: &RoutedPath, radius: f64, bundle_r: f64, widest: f64, warnings: &mut Vec<String>) -> Result<(PolyMesh, ClampReport), String> {
+fn clamp_ring(c: &Clamp, path: &RoutedPath, others: &[&[Vec3]], radius: f64, bundle_r: f64, widest: f64, warnings: &mut Vec<String>) -> Result<(PolyMesh, ClampReport), String> {
     let sn = &c.segment;
     if !(c.at.is_finite() && (0.0..=1.0).contains(&c.at) && c.length.is_finite() && c.length > 0.0 && c.grip.is_finite() && c.grip > 0.0 && c.grip <= 0.4) {
         return Err(format!("harness: clamp on '{sn}': `at` must be 0 to 1, `length` above 0 and `grip` above 0 and at most 0.4"));
+    }
+    if !(c.taper.is_finite() && c.taper >= 0.0 && c.length - 2.0 * c.taper >= 0.5) {
+        return Err(format!("harness: clamp on '{sn}': `taper` is a ramp at each end and must leave at least 0.5 mm of full grip inside `length`"));
     }
     let total = path.length;
     let mid = c.at * total;
@@ -262,19 +273,27 @@ fn clamp_ring(c: &Clamp, path: &RoutedPath, radius: f64, bundle_r: f64, widest: 
     let a = point_at_arc(&path.centerline, s0);
     let b = point_at_arc(&path.centerline, s1);
     let axis = (b - a).normalized();
-    // Straight run: every centreline point in the zone lies on the line from a to b.
+    // Straight run: every centreline point in the zone lies on the line from a to b, and the wire routed at any other
+    // pose passes through the same zone along the same line (so it is the fixed end of a moving wire).
     let off = |q: Vec3| (q - a).cross(axis).len();
-    let mut acc = 0.0;
-    let mut bent = 0.0f64;
-    for w in path.centerline.windows(2) {
-        let seg = (w[1] - w[0]).len();
-        if acc + seg > s0 && acc < s1 {
-            bent = bent.max(off(w[0]).max(off(w[1])));
+    let zone_bent = |line: &[Vec3]| -> f64 {
+        let mut acc = 0.0;
+        let mut bent = 0.0f64;
+        for w in line.windows(2) {
+            let seg = (w[1] - w[0]).len();
+            if acc + seg > s0 && acc < s1 {
+                bent = bent.max(off(w[0]).max(off(w[1])));
+            }
+            acc += seg;
         }
-        acc += seg;
-    }
+        bent
+    };
+    let bent = zone_bent(&path.centerline);
     if bent > 0.05 {
         return Err(format!("harness: clamp on '{sn}': the run at {:.0}% is not straight there (off the line by {bent:.2} mm); move or shorten the clamp so a bundle can be gripped square", c.at * 100.0));
+    }
+    if let Some(moved) = others.iter().map(|l| zone_bent(l)).fold(None::<f64>, |m, v| Some(m.map_or(v, |m| m.max(v)))).filter(|v| *v > 0.05) {
+        return Err(format!("harness: clamp on '{sn}': the wire moves with the joint here (off the rest line by {moved:.2} mm at another pose); put the clamp on the fixed end, nearer the start of the segment"));
     }
     let bore = bundle_r * (1.0 - c.grip);
     if bore > radius - 0.05 {
@@ -283,10 +302,20 @@ fn clamp_ring(c: &Clamp, path: &RoutedPath, radius: f64, bundle_r: f64, widest: 
     if bore < widest / 2.0 * 0.8 {
         warnings.push(format!("clamp on '{sn}' squeezes the bundle to a bore of {bore:.2} mm, less than 80% of the widest wire's radius; the wire insulation may be crushed"));
     }
-    let outer = prism_mesh(a - axis * 0.0, axis, radius + 1.0, c.length, 24);
-    let inner = prism_mesh(a - axis * 0.1, axis, bore, c.length + 0.2, 24);
-    let ring = boolean_op(&outer, &inner, BoolOp::Difference, Some("clamp_ring"), 9500).map_err(|e| format!("harness: clamp on '{sn}': {e}"))?;
-    Ok((ring, ClampReport { segment: sn.clone(), at_mm: mid, length_mm: c.length, bore_radius_mm: bore, channel_radius_mm: radius, grip_pct: c.grip * 100.0 }))
+    let ring = if c.taper > 0.0 {
+        // The bore opens from the grip out to a little past the channel wall at each end, so the ring ends in a cone and
+        // meets the channel at a slope, not an edge. The tube holding it starts and ends just outside that.
+        let big = radius + 0.5;
+        let inner = revolved_mesh(a, axis, &[(-0.2, big), (c.taper, bore), (c.length - c.taper, bore), (c.length + 0.2, big)], 24);
+        let outer = prism_mesh(a - axis * 0.2, axis, radius + 1.0, c.length + 0.4, 24);
+        boolean_op(&outer, &inner, BoolOp::Difference, Some("clamp_ring"), 9500)
+    } else {
+        let outer = prism_mesh(a, axis, radius + 1.0, c.length, 24);
+        let inner = prism_mesh(a - axis * 0.1, axis, bore, c.length + 0.2, 24);
+        boolean_op(&outer, &inner, BoolOp::Difference, Some("clamp_ring"), 9500)
+    }
+    .map_err(|e| format!("harness: clamp on '{sn}': {e}"))?;
+    Ok((ring, ClampReport { segment: sn.clone(), at_mm: mid, length_mm: c.length, bore_radius_mm: bore, channel_radius_mm: radius, grip_pct: c.grip * 100.0, taper_mm: c.taper, on_fixed_run: !others.is_empty() }))
 }
 
 pub(crate) fn part_names(input: &crate::LoadedInput) -> Vec<String> {
@@ -325,6 +354,8 @@ impl crate::LoadedInput {
         let mut done: BTreeMap<String, (RoutedPath, f64)> = BTreeMap::new();
         let mut reports = Vec::new();
         let mut solids = Vec::new();
+        // Per segment: clamp rings to take out of a widened segment's cutter (its base solid is replaced by the swept tube).
+        let mut rings: Vec<Vec<PolyMesh>> = Vec::new();
         // Per segment: the wire's path as routed at other poses, with every part's transform at that pose.
         let mut swept: Vec<Vec<PoseLine>> = Vec::new();
         let mut rest_lines: Vec<(Vec<Vec3>, f64)> = Vec::new();
@@ -475,14 +506,19 @@ impl crate::LoadedInput {
 
             let (mut solid, _) = channel_solid(&route(points), 1 + si as u32).map_err(|e| format!("harness: {e}"))?;
             // Strain relief: leave a ring of material gripping the bundle on a straight run of this segment.
+            // On a segment that crosses a joint, the clamp has to sit on the run every pose shares.
+            let mut seg_rings = Vec::new();
+            let others: Vec<&[Vec3]> = seg_swept.iter().map(|(_, l)| l.as_slice()).collect();
             for (ci, c) in spec.clamps.iter().enumerate().filter(|(_, c)| &c.segment == sn) {
-                if seg.joint.is_some() && spec.widen_for_motion {
-                    return Err(format!("harness: clamp on '{sn}': a segment that crosses a joint is widened for motion, so a clamp cannot be placed on it; put the clamp on its own fixed segment"));
+                let (ring, rep) = clamp_ring(c, &path, &others, radius, bundle_r, widest, &mut warnings)?;
+                if seg_swept.is_empty() {
+                    solid = boolean_op(&solid, &ring, BoolOp::Difference, Some("clamp"), 9000 + ci as u32).map_err(|e| format!("harness: clamp on '{sn}' failed: {e}"))?;
+                } else {
+                    seg_rings.push(ring);
                 }
-                let (ring, rep) = clamp_ring(c, &path, radius, bundle_r, widest, &mut warnings)?;
-                solid = boolean_op(&solid, &ring, BoolOp::Difference, Some("clamp"), 9000 + ci as u32).map_err(|e| format!("harness: clamp on '{sn}' failed: {e}"))?;
                 clamp_reports.push(rep);
             }
+            rings.push(seg_rings);
             solids.push(solid);
             let widened_poses = (!seg_swept.is_empty()).then_some(seg_swept.len());
             swept.push(seg_swept);
@@ -525,6 +561,17 @@ impl crate::LoadedInput {
                     }
                     swept_tube_mesh(&lines, *r, 0.0, 5000 + i as u32).map_err(|e| format!("harness: widening '{}' for '{p}' failed: {e}", spec.segments[i].name))?
                 };
+                // A clamp on a widened segment sits on the fixed run, so it only belongs in a part that does not move with the joint.
+                let mut cutter = cutter;
+                if !swept[i].is_empty() && !rings[i].is_empty() {
+                    let probe = Vec3::new(1.0, 2.0, 3.0);
+                    let fixed = swept[i].iter().all(|(t, _)| t.get(p).is_none_or(|r| (r.apply(probe) - probe).len() < 1e-9));
+                    if fixed {
+                        for (k, ring) in rings[i].iter().enumerate() {
+                            cutter = boolean_op(&cutter, ring, BoolOp::Difference, Some("clamp"), 9100 + k as u32).map_err(|e| format!("harness: clamp on '{}' failed in '{p}': {e}", spec.segments[i].name))?;
+                        }
+                    }
+                }
                 let next = boolean_op(&mesh, &cutter, BoolOp::Difference, Some("harness"), 100 + i as u32).map_err(|e| format!("harness: cutting '{}' from '{p}' failed: {e}", spec.segments[i].name))?;
                 if (mesh.signed_volume().abs() - next.signed_volume().abs()).abs() > 1e-9 {
                     if !sculta_core::invariants::MeshInvariants::compute(&next).is_valid_solid() {
