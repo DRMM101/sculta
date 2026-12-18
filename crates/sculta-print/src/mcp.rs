@@ -214,7 +214,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_harness",
-            "description": "Route a wire harness and cut its channels out of the parts. wires: [{name, diameter, min_bend_radius}]. segments: [{name, points (waypoints, world mm), wires:[{wire, count?}], radius? (left out, sized so the wires fill max_fill of the channel), join?:{parent, at 0-1} (a branch peels off an earlier segment; its first point is replaced by the junction), ends? (keep-out names it may reach), joint?, moves_part?, moving_from? (slack across a joint: waypoints from that index move with the part as the joint sweeps its range)}]. keep_outs: [{name, centre, radius}] connector bodies the channels must avoid. joints: a kinematic tree (needed for slack). max_fill? default 0.4, clearance? default 0.3, sweep_steps? default 20, parts? (default all), widen_for_motion? true also cuts the channel as routed at widen_steps? (default 6) poses across each joint's range, in each part's own frame, so the wire's path through the whole motion has room (default off: channels are cut at rest only). Refuses a bend tighter than the stiffest wire allows, a channel over its fill ratio, or a path through a keep-out. Reports each segment's length, channel radius, fill, tightest bend, branch angle, and for a joint-crossing segment the extra wire needed (and wire to absorb) across the range. Writes the cut parts as STL under out_dir.",
+            "description": "Route a wire harness and cut its channels out of the parts. wires: [{name, diameter, min_bend_radius}]. segments: [{name, points (waypoints, world mm), wires:[{wire, count?}], radius? (left out, sized so the wires fill max_fill of the channel), join?:{parent, at 0-1} (a branch peels off an earlier segment; its first point is replaced by the junction), ends? (keep-out names it may reach), joint?, moves_part?, moving_from? (slack across a joint: waypoints from that index move with the part as the joint sweeps its range)}]. keep_outs: [{name, centre, radius}] connector bodies the channels must avoid. joints: a kinematic tree (needed for slack). max_fill? default 0.4, clearance? default 0.3, sweep_steps? default 20, parts? (default all), widen_for_motion? true also cuts the channel as routed at widen_steps? (default 6) poses across each joint's range, in each part's own frame, so the wire's path through the whole motion has room (default off: channels are cut at rest only). clamps: [{segment, at 0-1, length? default 4 mm, grip? default 0.12}] strain-relief pinches that squeeze the bundle on a straight run (refused on a bend, off the segment, or on a joint-crossing segment when widening). Refuses a bend tighter than the stiffest wire allows, a channel over its fill ratio, or a path through a keep-out. Reports each segment's length, channel radius, fill, tightest bend, branch angle, and for a joint-crossing segment the extra wire needed (and wire to absorb) across the range. Writes the cut parts as STL under out_dir.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -222,6 +222,7 @@ pub fn tools_list_json() -> Value {
                     "wires": { "type": "array", "items": { "type": "object" } },
                     "segments": { "type": "array", "items": { "type": "object" } },
                     "keep_outs": { "type": "array", "items": { "type": "object" } },
+                    "clamps": { "type": "array", "items": { "type": "object" } },
                     "joints": { "type": "object" },
                     "max_fill": { "type": "number" },
                     "clearance": { "type": "number" },
@@ -952,7 +953,7 @@ fn handle_print_harness(args: &Value, opts: McpOptions<'_>) -> std::result::Resu
     sculta_core::fs_roots::check_inside_roots(opts.roots, out_dir, "output path")?;
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["wires", "segments", "keep_outs", "joints", "max_fill", "clearance", "sweep_steps", "parts", "widen_for_motion", "widen_steps"] {
+    for k in ["wires", "segments", "keep_outs", "clamps", "joints", "max_fill", "clearance", "sweep_steps", "parts", "widen_for_motion", "widen_steps"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }

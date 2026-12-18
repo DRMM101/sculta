@@ -127,22 +127,27 @@ fn dir_name(d: Vec3) -> Option<&'static str> {
 
 /// A round prism of `radius` along `axis` from `from`, `len` long.
 fn tool_mesh(from: Vec3, axis: Vec3, radius: f64, len: f64) -> PolyMesh {
+    prism_mesh(from, axis, radius, len, TOOL_SIDES)
+}
+
+/// The same with a chosen number of sides.
+pub(crate) fn prism_mesh(from: Vec3, axis: Vec3, radius: f64, len: f64, sides: usize) -> PolyMesh {
     let w = axis.normalized();
     let helper = if w.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
     let u = w.cross(helper).normalized();
     let v = w.cross(u);
     let mut m = PolyMesh::new();
     let ring = |m: &mut PolyMesh, z: f64| -> Vec<usize> {
-        (0..TOOL_SIDES)
+        (0..sides)
             .map(|i| {
-                let a = std::f64::consts::TAU * i as f64 / TOOL_SIDES as f64;
+                let a = std::f64::consts::TAU * i as f64 / sides as f64;
                 m.add_vert(from + u * (radius * a.cos()) + v * (radius * a.sin()) + w * z)
             })
             .collect()
     };
     let (lo, hi) = (ring(&mut m, 0.0), ring(&mut m, len));
-    for i in 0..TOOL_SIDES {
-        let j = (i + 1) % TOOL_SIDES;
+    for i in 0..sides {
+        let j = (i + 1) % sides;
         m.add_face(vec![lo[i], lo[j], hi[j], hi[i]], 1, Some("side"));
     }
     m.add_face(lo.iter().rev().copied().collect::<Vec<usize>>(), 1, Some("cap_lo"));

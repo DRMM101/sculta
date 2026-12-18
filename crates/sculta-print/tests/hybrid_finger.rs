@@ -193,3 +193,36 @@ fn test_harness_widens_channels_for_the_joint_sweep_and_keeps_solids_closed() {
     assert!(removed(&wide, "bone_p") > removed(&plain, "bone_p") + 1.0, "{plain} {wide}");
     assert!(removed(&wide, "bone_d") > removed(&plain, "bone_d") + 1.0, "{plain} {wide}");
 }
+
+#[test]
+fn test_strain_relief_clamp_pinches_a_straight_run_and_refuses_bad_places() {
+    let d = Dir::new();
+    let base = d.write("finger.sculta", "bone_p = box(30, 12, 10, at=(15, 0, 0))\nbone_d = box(22, 10, 8, at=(44, 0, 0))\n");
+    let spec = |clamps: Value, widen: bool| {
+        json!({
+            "wires": [{"name": "power", "diameter": 1.0, "min_bend_radius": 6}],
+            "segments": [{"name": "trunk", "points": [[-3, 3.0, 0], [10, 3.0, 0], [25, 3.0, 0], [36, 3.0, 0], [50, 3.0, 0]],
+                          "wires": [{"wire": "power", "count": 2}], "joint": "pip", "moves_part": "bone_d", "moving_from": 3}],
+            "clamps": clamps, "joints": serde_json::from_str::<Value>(JOINTS).unwrap(), "widen_for_motion": widen
+        })
+    };
+    let go = |name: &str, s: Value| {
+        let sp = d.write(&format!("{name}.json"), &s.to_string());
+        run(&["harness", &base, "--spec", &sp, "--out-dir", &d.p(name), "--unit", "mm"])
+    };
+    let removed = |v: &Value| v["report"]["parts"].as_array().unwrap().iter().find(|p| p["part"] == "bone_p").map(|p| p["removed_mm3"].as_f64().unwrap()).unwrap();
+    let (code, plain, _) = go("plain", spec(json!([]), false));
+    assert_eq!(code, 0, "{plain}");
+    assert!(plain["report"].get("clamps").is_none());
+    let (code, clamped, _) = go("clamped", spec(json!([{"segment": "trunk", "at": 0.2, "length": 4, "grip": 0.15}]), false));
+    assert_eq!(code, 0, "{clamped}");
+    let c = &clamped["report"]["clamps"][0];
+    assert!(c["bore_radius_mm"].as_f64().unwrap() < c["channel_radius_mm"].as_f64().unwrap(), "{c}");
+    // The pinch leaves material in the channel: the part loses less than the plain channel takes.
+    assert!(removed(&clamped) < removed(&plain) - 0.5, "{plain} {clamped}");
+    // Off the segment, nonsense numbers, unknown segment, and a joint segment widened for motion are refused.
+    for bad in [json!([{"segment": "trunk", "at": 0.0, "length": 4}]), json!([{"segment": "trunk", "at": 0.2, "grip": 0.9}]), json!([{"segment": "nope", "at": 0.2}])] {
+        assert_ne!(go("bad", spec(bad, false)).0, 0);
+    }
+    assert_ne!(go("bad_w", spec(json!([{"segment": "trunk", "at": 0.2}]), true)).0, 0);
+}

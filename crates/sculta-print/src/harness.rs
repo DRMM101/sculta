@@ -15,6 +15,8 @@ use sculta_core::mesh::PolyMesh;
 use sculta_core::routing::{channel_solid, route_path, Route, RoutedPath};
 use sculta_core::sdf::swept_tube_mesh;
 
+use crate::assembly::prism_mesh;
+
 fn one() -> usize {
     1
 }
@@ -81,6 +83,28 @@ pub struct Segment {
     pub moving_from: Option<usize>,
 }
 
+/// A strain-relief clamp: a short pinch of the channel that grips the bundle so a pull on the wire does not reach
+/// the connector or the solder joint. It sits on a straight run, `at` (0 to 1) of the way along the segment.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clamp {
+    pub segment: String,
+    pub at: f64,
+    /// Length of the pinch along the wire, mm.
+    #[serde(default = "clamp_len")]
+    pub length: f64,
+    /// How much the bundle is squeezed, as a fraction of its diameter.
+    #[serde(default = "clamp_grip")]
+    pub grip: f64,
+}
+
+fn clamp_len() -> f64 {
+    4.0
+}
+fn clamp_grip() -> f64 {
+    0.12
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeepOut {
@@ -96,6 +120,8 @@ pub struct HarnessSpec {
     pub segments: Vec<Segment>,
     #[serde(default)]
     pub keep_outs: Vec<KeepOut>,
+    #[serde(default)]
+    pub clamps: Vec<Clamp>,
     #[serde(default)]
     pub joints: Option<KinematicTree>,
     /// Most of a channel's cross-section the wires may fill.
@@ -152,6 +178,18 @@ pub struct SegmentReport {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ClampReport {
+    pub segment: String,
+    /// Distance along the segment to the middle of the pinch, mm.
+    pub at_mm: f64,
+    pub length_mm: f64,
+    pub bore_radius_mm: f64,
+    pub channel_radius_mm: f64,
+    /// How much the bundle is squeezed (as asked).
+    pub grip_pct: f64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct PartCut {
     pub part: String,
     pub removed_mm3: f64,
@@ -160,6 +198,8 @@ pub struct PartCut {
 #[derive(Debug, Serialize)]
 pub struct HarnessReport {
     pub segments: Vec<SegmentReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clamps: Vec<ClampReport>,
     pub parts: Vec<PartCut>,
     pub warnings: Vec<String>,
 }
@@ -206,6 +246,49 @@ fn point_at_arc(path: &[Vec3], s: f64) -> Vec3 {
     path[path.len() - 1]
 }
 
+/// The ring of material that pinches a channel into a clamp, as a solid to take out of the channel's cutter: a wide
+/// tube (reaching past the channel wall, so no two faces coincide) with the bore the bundle is squeezed into.
+fn clamp_ring(c: &Clamp, path: &RoutedPath, radius: f64, bundle_r: f64, widest: f64, warnings: &mut Vec<String>) -> Result<(PolyMesh, ClampReport), String> {
+    let sn = &c.segment;
+    if !(c.at.is_finite() && (0.0..=1.0).contains(&c.at) && c.length.is_finite() && c.length > 0.0 && c.grip.is_finite() && c.grip > 0.0 && c.grip <= 0.4) {
+        return Err(format!("harness: clamp on '{sn}': `at` must be 0 to 1, `length` above 0 and `grip` above 0 and at most 0.4"));
+    }
+    let total = path.length;
+    let mid = c.at * total;
+    let (s0, s1) = (mid - c.length / 2.0, mid + c.length / 2.0);
+    if s0 < 0.0 || s1 > total {
+        return Err(format!("harness: clamp on '{sn}': a {:.1} mm pinch at {:.0}% runs off the segment ({total:.1} mm long)", c.length, c.at * 100.0));
+    }
+    let a = point_at_arc(&path.centerline, s0);
+    let b = point_at_arc(&path.centerline, s1);
+    let axis = (b - a).normalized();
+    // Straight run: every centreline point in the zone lies on the line from a to b.
+    let off = |q: Vec3| (q - a).cross(axis).len();
+    let mut acc = 0.0;
+    let mut bent = 0.0f64;
+    for w in path.centerline.windows(2) {
+        let seg = (w[1] - w[0]).len();
+        if acc + seg > s0 && acc < s1 {
+            bent = bent.max(off(w[0]).max(off(w[1])));
+        }
+        acc += seg;
+    }
+    if bent > 0.05 {
+        return Err(format!("harness: clamp on '{sn}': the run at {:.0}% is not straight there (off the line by {bent:.2} mm); move or shorten the clamp so a bundle can be gripped square", c.at * 100.0));
+    }
+    let bore = bundle_r * (1.0 - c.grip);
+    if bore > radius - 0.05 {
+        return Err(format!("harness: clamp on '{sn}': the channel ({radius:.2} mm) is already as tight as the squeezed bundle ({bore:.2} mm); raise `grip` or enlarge the channel"));
+    }
+    if bore < widest / 2.0 * 0.8 {
+        warnings.push(format!("clamp on '{sn}' squeezes the bundle to a bore of {bore:.2} mm, less than 80% of the widest wire's radius; the wire insulation may be crushed"));
+    }
+    let outer = prism_mesh(a - axis * 0.0, axis, radius + 1.0, c.length, 24);
+    let inner = prism_mesh(a - axis * 0.1, axis, bore, c.length + 0.2, 24);
+    let ring = boolean_op(&outer, &inner, BoolOp::Difference, Some("clamp_ring"), 9500).map_err(|e| format!("harness: clamp on '{sn}': {e}"))?;
+    Ok((ring, ClampReport { segment: sn.clone(), at_mm: mid, length_mm: c.length, bore_radius_mm: bore, channel_radius_mm: radius, grip_pct: c.grip * 100.0 }))
+}
+
 pub(crate) fn part_names(input: &crate::LoadedInput) -> Vec<String> {
     match &input.geometry {
         crate::LoadedGeometry::Scene(s) => s.placed_nodes().map(|n| n.name.to_string()).collect(),
@@ -246,6 +329,12 @@ impl crate::LoadedInput {
         let mut swept: Vec<Vec<PoseLine>> = Vec::new();
         let mut rest_lines: Vec<(Vec<Vec3>, f64)> = Vec::new();
         let mut warnings = Vec::new();
+        let mut clamp_reports = Vec::new();
+        for c in &spec.clamps {
+            if !spec.segments.iter().any(|s| s.name == c.segment) {
+                return Err(format!("harness: clamp names segment '{}', which is not a segment", c.segment));
+            }
+        }
         for (si, seg) in spec.segments.iter().enumerate() {
             let sn = &seg.name;
             if done.contains_key(sn) {
@@ -280,6 +369,8 @@ impl crate::LoadedInput {
                 return Err(format!("harness: segment '{sn}': the channel is narrower than its widest wire"));
             }
             let min_bend = bend.max(radius);
+            // The bundle as a round: wires pack about 80% of their circle.
+            let bundle_r = (area / (std::f64::consts::PI * 0.8)).sqrt().max(widest / 2.0);
 
             // Waypoints; a branch starts from the parent so the turn off it is part of the path.
             let mut points = seg.points.clone();
@@ -382,7 +473,16 @@ impl crate::LoadedInput {
                 _ => return Err(format!("harness: segment '{sn}': joint, moves_part and moving_from go together")),
             };
 
-            let (solid, _) = channel_solid(&route(points), 1 + si as u32).map_err(|e| format!("harness: {e}"))?;
+            let (mut solid, _) = channel_solid(&route(points), 1 + si as u32).map_err(|e| format!("harness: {e}"))?;
+            // Strain relief: leave a ring of material gripping the bundle on a straight run of this segment.
+            for (ci, c) in spec.clamps.iter().enumerate().filter(|(_, c)| &c.segment == sn) {
+                if seg.joint.is_some() && spec.widen_for_motion {
+                    return Err(format!("harness: clamp on '{sn}': a segment that crosses a joint is widened for motion, so a clamp cannot be placed on it; put the clamp on its own fixed segment"));
+                }
+                let (ring, rep) = clamp_ring(c, &path, radius, bundle_r, widest, &mut warnings)?;
+                solid = boolean_op(&solid, &ring, BoolOp::Difference, Some("clamp"), 9000 + ci as u32).map_err(|e| format!("harness: clamp on '{sn}' failed: {e}"))?;
+                clamp_reports.push(rep);
+            }
             solids.push(solid);
             let widened_poses = (!seg_swept.is_empty()).then_some(seg_swept.len());
             swept.push(seg_swept);
@@ -443,7 +543,7 @@ impl crate::LoadedInput {
         if out_parts.is_empty() {
             return Err("harness: no channel touches any of the parts".into());
         }
-        Ok(HarnessOutput { parts: out_parts, report: HarnessReport { segments: reports, parts: cuts, warnings } })
+        Ok(HarnessOutput { parts: out_parts, report: HarnessReport { segments: reports, clamps: clamp_reports, parts: cuts, warnings } })
     }
 }
 
