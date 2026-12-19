@@ -58,6 +58,11 @@ pub struct DfmOptions {
     /// parts is unchanged. Issues name their part; checks report the worst status of any part.
     #[serde(default)]
     pub per_part_audit: bool,
+    /// Material (profile id) for named parts, judged by that material's limits instead of the one for the scene. A
+    /// scene with soft and rigid parts needs this: a TPU skin is not held to PLA's walls and overhangs. Implies
+    /// `per_part_audit`.
+    #[serde(default)]
+    pub part_materials: std::collections::BTreeMap<String, String>,
     /// Check that joins (inside corners and narrow slots) have a fillet of at least this radius:
     /// adds a `fillets` check and an issue per sharper join, found by closing each part at that
     /// radius on a distance field (about as costly as a fillet; off by default). Resolution-limited,
@@ -110,14 +115,16 @@ fn audit_parts_separately(
     let mut sub = options.clone();
     sub.per_part_audit = false;
     let mut results: Vec<Option<DfmReport>> = (0..parts.len()).map(|_| None).collect();
+    // Each part's own material where one is named (the ids were checked by the caller).
+    let mats: Vec<&MaterialProfile> = parts.iter().map(|p| options.part_materials.get(p.0).and_then(|id| crate::profiles::get_material(id)).unwrap_or(material)).collect();
     let (big, small): (Vec<usize>, Vec<usize>) = (0..parts.len()).partition(|&i| parts[i].1.faces.len() >= PER_PART_BIG_FACES);
     for &i in &big {
-        results[i] = Some(audit_mesh_core(parts[i].1, printer, material, &sub));
+        results[i] = Some(audit_mesh_core(parts[i].1, printer, mats[i], &sub));
     }
     let threads = pair_threads().min(small.len());
     if threads < 2 {
         for &i in &small {
-            results[i] = Some(audit_mesh_core(parts[i].1, printer, material, &sub));
+            results[i] = Some(audit_mesh_core(parts[i].1, printer, mats[i], &sub));
         }
     } else {
         let next = AtomicUsize::new(0);
@@ -129,7 +136,7 @@ fn audit_parts_separately(
                         loop {
                             let k = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&i) = small.get(k) else { break };
-                            mine.push((i, audit_mesh_core(parts[i].1, printer, material, &sub)));
+                            mine.push((i, audit_mesh_core(parts[i].1, printer, mats[i], &sub)));
                         }
                         mine
                     })
@@ -346,6 +353,7 @@ impl Default for DfmOptions {
             clearance_exemptions: Vec::new(),
             strict_clearance: false,
             per_part_audit: false,
+            part_materials: std::collections::BTreeMap::new(),
             min_fillet_mm: None,
             near_miss_max_patches: default_near_miss_max(),
             near_miss_merge_mm: default_near_miss_merge(),
@@ -2607,7 +2615,7 @@ fn audit_scene_with(
 
     let mut empty_part_names: Vec<String> = Vec::new();
     // Per-part mode builds no merged copy; it needs at least one part to audit.
-    let per_part = options.per_part_audit && !options.clearance_only && raw_parts.iter().any(|(_, p)| !p.faces.is_empty() && !p.verts.is_empty());
+    let per_part = (options.per_part_audit || !options.part_materials.is_empty()) && !options.clearance_only && raw_parts.iter().any(|(_, p)| !p.faces.is_empty() && !p.verts.is_empty());
     let mut merged = PolyMesh::new();
     let mut merged_faces = 0usize;
     let mut parts: Vec<(&str, &PolyMesh, std::ops::Range<usize>, Aabb)> =

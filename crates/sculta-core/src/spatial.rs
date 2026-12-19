@@ -270,6 +270,35 @@ pub(crate) fn point_inside_triangles(tris: impl Iterator<Item = [Vec3; 3]>, p: V
     (sum / (4.0 * PI)).abs() > 0.5
 }
 
+/// Whether `p` is inside the closed mesh `tris`, by counting how often a ray along +x crosses it. Only the triangles
+/// whose boxes the ray's box overlaps are looked at (through `bvh`), so it costs a handful of triangles instead of the
+/// winding number's atan2 per triangle of the whole mesh. The ray is shifted by a tiny irrational amount in y and z so
+/// it does not run along an edge or vertex. For a closed mesh; an open one can answer differently from the winding number.
+fn point_inside_by_ray(tris: &[FastTri], bvh: &SpatialBvh, p: Vec3, bounds: &Aabb) -> bool {
+    let (ey, ez) = (1.137e-7 * bounds.size().len().max(1e-9), 2.713e-7 * bounds.size().len().max(1e-9));
+    let (py, pz) = (p.y + ey, p.z + ez);
+    let ray = Aabb { min: Vec3::new(p.x, py, pz), max: Vec3::new(bounds.max.x.max(p.x), py, pz) };
+    let mut cands: Vec<u32> = Vec::new();
+    bvh.query_overlap(&ray, &mut cands);
+    let mut crossings = 0usize;
+    for &ti in &cands {
+        let [a, b, c] = tris[ti as usize].v;
+        // The (y, z) projection of the triangle must contain the ray's point.
+        let (d1y, d1z, d2y, d2z) = (b.y - a.y, b.z - a.z, c.y - a.y, c.z - a.z);
+        let det = d1y * d2z - d1z * d2y;
+        if det.abs() < 1e-18 {
+            continue;
+        }
+        let (qy, qz) = (py - a.y, pz - a.z);
+        let u = (qy * d2z - qz * d2y) / det;
+        let v = (qz * d1y - qy * d1z) / det;
+        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && a.x + u * (b.x - a.x) + v * (c.x - a.x) > p.x {
+            crossings += 1;
+        }
+    }
+    crossings % 2 == 1
+}
+
 /// Compact 4-wide SIMD AABB-BVH for O(log N) closest-surface, point-distance, and overlap queries.
 struct SpatialBvh(Bvh4);
 
@@ -448,6 +477,29 @@ pub fn clearance_prepared(
     b: &PolyMesh,
     prep_b: Option<&PreparedMesh>,
 ) -> ClearanceReport {
+    clearance_impl(a, prep_a, b, prep_b, true)
+}
+
+/// [`clearance_prepared`] without the check for one solid sitting wholly inside the other without their surfaces
+/// meeting. That check measures winding numbers over every triangle of the other mesh, which dominates when a part
+/// is slid in small steps past a big one; surfaces that touch or cross are still found. For callers (slide tests)
+/// that treat interference as the design's own anyway.
+pub fn clearance_prepared_surfaces(
+    a: &PolyMesh,
+    prep_a: Option<&PreparedMesh>,
+    b: &PolyMesh,
+    prep_b: Option<&PreparedMesh>,
+) -> ClearanceReport {
+    clearance_impl(a, prep_a, b, prep_b, false)
+}
+
+fn clearance_impl(
+    a: &PolyMesh,
+    prep_a: Option<&PreparedMesh>,
+    b: &PolyMesh,
+    prep_b: Option<&PreparedMesh>,
+    check_contained: bool,
+) -> ClearanceReport {
     let bba = a.aabb();
     let bbb = b.aabb();
     let gap = [
@@ -492,7 +544,8 @@ pub fn clearance_prepared(
     let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
     let flush_eps = 1e-4 * scale;
     let aabb_strictly_overlaps = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
-    let contained = d2.is_finite()
+    let contained = check_contained
+        && d2.is_finite()
         && aabb_strictly_overlaps
         && (has_contained_component(a, tris_b, &bbb) || has_contained_component(b, tris_a, &bba));
     let touching = d2 < contact_eps2;
@@ -522,7 +575,7 @@ pub fn clearance_prepared(
                 &fresh_a
             }
         };
-        if has_deep_penetration(tris_a, tris_b, bvh_a, bvh_b_ref, &bba, &bbb, scale) {
+        if has_deep_penetration(tris_a, tris_b, bvh_a, bvh_b_ref, &bba, &bbb, scale, !check_contained) {
             (true, false)
         } else {
             (false, true)
@@ -900,6 +953,7 @@ fn strict_piercing_witness(edges: &[Vec3; 3], face: &[Vec3; 3], eps: f64, nudge:
     None
 }
 
+#[expect(clippy::too_many_arguments, reason = "the two meshes' triangles, trees and boxes plus the scale and mode: a struct would only rename them")]
 fn has_deep_penetration(
     tris_a: &[FastTri],
     tris_b: &[FastTri],
@@ -908,15 +962,26 @@ fn has_deep_penetration(
     bba: &Aabb,
     bbb: &Aabb,
     scale: f64,
+    fast_inside: bool,
 ) -> bool {
     let eps = (1e-4 * scale).max(1e-9);
     let nudge = (2e-4 * scale).max(1e-7);
     let min_clear_sq = (eps * 0.25) * (eps * 0.25);
     let is_strictly_inside = |p: Vec3, dst: &[FastTri], dst_bvh: &SpatialBvh, dst_bb: &Aabb| -> bool {
-        if !dst_bb.overlaps(&Aabb { min: p, max: p }, 0.0) || !point_inside_tris(dst, p) {
+        if !dst_bb.overlaps(&Aabb { min: p, max: p }, 0.0) {
             return false;
         }
-        !dst_bvh.point_within_dist_sq(dst, p, min_clear_sq)
+        // On or next to the surface it is not strictly inside, whatever the winding number says: the tree answers that
+        // quickly, and the winding number (an atan2 per triangle of the whole mesh) is only worth computing for a point
+        // away from the surface.
+        if dst_bvh.point_within_dist_sq(dst, p, min_clear_sq) {
+            return false;
+        }
+        if fast_inside {
+            point_inside_by_ray(dst, dst_bvh, p, dst_bb)
+        } else {
+            point_inside_tris(dst, p)
+        }
     };
 
     // 1. BVH-accelerated overlap: only test triangle pairs whose AABBs actually touch.
@@ -1027,7 +1092,7 @@ pub fn classify_contact(
 
     let bvh_b_ref = bvh_b.unwrap_or_else(|| SpatialBvh::build(&tris_b));
     let bvh_a = SpatialBvh::build(&tris_a);
-    if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, scale) {
+    if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, scale, false) {
         (ContactKind::Intersecting, 0.0)
     } else {
         (ContactKind::FlushContact, 0.0)

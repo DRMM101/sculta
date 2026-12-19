@@ -20,7 +20,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 
-const SERVER_INSTRUCTIONS: &str = "sculta-print checks, plans and prepares multi-part, multi-material 3D prints (rigid and soft parts, woven interfaces, wiring, joints). Every tool takes `input`: a path to a .sculta script or a .stl/.obj/.glb file, or inline Sculta-Pipe script text. In a scene each named part is one part, and parts are referred to by those names everywhere (rigid, soft, parent, child, parts, under, moves_part). Paths, input and output, must be inside the server's roots. Units: model units are guessed (`unit` auto, m or mm) and `scale` multiplies on top; every length argument and result is in mm.\n\nResults are JSON text. A call that cannot run (bad argument, unknown part, path outside the roots, unreadable input) returns isError with text starting `ERR:`; a call that runs always returns a report: print_check says `printable`, print_assembly, print_joints, print_skin and print_diff say `ok`, and the others return measurements plus `warnings` that you should read. Tools marked read-only write nothing; the others write only the files named by out, out_dir or heatmap_out (an existing file there is overwritten), and report what they wrote.\n\nA joint tree is {\"joints\":[{name, type: revolute|continuous|prismatic|fixed, parent, child, origin [x,y,z] in world mm at the rest pose, axis [x,y,z] (default [0,0,1]), lower, upper (degrees for revolute, mm for prismatic; required for those two)}]}. The same object is the `joints` argument of print_sweep, print_robot, print_joints, print_skin, print_assembly and print_harness.\n\nStart with print_scene on a scene you have not seen: it lists the parts with their positions and sizes, so joint origins, route points, sites and keep-outs are read from it and not guessed. Joint angles are positive right-handed about the axis; the root link is the part no joint makes a child. print_check judges every part against the one printer and material you give it; print_plan is where materials are assigned to parts.\n\nTo carry on with the output of a tool that writes parts (print_interface writes rigid.stl and soft.stl, print_harness the parts with channels cut, print_features and print_split their meshes), write a scene script that loads them, one line per part, and pass that as input: `bone = load(\"out/rigid.stl\")` then `fat = load(\"out/soft.stl\")` and so on (load reads the files; when the server has roots they must be inside them), and keep the other parts as they were. print_route cuts plain channels with no joint awareness; print_harness is for wire bundles, branches, keep-outs, strain-relief clamps and anything crossing a joint, and reports the slack across the joint (extra_needed_mm), the tendon's moment_arm_mm and its stroke_mm. A pause in print_plan takes at_z_mm, the top of the seated component (a pocket made by print_features reports it as insertion.pause_z_mm; for a pocket already in the scene read the component's top from print_scene). A part that is in the scene but not printed (a servo or a wire modelled as a part) is named in print_plan's `unprinted`; print_check has no such switch, so list intentional contacts in `clearance_exemptions` and read the other checks per part (per_part_audit). Tendon across a joint: a print_harness segment with `joint`, `moves_part` (the part that turns) and `moving_from` (index of the first waypoint on the moving part; earlier waypoints stay on the fixed part); give it a wire type {name, diameter, min_bend_radius} (a typical tendon is 0.5-1 mm diameter with a bend radius of a few mm) and a keep-out sphere {name, centre, radius} around the servo or connector, centred on the servo part's `centre` from print_scene with half its size as radius. Tools with readOnlyHint false can write when given out, out_dir or heatmap_out and write nothing otherwise.\n\nA typical order for a hybrid rigid/soft robot: print_scene -> print_profiles (printer and material ids) -> print_check (printability, clearances) -> print_sweep (collisions through the joint range) -> print_interface (weave soft into rigid; its rigid.stl and soft.stl replace the two parts) -> print_harness (wires and tendons; it cuts channels and reports the tendon's moment_arm_mm) -> print_joints (are the joints where the parts meet, and can the actuator, a tendon pulling over that moment arm, hold the load) -> print_skin (stretch over motion) -> print_plan (material swaps, layers, pauses, time) -> print_assembly (order and screw access) -> print_mass and print_robot (URDF or MJCF). Example, a base and an arm hinged at the top of the base: print_scene {input: \"finger.sculta\"} gives the parts and boxes; then print_joints {input: \"finger.sculta\", joints: {joints: [{name: \"elbow\", type: \"revolute\", parent: \"base\", child: \"arm\", origin: [10, 0, 20], axis: [0, 1, 0], lower: -90, upper: 90}]}, actuators: [{joint: \"elbow\", tendon_force_n: 1, moment_arm_mm: 10}]} says whether the origin sits where the two parts meet and whether the tendon can hold the arm up; print_plan {input, materials: [{name: \"PLA\", parts: [\"base\", \"arm\"]}, {name: \"TPU\", parts: [\"skin\"], soft: true}]} plans the print. After an edit, print_diff compares a saved report with the new one.";
+const SERVER_INSTRUCTIONS: &str = "sculta-print checks, plans and prepares multi-part, multi-material 3D prints (rigid and soft parts, woven interfaces, wiring, joints). Every tool takes `input`: a path to a .sculta script or a .stl/.obj/.glb file, or inline Sculta-Pipe script text. In a scene each named part is one part, and parts are referred to by those names everywhere (rigid, soft, parent, child, parts, under, moves_part). Paths, input and output, must be inside the server's roots. Units: model units are guessed (`unit` auto, m or mm) and `scale` multiplies on top; every length argument and result is in mm.\n\nResults are JSON text. A call that cannot run (bad argument, unknown part, path outside the roots, unreadable input) returns isError with text starting `ERR:`; a call that runs always returns a report: print_check says `printable`, print_assembly, print_joints, print_skin and print_diff say `ok`, and the others return measurements plus `warnings` that you should read. Tools marked read-only write nothing; the others write only the files named by out, out_dir or heatmap_out (an existing file there is overwritten), and report what they wrote.\n\nA joint tree is {\"joints\":[{name, type: revolute|continuous|prismatic|fixed, parent, child, origin [x,y,z] in world mm at the rest pose, axis [x,y,z] (default [0,0,1]), lower, upper (degrees for revolute, mm for prismatic; required for those two)}]}. The same object is the `joints` argument of print_sweep, print_robot, print_joints, print_skin, print_assembly and print_harness.\n\nStart with print_scene on a scene you have not seen: it lists the parts with their positions and sizes, so joint origins, route points, sites and keep-outs are read from it and not guessed. Joint angles are positive right-handed about the axis; the root link is the part no joint makes a child. print_check judges every part against the printer and material you give it unless `part_materials` names a material for a part (soft parts need that); print_plan is where materials are assigned to parts for the multi-material print. Skin or fat bonded to bone is held by shape, not glue: weave or lock it with print_interface (blends, posts, rails); `bonds` only says the pair sticks on its own, and an unknown pair is taken not to.\n\nTo carry on with the output of a tool that writes parts (print_interface writes rigid.stl and soft.stl, print_harness the parts with channels cut, print_features and print_split their meshes), write a scene script that loads them, one line per part, and pass that as input: `bone = load(\"out/rigid.stl\")` then `fat = load(\"out/soft.stl\")` and so on (load reads the files; when the server has roots they must be inside them), and keep the other parts as they were. print_route cuts plain channels with no joint awareness; print_harness is for wire bundles, branches, keep-outs, strain-relief clamps and anything crossing a joint, and reports the slack across the joint (extra_needed_mm), the tendon's moment_arm_mm and its stroke_mm. A pause in print_plan takes at_z_mm, the top of the seated component (a pocket made by print_features reports it as insertion.pause_z_mm; for a pocket already in the scene read the component's top from print_scene). A part that is in the scene but not printed (a servo or a wire modelled as a part) is named in print_plan's `unprinted`; print_check has no such switch, so list intentional contacts in `clearance_exemptions` and read the other checks per part (per_part_audit). Tendon across a joint: a print_harness segment with `joint`, `moves_part` (the part that turns) and `moving_from` (index of the first waypoint on the moving part; earlier waypoints stay on the fixed part); give it a wire type {name, diameter, min_bend_radius} (a typical tendon is 0.5-1 mm diameter with a bend radius of a few mm) and a keep-out sphere {name, centre, radius} around the servo or connector, centred on the servo part's `centre` from print_scene with half its size as radius. Tools with readOnlyHint false can write when given out, out_dir or heatmap_out and write nothing otherwise.\n\nA typical order for a hybrid rigid/soft robot: print_scene -> print_profiles (printer and material ids) -> print_check (printability, clearances) -> print_sweep (collisions through the joint range) -> print_interface (weave soft into rigid; its rigid.stl and soft.stl replace the two parts) -> print_harness (wires and tendons; it cuts channels and reports the tendon's moment_arm_mm) -> print_joints (are the joints where the parts meet, and can the actuator, a tendon pulling over that moment arm, hold the load) -> print_skin (stretch over motion) -> print_plan (material swaps, layers, pauses, time) -> print_assembly (order and screw access) -> print_mass and print_robot (URDF or MJCF). Example, a base and an arm hinged at the top of the base: print_scene {input: \"finger.sculta\"} gives the parts and boxes; then print_joints {input: \"finger.sculta\", joints: {joints: [{name: \"elbow\", type: \"revolute\", parent: \"base\", child: \"arm\", origin: [10, 0, 20], axis: [0, 1, 0], lower: -90, upper: 90}]}, actuators: [{joint: \"elbow\", tendon_force_n: 1, moment_arm_mm: 10}]} says whether the origin sits where the two parts meet and whether the tendon can hold the arm up; print_plan {input, materials: [{name: \"PLA\", parts: [\"base\", \"arm\"]}, {name: \"TPU\", parts: [\"skin\"], soft: true}]} plans the print. After an edit, print_diff compares a saved report with the new one.";
 
 fn property_help(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -61,6 +61,7 @@ fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
         ("print_assembly", "part_directions") => "Map of part name to extra directions [[x, y, z], ...] for that part only (its pocket's insertion direction).",
         ("print_assembly", "fasteners") => "[{name, part (driven once this part is in), head [x, y, z] mm, axis [x, y, z] pointing out toward the driver, tool_radius, tool_length, screw_part?}].",
         ("print_assembly", "fused") => "[[part a, part b], ...]: pairs printed as one unit (a woven interface); they do not block each other.",
+        ("print_assembly", "groups") => "Sub-assemblies: {group name: [part names, or a prefix ending in *]}. Each group is ordered alone, then the groups and loose parts as rigid units. A part is in at most one group; a group name may not be a part name. Use for hundreds or thousands of parts.",
         ("print_assembly", "dogleg") => "Try a two-leg path for a part with no straight way out (default true).",
         ("print_assembly", "min_step_mm") => "Smallest step along a slide, mm; thinner walls can be skipped over. 0 picks one from the scene size.",
         ("print_joints", "gravity") => "Direction gravity pulls, [x, y, z] (any length; default [0, 0, -1]).",
@@ -101,6 +102,23 @@ fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
         ("print_sweep", "steps") => "Steps across each joint's range.",
         _ => return None,
     })
+}
+
+/// One variant of a tagged argument: `tag_key` fixed to `tag`, plus the named fields (each `[name, type, help]`).
+fn variant(tag_key: &str, tag: &str, fields: &[(&str, &str, &str)], required: &[&str]) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(tag_key.to_string(), json!({ "const": tag }));
+    for (name, ty, help) in fields {
+        let v = match *ty {
+            "site" => json!({ "type": "object", "description": help, "properties": { "point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } }, "required": ["point", "normal"] }),
+            "vec3" => json!({ "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": help }),
+            other => json!({ "type": other, "description": help }),
+        };
+        props.insert((*name).to_string(), v);
+    }
+    let mut req = vec![tag_key.to_string()];
+    req.extend(required.iter().map(|r| (*r).to_string()));
+    json!({ "type": "object", "properties": props, "required": req })
 }
 
 fn num_array(n: usize, help: &str) -> Value {
@@ -200,8 +218,11 @@ fn typed_property(tool: &str, prop: &str) -> Option<Value> {
             }, "required": ["kind", "at", "radius", "depth"] }
         }),
         ("print_interface", "anchors") => json!({
-            "type": "array", "description": "Single locks. kind post: {at, shaft_radius, head_radius, length, head_length}; kind rail: {at, along [x,y,z], neck, head, depth, length}.",
-            "items": { "type": "object", "properties": { "kind": { "type": "string", "enum": ["post", "rail"] }, "at": site }, "required": ["kind", "at"] }
+            "type": "array", "description": "Single locks on the rigid surface, pointing into the soft part.",
+            "items": { "oneOf": [
+                variant("kind", "post", &[("at", "site", "Site on the rigid surface."), ("shaft_radius", "number", "mm"), ("head_radius", "number", "mm; wider than the shaft"), ("length", "number", "The whole post out of the rigid surface, mm."), ("head_length", "number", "mm")], &["at", "shaft_radius", "head_radius", "length", "head_length"]),
+                variant("kind", "rail", &[("at", "site", "Site on the rigid surface."), ("along", "vec3", "Direction the rail runs."), ("neck", "number", "Width at the surface, mm."), ("head", "number", "Width at depth, mm; wider than the neck."), ("depth", "number", "mm"), ("length", "number", "Along `along`, mm.")], &["at", "along", "neck", "head", "depth", "length"]),
+            ] }
         }),
         ("print_interface", "blends") => json!({
             "type": "array", "description": "Woven patches. Each: {at, shape: rect|round, size [across, along] (rect) or radius (round), cell, depth? | depth_ratio?, voxel?, infill? {cell, strut, origin?}, two_sided?, back_depth?, follow_surface?}.",
@@ -212,59 +233,27 @@ fn typed_property(tool: &str, prop: &str) -> Option<Value> {
             }, "required": ["at", "shape", "cell"] }
         }),
         ("print_interface", "patterns") => json!({
-            "type": "array", "description": "Many locks laid out for you: {pattern: posts_grid, at, nu, nv, pitch, shaft_radius, head_radius, length, head_length} or {pattern: rails_row, at, along, count, pitch, neck, head, depth, length}.",
-            "items": { "type": "object", "properties": { "pattern": { "type": "string", "enum": ["posts_grid", "rails_row"] }, "at": site }, "required": ["pattern", "at"] }
-        }),
-        ("print_joints", "actuators") => json!({
-            "type": "array", "description": "What drives each joint, to compare with the peak static load: torque in N*mm (rotating), force in N (sliding), or a tendon's pull times its moment arm.",
-            "items": { "type": "object", "properties": {
-                "joint": { "type": "string" },
-                "max_torque_nmm": { "type": "number", "description": "Rotating joint: torque the drive can hold, N*mm." },
-                "max_force_n": { "type": "number", "description": "Sliding joint: force it can hold, N." },
-                "tendon_force_n": { "type": "number", "description": "A tendon's pull, N; give with moment_arm_mm." },
-                "moment_arm_mm": { "type": "number", "description": "The lever the tendon pulls on, mm (print_harness slack report, moment_arm_mm)." }
-            }, "required": ["joint"] }
-        }),
-        ("print_assembly", "fasteners") => json!({
-            "type": "array", "description": "Screws whose driver path is checked against the parts already in when each is turned.",
-            "items": { "type": "object", "properties": {
-                "name": { "type": "string" },
-                "part": { "type": "string", "description": "The part it holds on; driven once this part is in." },
-                "head": p3("The top of the screw head, mm."),
-                "axis": p3("From the head out toward where the driver comes from."),
-                "tool_radius": { "type": "number" }, "tool_length": { "type": "number" },
-                "screw_part": { "type": "string", "description": "The screw itself, if it is a part of the scene." }
-            }, "required": ["name", "part", "head", "axis", "tool_radius", "tool_length"] }
-        }),
-        ("print_plan", "pauses") => json!({
-            "type": "array", "description": "Where the print stops for a component to be dropped in. Give one of after_layer or at_z_mm per pause.",
-            "items": { "type": "object", "properties": {
-                "after_layer": { "type": "integer", "description": "Pause after this many layers have printed." },
-                "at_z_mm": { "type": "number", "description": "Pause once the print reaches this model height, mm (the top of the seated component, or a pocket's insertion.pause_z_mm); the plan turns it into a layer." },
-                "note": { "type": "string" }
-            } }
-        }),
-        ("print_mass", "inserts") | ("print_robot", "inserts") | ("print_joints", "inserts") => json!({
-            "type": "array", "description": "Components seated in parts; their mass joins that part. The same shape in every tool that takes it.",
-            "items": { "type": "object", "properties": {
-                "part": { "type": "string", "description": "The part it sits in." },
-                "component": { "type": "object", "properties": {
-                    "name": { "type": "string" },
-                    "envelope": { "type": "object", "description": "{kind: box, size: [across, along, height]} or {kind: cylinder, radius, length}.", "properties": { "kind": { "type": "string", "enum": ["box", "cylinder"] } }, "required": ["kind"] },
-                    "mass_g": { "type": "number" }
-                }, "required": ["name", "envelope"] },
-                "centre": p3("Where the component's centre is, mm."),
-                "axis": p3("The direction its height runs (default [0, 0, 1])."),
-                "spin_deg": { "type": "number" }
-            }, "required": ["part", "component", "centre"] }
+            "type": "array", "description": "Many locks laid out for you, centred on the site.",
+            "items": { "oneOf": [
+                variant("pattern", "posts_grid", &[("at", "site", "Centre of the grid."), ("nu", "integer", "Posts across."), ("nv", "integer", "Posts along."), ("pitch", "number", "mm between posts"), ("shaft_radius", "number", "mm"), ("head_radius", "number", "mm"), ("length", "number", "mm"), ("head_length", "number", "mm")], &["at", "nu", "nv", "pitch", "shaft_radius", "head_radius", "length", "head_length"]),
+                variant("pattern", "rails_row", &[("at", "site", "Centre of the row."), ("along", "vec3", "Direction the rails run."), ("count", "integer", "How many rails."), ("pitch", "number", "mm between rails"), ("neck", "number", "mm"), ("head", "number", "mm"), ("depth", "number", "mm"), ("length", "number", "mm")], &["at", "along", "count", "pitch", "neck", "head", "depth", "length"]),
+            ] }
         }),
         ("print_features", "build") => json!({
             "type": "object", "description": "How the part will be printed, for pockets that take a component: where up is, the layer height and whether the printer can pause.",
             "properties": { "build_dir": p3("Build direction (up) in the part's frame; default [0, 0, 1]."), "layer_height": { "type": "number", "description": "mm" }, "pause": { "type": "boolean", "description": "Whether the printer can stop mid-print for a component to be dropped in (default true)." } }
         }),
         ("print_features", "ops") => json!({
-            "type": "array", "description": "Steps applied in order to the part. Each has `op` and that op's fields, listed in the tool description (unknown fields are refused).",
-            "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["graded_lattice", "shell", "wrap", "living_hinge", "hole", "pocket", "pin"] } }, "required": ["op"] }
+            "type": "array", "description": "Steps applied in order to the part; each is one of these (unknown fields are refused). voxel 0 picks a size.",
+            "items": { "oneOf": [
+                variant("op", "graded_lattice", &[("cell", "number", "mm"), ("strut", "number", "Strut thickness at the low end, mm."), ("strut_end", "number", "At the high end, mm."), ("axis", "integer", "Grade axis: 0 x, 1 y, 2 z."), ("shell", "number", "Outer skin, mm (0 none)."), ("kind", "string", "cubic or gyroid"), ("voxel", "number", "mm")], &["cell", "strut", "strut_end", "axis"]),
+                variant("op", "shell", &[("t_start", "number", "Wall at the low end, mm."), ("t_end", "number", "Wall at the high end, mm."), ("axis", "integer", "Default 2 (z)."), ("voxel", "number", "mm")], &["t_start", "t_end"]),
+                variant("op", "wrap", &[("thickness", "number", "mm"), ("gap", "number", "Off the surface, mm."), ("voxel", "number", "mm")], &["thickness"]),
+                variant("op", "living_hinge", &[("at", "site", "Where the groove is."), ("along", "vec3", "Direction it runs."), ("length", "number", "mm"), ("width", "number", "mm"), ("depth", "number", "mm")], &["at", "along", "length", "width", "depth"]),
+                variant("op", "hole", &[("at", "site", "Where the hole starts."), ("radius", "number", "Printed radius, mm."), ("depth", "number", "mm"), ("clearance", "number", "mm"), ("compensation", "number", "mm")], &["at", "radius", "depth"]),
+                variant("op", "pocket", &[("at", "site", "On the surface the component is pushed in from."), ("component", "object", "{name, envelope: {kind: box, size: [across, along, height]} | {kind: cylinder, radius, length}, mass_g?}"), ("spin_deg", "number", "Turn about the normal."), ("recess", "number", "How far below the surface the top sits, mm."), ("clearance", "number", "mm (default 0.2)"), ("min_wall", "number", "mm (default 1)")], &["at", "component"]),
+                variant("op", "pin", &[("at", "site", "Where the pin stands."), ("radius", "number", "Printed radius, mm."), ("length", "number", "mm"), ("compensation", "number", "mm")], &["at", "radius", "length"]),
+            ] }
         }),
         _ => return None,
     })
@@ -378,6 +367,11 @@ pub fn tools_list_json() -> Value {
                     "min_fillet_mm": {
                         "type": "number",
                         "description": "Check that inside corners and narrow slots have a fillet of at least this radius (mm); adds a 'fillets' check and an issue per sharper join (distance-field closing; off by default; use >= ~3 voxels)."
+                    },
+                    "part_materials": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Material id (see print_profiles) for named parts, each judged by its own material's limits instead of the scene's (a TPU skin is not held to PLA's walls and overhangs). Implies per_part_audit."
                     },
                     "per_part_audit": {
                         "type": "boolean",
@@ -623,7 +617,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_assembly",
-            "description": "Find an assembly order for a scene of parts in their final positions, and check screw access. Each part is slid straight out along a few directions (the six axes, plus directions you give for all parts or for one part, such as its pocket's insertion direction); parts are taken out one at a time from a free direction and the reversed list is the assembly order, fitted from above first where several orders work, and parts that hang off another in the joint tree after it. Reports the order with each part's move-in direction, which directions each part can leave in with everything in place (none = buried), and parts that lock each other in with the fewest parts blocking each. fasteners: [{name, part (driven once this part is in), head [x,y,z], axis (out toward the driver), tool_radius, tool_length, screw_part?}] are checked for a clear driver path against the parts in at that step. Parts that overlap in place are treated as a fit, not a block. fused: [[a, b], ...] names pairs printed as one unit (a woven interface): they do not block each other. dogleg? (default true): a part with no straight way out is tried with a two-leg path, out along one direction for a distance and then away along another (a pin in an L-shaped tunnel); the step then carries then: {move_in, distance_mm}, the slide that seats it after move_in.",
+            "description": "Find an assembly order for a scene of parts in their final positions, and check screw access. Each part is slid straight out along a few directions (the six axes, plus directions you give for all parts or for one part, such as its pocket's insertion direction); parts are taken out one at a time from a free direction and the reversed list is the assembly order, fitted from above first where several orders work, and parts that hang off another in the joint tree after it. Reports the order with each part's move-in direction, which directions each part can leave in with everything in place (none = buried), and parts that lock each other in with the fewest parts blocking each. fasteners: [{name, part (driven once this part is in), head [x,y,z], axis (out toward the driver), tool_radius, tool_length, screw_part?}] are checked for a clear driver path against the parts in at that step. Parts that overlap in place are treated as a fit, not a block. fused: [[a, b], ...] names pairs printed as one unit (a woven interface): they do not block each other. dogleg? (default true): a part with no straight way out is tried with a two-leg path, out along one direction for a distance and then away along another (a pin in an L-shaped tunnel); the step then carries then: {move_in, distance_mm}, the slide that seats it after move_in. groups? {name: [part names or prefix*]} plans sub-assemblies for scenes of hundreds or thousands of parts: each group is ordered on its own (only its own parts count, so the cost stays small), then the groups and loose parts are ordered as rigid units; order lists the units (members = parts in a group) and groups gives each group's own order.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -633,6 +627,7 @@ pub fn tools_list_json() -> Value {
                     "fasteners": { "type": "array", "items": { "type": "object" } },
                     "fused": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
                     "dogleg": { "type": "boolean" },
+                    "groups": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
                     "joints": { "type": "object" },
                     "min_step_mm": { "type": "number" },
                     "unit": { "type": "string" },
@@ -998,11 +993,24 @@ fn handle_print_check(args: &Value, opts: McpOptions<'_>) -> std::result::Result
             .map_err(|e| format!("'clearance_exemptions' is invalid: {e}"))?,
     };
     ClearanceExemption::validate_all(&clearance_exemptions)?;
+    let mut part_materials = std::collections::BTreeMap::new();
+    match args.get("part_materials") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(m)) => {
+            for (k, v) in m {
+                let id = v.as_str().ok_or_else(|| format!("'part_materials.{k}' must be a material id"))?;
+                get_material(id).ok_or_else(|| PrintError::UnknownMaterial(id.to_string()).to_string())?;
+                part_materials.insert(k.clone(), id.to_string());
+            }
+        }
+        Some(_) => return Err("'part_materials' must be an object of part name -> material id".into()),
+    }
     let opts = DfmOptions {
         min_clearance_mm: opt_f64_arg(args, "min_clearance_mm")?,
         strict_clearance: opt_bool_arg(args, "strict_clearance", false)?,
         clearance_only: opt_bool_arg(args, "clearance_only", false)?,
         per_part_audit: opt_bool_arg(args, "per_part_audit", false)?,
+        part_materials,
         min_fillet_mm: opt_f64_arg(args, "min_fillet_mm")?,
         clearance_exemptions,
         near_miss_max_patches: match args.get("near_miss_max_patches") {
@@ -1297,7 +1305,7 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
 fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "joints", "min_step_mm"] {
+    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "groups", "joints", "min_step_mm"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }

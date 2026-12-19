@@ -62,7 +62,7 @@ fn print_help() {
         "sculta-print {} — pure-Rust 3D printing DFM audit, orientation & .3mf/.step export\n\
          \n\
          USAGE:\n\
-           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--per-part] [--min-fillet <mm>] [--near-miss-patches <n>] [--near-miss-merge <mm>] [--clearance-only] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--json] [--detail summary|compact|full] [--include-faces]\n\
+           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--min-clearance <mm>] [--strict-clearance] [--per-part] [--part-material <part=material-id>]... [--min-fillet <mm>] [--near-miss-patches <n>] [--near-miss-merge <mm>] [--clearance-only] [--clearance-exemptions <file.json>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print mass <input|-> [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--inserts <file.json>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>] [--json]\n\
            sculta-print sweep <input|-> --joints <file.json> [--joint <name>] [--steps <n>] [--min-gap <mm>] [--ignore <partA:partB>]... [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>] [--json]\n\
            sculta-print route <input|-> --routes <file.json> --out <file.stl> [--part <name>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
@@ -342,6 +342,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut skip_wall_thickness = false;
     let mut strict_clearance = false;
     let mut per_part_audit = false;
+    let mut part_materials: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let mut min_fillet: Option<f64> = None;
     let mut near_miss_max: Option<usize> = None;
     let mut near_miss_merge: Option<f64> = None;
@@ -379,6 +380,12 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
             "--min-fillet" => {
                 let v = next_value(args, &mut i, inline, flag)?;
                 min_fillet = Some(parse_pos_f64(v, flag)?);
+            }
+            "--part-material" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                let (n, id) = v.rsplit_once('=').ok_or_else(|| CliErr::usage(format!("{flag} expects part=material-id, got '{v}'")))?;
+                resolve_printer_and_material("bambu_p1s", Some(id))?;
+                part_materials.insert(n.to_string(), id.to_string());
             }
             "--per-part" => {
                 if inline.is_some() {
@@ -464,6 +471,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
         strict_clearance,
         clearance_only,
         per_part_audit,
+        part_materials,
         min_fillet_mm: min_fillet,
         near_miss_max_patches: near_miss_max.unwrap_or(DfmOptions::default().near_miss_max_patches),
         near_miss_merge_mm: near_miss_merge.unwrap_or(DfmOptions::default().near_miss_merge_mm),

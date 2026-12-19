@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sculta_core::kinematics::KinematicTree;
-use sculta_core::math::Vec3;
+use sculta_core::math::{Aabb, Vec3};
 use sculta_core::mesh::PolyMesh;
-use sculta_core::spatial::{clearance_prepared, PreparedMesh};
+use sculta_core::spatial::{clearance_prepared, clearance_prepared_surfaces, PreparedMesh};
 
 /// Most distance checks along one slide before the path is called blocked.
 const MAX_STEPS: usize = 6_000;
@@ -67,6 +67,11 @@ pub struct AssemblySpec {
     /// straight way out. On by default; off keeps to straight slides.
     #[serde(default = "yes")]
     pub dogleg: bool,
+    /// Sub-assemblies: group name -> member part names (a name ending in `*` takes every part with that prefix). Each
+    /// group is ordered on its own (only its parts count), then the groups, and the parts in no group, are ordered as
+    /// units, each group moving as one rigid body. For scenes of hundreds or thousands of parts.
+    #[serde(default)]
+    pub groups: BTreeMap<String, Vec<String>>,
     /// Smallest step along a slide, mm; thinner walls than this can be skipped over. 0 picks one from the scene size.
     #[serde(default = "default_step")]
     pub min_step_mm: f64,
@@ -82,6 +87,22 @@ pub struct AssemblyStep {
     /// For a part that goes in by a two-leg path: after `move_in`, slide this way for this far to seat it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub then: Option<AssemblyLeg>,
+    /// For a group of parts fitted as one unit: how many parts it has (its own order is under `groups`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub members: Option<usize>,
+}
+
+/// The plan for one sub-assembly: built on its own before it goes in as a unit.
+#[derive(Debug, Serialize)]
+pub struct GroupPlan {
+    pub name: String,
+    pub parts: usize,
+    pub ok: bool,
+    pub order: Vec<AssemblyStep>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stuck: Vec<Stuck>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -127,6 +148,9 @@ pub struct AssemblyReport {
     /// The fused pairs that were taken into account (echoed from the spec).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fused: Vec<[String; 2]>,
+    /// With `groups`: each sub-assembly's own order (the top-level `order` fits the groups and loose parts as units).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<GroupPlan>,
     pub warnings: Vec<String>,
 }
 
@@ -186,12 +210,30 @@ pub(crate) fn revolved_mesh(from: Vec3, axis: Vec3, stations: &[(f64, f64)], sid
     m
 }
 
+/// For one part: each direction it was tried in and the parts that block it there.
+type Blocked = Vec<(Vec3, BTreeSet<usize>)>;
+
+/// A part with what a slide test reuses: its mesh, the prepared triangles and tree, and its box.
+#[derive(Clone, Copy)]
+struct Body<'a> {
+    mesh: &'a PolyMesh,
+    prep: &'a PreparedMesh,
+    bb: Aabb,
+}
+
 /// Whether `p` can slide `dir` for `reach` mm without hitting `other`. Conservative advancement: the distance between
-/// the two is how far it can safely move, but never less than `min_step`.
-fn slides_clear(p: &PolyMesh, other: &PolyMesh, other_prep: &PreparedMesh, dir: Vec3, reach: f64, min_step: f64) -> bool {
+/// the two is how far it can safely move, but never less than `min_step`. Only the smaller of the two meshes is moved
+/// (the other way round, by the opposite amount), so a big part with a prepared tree is never re-flattened per step.
+fn slides_clear(p: Body, other: Body, dir: Vec3, reach: f64, min_step: f64) -> bool {
+    slides_clear_from(p, Vec3::ZERO, other, dir, reach, min_step)
+}
+
+/// [`slides_clear`] for the part already moved by `start` (a two-leg path's first leg), without building the moved
+/// part again: the offset goes into whichever mesh is the one that moves.
+fn slides_clear_from(p: Body, start: Vec3, other: Body, dir: Vec3, reach: f64, min_step: f64) -> bool {
     // The part's swept box must reach the other's box at all.
-    let (a, b) = (p.aabb(), other.aabb());
-    let (mut lo, mut hi) = (a.min, a.max);
+    let (a, b) = (p.bb, other.bb);
+    let (mut lo, mut hi) = (a.min + start, a.max + start);
     let end = dir * reach;
     for c in [lo + end, hi + end] {
         lo = Vec3::new(lo.x.min(c.x), lo.y.min(c.y), lo.z.min(c.z));
@@ -200,10 +242,16 @@ fn slides_clear(p: &PolyMesh, other: &PolyMesh, other_prep: &PreparedMesh, dir: 
     if hi.x < b.min.x || b.max.x < lo.x || hi.y < b.min.y || b.max.y < lo.y || hi.z < b.min.z || b.max.z < lo.z {
         return true;
     }
-    let mut moving = p.clone();
+    // `small` is moved against `still`: the part along `dir`, or the other one along `-dir` when the part is the bigger.
+    let part_moves = p.mesh.faces.len() <= other.mesh.faces.len();
+    let (small, still, sign) = if part_moves { (p, other, 1.0) } else { (other, p, -1.0) };
+    let dir = dir * sign;
+    let mut origin = small.mesh.clone();
+    origin.translate(start * sign);
+    let mut moving = origin.clone();
     let mut t = 0.0;
     for _ in 0..MAX_STEPS {
-        let r = clearance_prepared(&moving, None, other, Some(other_prep));
+        let r = clearance_prepared_surfaces(&moving, None, still.mesh, Some(still.prep));
         if r.intersecting && t > 0.0 {
             return false;
         }
@@ -213,9 +261,9 @@ fn slides_clear(p: &PolyMesh, other: &PolyMesh, other_prep: &PreparedMesh, dir: 
         t += step;
         if t >= reach {
             // Last look at the end of the slide.
-            let mut end_pose = p.clone();
+            let mut end_pose = origin;
             end_pose.translate(dir * reach);
-            return !clearance_prepared(&end_pose, None, other, Some(other_prep)).intersecting;
+            return !clearance_prepared_surfaces(&end_pose, None, still.mesh, Some(still.prep)).intersecting;
         }
         moving.translate(dir * step);
     }
@@ -231,27 +279,32 @@ const DOGLEG_SAMPLES: usize = 24;
 /// Most clearance tests one part's two-leg search may run before giving up.
 const DOGLEG_BUDGET: usize = 3000;
 
+/// Most clearance tests all two-leg searches of one plan may run between them: with hundreds of parts stuck, trying
+/// every one of them would take minutes, so the search gives up (and the parts are reported stuck) past this.
+const DOGLEG_TOTAL_BUDGET: usize = 20_000;
+
 /// A way out for a part with no straight one: slide along `d1` for `len`, then free along `d2`, against `others`.
-fn dogleg_path(p: &PolyMesh, others: &[(&PolyMesh, &PreparedMesh)], dirs: &[Vec3], reach: f64, min_step: f64) -> Option<(Vec3, f64, Vec3)> {
+fn dogleg_path(p: Body, others: &[Body], dirs: &[Vec3], reach: f64, min_step: f64, total: &std::cell::Cell<usize>) -> Option<(Vec3, f64, Vec3)> {
     // Each clearance test is a slide against every other part; a fixed budget keeps a large stuck scene from running
     // for minutes (and keeps the answer the same every run).
     let tests = std::cell::Cell::new(0usize);
-    let clear = |m: &PolyMesh, d: Vec3, r: f64| {
+    let clear = |start: Vec3, d: Vec3, r: f64| {
         tests.set(tests.get() + 1);
-        tests.get() <= DOGLEG_BUDGET && others.iter().all(|(q, prep)| slides_clear(m, q, prep, d, r, min_step))
+        total.set(total.get().saturating_sub(1));
+        tests.get() <= DOGLEG_BUDGET && total.get() > 0 && others.iter().all(|q| slides_clear_from(p, start, *q, d, r, min_step))
     };
     for &d1 in dirs {
         // How far it goes along d1 before something stops it.
-        if !clear(p, d1, min_step) {
+        if !clear(Vec3::ZERO, d1, min_step) {
             continue;
         }
         let (mut lo, mut hi) = (min_step, reach);
-        if clear(p, d1, hi) {
+        if clear(Vec3::ZERO, d1, hi) {
             lo = hi;
         } else {
             for _ in 0..14 {
                 let mid = 0.5 * (lo + hi);
-                if clear(p, d1, mid) {
+                if clear(Vec3::ZERO, d1, mid) {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -261,13 +314,12 @@ fn dogleg_path(p: &PolyMesh, others: &[(&PolyMesh, &PreparedMesh)], dirs: &[Vec3
         let max_len = lo;
         for k in 1..=DOGLEG_SAMPLES {
             let len = max_len * k as f64 / DOGLEG_SAMPLES as f64;
-            let mut moved = p.clone();
-            moved.translate(d1 * len);
+            let at = d1 * len;
             for &d2 in dirs {
                 if d2.dot(d1).abs() > 0.999 {
                     continue;
                 }
-                if clear(&moved, d2, reach) {
+                if clear(at, d2, reach) {
                     return Some((d1, len, d2));
                 }
             }
@@ -279,6 +331,9 @@ fn dogleg_path(p: &PolyMesh, others: &[(&PolyMesh, &PreparedMesh)], dirs: &[Vec3
 impl crate::LoadedInput {
     /// Finds an assembly order for the scene (mm input) and checks fastener access.
     pub fn assembly_plan(&self, spec: &AssemblySpec) -> Result<AssemblyReport, String> {
+        if !spec.groups.is_empty() {
+            return self.assembly_plan_grouped(spec);
+        }
         let names = crate::harness::part_names(self);
         if names.len() < 2 {
             return Err("assembly: needs a scene of at least two parts".into());
@@ -300,6 +355,7 @@ impl crate::LoadedInput {
         let is_fused = |a: &str, b: &str| spec.fused.iter().any(|p| (p[0] == a && p[1] == b) || (p[0] == b && p[1] == a));
         let meshes: Vec<PolyMesh> = names.iter().map(|n| self.pick_part(Some(n))).collect::<Result<_, _>>()?;
         let preps: Vec<PreparedMesh> = meshes.iter().map(PreparedMesh::new).collect();
+        let bodies: Vec<Body> = meshes.iter().zip(&preps).map(|(m, pr)| Body { mesh: m, prep: pr, bb: m.aabb() }).collect();
         let idx: BTreeMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
         let mut warnings = Vec::new();
 
@@ -341,20 +397,52 @@ impl crate::LoadedInput {
         let dir_label = |d: Vec3| dir_name(d).map_or_else(|| format!("({:.2}, {:.2}, {:.2})", d.x, d.y, d.z), str::to_string);
 
         // Which parts block each part's slide, for every direction, with all parts in place.
-        let mut blockers: Vec<Vec<(Vec3, BTreeSet<usize>)>> = Vec::new();
-        for (pi, p) in meshes.iter().enumerate() {
-            let mut per_dir = Vec::new();
-            for d in dirs_of(pi)? {
-                let mut set = BTreeSet::new();
-                for (qi, q) in meshes.iter().enumerate() {
-                    if qi != pi && !is_fused(&names[pi], &names[qi]) && !slides_clear(p, q, &preps[qi], d, reach, min_step) {
-                        set.insert(qi);
+        // Each part's slides are independent of the others', so they run on all the cores.
+        let all_dirs: Vec<Vec<Vec3>> = (0..meshes.len()).map(dirs_of).collect::<Result<_, _>>()?;
+        let one_part = |pi: usize| -> Blocked {
+            all_dirs[pi]
+                .iter()
+                .map(|&d| {
+                    let set: BTreeSet<usize> = (0..bodies.len()).filter(|&qi| qi != pi && !is_fused(&names[pi], &names[qi]) && !slides_clear(bodies[pi], bodies[qi], d, reach, min_step)).collect();
+                    (d, set)
+                })
+                .collect()
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(meshes.len().max(1));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut slots: Vec<Option<Blocked>> = vec![None; meshes.len()];
+        let mut worker_panicked = false;
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let pi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if pi >= bodies.len() {
+                                break;
+                            }
+                            done.push((pi, one_part(pi)));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for h in handles {
+                match h.join() {
+                    Ok(done) => {
+                        for (pi, r) in done {
+                            slots[pi] = Some(r);
+                        }
                     }
+                    Err(_) => worker_panicked = true,
                 }
-                per_dir.push((d, set));
             }
-            blockers.push(per_dir);
+        });
+        if worker_panicked || slots.iter().any(Option::is_none) {
+            return Err("assembly: a worker thread failed while checking slides".into());
         }
+        let blockers: Vec<Blocked> = slots.into_iter().flatten().collect();
         let parts: Vec<PartAccess> = blockers
             .iter()
             .enumerate()
@@ -376,6 +464,7 @@ impl crate::LoadedInput {
         // Take parts out one at a time from a free direction; reversed, that is the assembly order.
         let mut remaining: BTreeSet<usize> = (0..names.len()).collect();
         let mut dogleg_parts: Vec<String> = Vec::new();
+        let dogleg_left = std::cell::Cell::new(DOGLEG_TOTAL_BUDGET);
         // (part, the direction it finally leaves in, and for a two-leg path the first leg out and how far).
         let mut removed: Vec<Removal> = Vec::new();
         while !remaining.is_empty() {
@@ -400,9 +489,9 @@ impl crate::LoadedInput {
                     cands.sort_by(|&a, &b| depth[b].cmp(&depth[a]).then(names[a].cmp(&names[b])));
                     let mut found = None;
                     for pi in cands {
-                        let others: Vec<(&PolyMesh, &PreparedMesh)> = remaining.iter().filter(|&&q| q != pi && !is_fused(&names[pi], &names[q])).map(|&q| (&meshes[q], &preps[q])).collect();
+                        let others: Vec<Body> = remaining.iter().filter(|&&q| q != pi && !is_fused(&names[pi], &names[q])).map(|&q| bodies[q]).collect();
                         let dirs = dirs_of(pi)?;
-                        if let Some((d1, len, d2)) = dogleg_path(&meshes[pi], &others, &dirs, reach, min_step) {
+                        if let Some((d1, len, d2)) = dogleg_path(bodies[pi], &others, &dirs, reach, min_step, &dogleg_left) {
                             found = Some((pi, d1, len, d2));
                             break;
                         }
@@ -430,7 +519,7 @@ impl crate::LoadedInput {
                     let s = d1 * -1.0;
                     AssemblyLeg { move_in: [s.x, s.y, s.z], direction: dir_label(s), distance_mm: len }
                 });
-                AssemblyStep { step: k + 1, part: names[*pi].clone(), move_in: [m.x, m.y, m.z], direction: dir_label(m), then }
+                AssemblyStep { step: k + 1, part: names[*pi].clone(), move_in: [m.x, m.y, m.z], direction: dir_label(m), then, members: None }
             })
             .collect();
         for pair in &spec.fused {
@@ -488,6 +577,115 @@ impl crate::LoadedInput {
         for f in fasteners.iter().filter(|f| !f.accessible) {
             warnings.push(format!("fastener '{}' has no tool access: the driver path is blocked by {}", f.name, f.blocked_by.join(", ")));
         }
-        Ok(AssemblyReport { ok: stuck.is_empty(), order, parts, stuck, fasteners, fused: spec.fused.clone(), warnings })
+        Ok(AssemblyReport { ok: stuck.is_empty(), order, parts, stuck, fasteners, fused: spec.fused.clone(), groups: Vec::new(), warnings })
+    }
+}
+
+impl crate::LoadedInput {
+    /// A scene of the named parts only, each as a mesh in world position (what the planner reads).
+    fn sub_input(&self, parts: Vec<(String, PolyMesh)>) -> Result<crate::LoadedInput, String> {
+        let mut scene = sculta_core::scene::Scene::new();
+        // The parts are only measured here: a unit made of several touching parts is not one clean solid.
+        scene.strict_manifold = false;
+        for (n, m) in parts {
+            scene.set_part(n, m).map_err(|e| format!("assembly: {e}"))?;
+        }
+        Ok(crate::LoadedInput { source_label: self.source_label.clone(), is_sculta_source: false, mesh_unit: self.mesh_unit, geometry: crate::LoadedGeometry::Scene(scene) })
+    }
+
+    /// Plans a scene of many parts as sub-assemblies: each group on its own, then the groups and loose parts as units.
+    fn assembly_plan_grouped(&self, spec: &AssemblySpec) -> Result<AssemblyReport, String> {
+        let names = crate::harness::part_names(self);
+        let name_set: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut members: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (g, list) in &spec.groups {
+            if g.is_empty() || name_set.contains(g.as_str()) {
+                return Err(format!("assembly: group name '{g}' is empty or is also a part name"));
+            }
+            let mine = members.entry(g.as_str()).or_default();
+            for pat in list {
+                let hits: Vec<&String> = match pat.strip_suffix('*') {
+                    Some(prefix) => names.iter().filter(|n| n.starts_with(prefix)).collect(),
+                    None => names.iter().filter(|n| *n == pat).collect(),
+                };
+                if hits.is_empty() {
+                    return Err(format!("assembly: group '{g}' names '{pat}', which matches no part"));
+                }
+                for h in hits {
+                    if let Some(other) = owner.insert(h.as_str(), g.as_str()) {
+                        if other != g.as_str() {
+                            return Err(format!("assembly: part '{h}' is in two groups ('{other}' and '{g}')"));
+                        }
+                    }
+                    if !mine.contains(h) {
+                        mine.push(h.clone());
+                    }
+                }
+            }
+        }
+        let mesh_of = |n: &str| self.pick_part(Some(n));
+        let sub_spec = |inside: &BTreeSet<&str>| AssemblySpec {
+            directions: spec.directions.clone(),
+            part_directions: spec.part_directions.iter().filter(|(k, _)| inside.contains(k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
+            fasteners: spec.fasteners.iter().filter(|f| inside.contains(f.part.as_str())).cloned().collect(),
+            fused: spec.fused.iter().filter(|p| inside.contains(p[0].as_str()) && inside.contains(p[1].as_str())).cloned().collect(),
+            joints: None,
+            dogleg: spec.dogleg,
+            groups: BTreeMap::new(),
+            min_step_mm: spec.min_step_mm,
+        };
+        let mut warnings = Vec::new();
+        if spec.joints.is_some() {
+            warnings.push("the joint tree is not used to order a grouped plan".to_string());
+        }
+        // Each group on its own.
+        let mut group_plans = Vec::new();
+        let mut units: Vec<(String, PolyMesh, Option<usize>)> = Vec::new();
+        for (g, list) in &members {
+            let inside: BTreeSet<&str> = list.iter().map(String::as_str).collect();
+            let meshes = list.iter().map(|n| Ok((n.clone(), mesh_of(n)?))).collect::<Result<Vec<_>, String>>()?;
+            let mut unit = PolyMesh::new();
+            for (_, m) in &meshes {
+                unit.append_mesh(m);
+            }
+            units.push((g.to_string(), unit, Some(list.len())));
+            if list.len() < 2 {
+                group_plans.push(GroupPlan { name: g.to_string(), parts: list.len(), ok: true, order: Vec::new(), stuck: Vec::new(), warnings: Vec::new() });
+                continue;
+            }
+            let rep = self.sub_input(meshes)?.assembly_plan(&sub_spec(&inside)).map_err(|e| format!("group '{g}': {e}"))?;
+            group_plans.push(GroupPlan { name: g.to_string(), parts: list.len(), ok: rep.ok && rep.fasteners.iter().all(|f| f.accessible), order: rep.order, stuck: rep.stuck, warnings: rep.warnings });
+        }
+        // Then the groups and the loose parts, each group one rigid body.
+        let loose: Vec<&String> = names.iter().filter(|n| !owner.contains_key(n.as_str())).collect();
+        for n in &loose {
+            units.push(((*n).clone(), mesh_of(n)?, None));
+        }
+        if units.len() < 2 {
+            return Err("assembly: after grouping there is only one unit; nothing to order between".into());
+        }
+        let top_names: BTreeSet<&str> = loose.iter().map(|n| n.as_str()).collect();
+        let mut top = sub_spec(&top_names);
+        // A fastener on a grouped part is checked inside its group (the rest of the scene is not there), so a unit that
+        // goes in later can still block it: say so.
+        let grouped_fasteners = spec.fasteners.iter().filter(|f| owner.contains_key(f.part.as_str())).count();
+        if grouped_fasteners > 0 {
+            warnings.push(format!("{grouped_fasteners} fastener(s) on grouped parts are checked inside their group only"));
+        }
+        top.fused = Vec::new();
+        let sizes: BTreeMap<String, usize> = units.iter().filter_map(|(n, _, m)| m.map(|m| (n.clone(), m))).collect();
+        let mut rep = self.sub_input(units.into_iter().map(|(n, m, _)| (n, m)).collect())?.assembly_plan(&top)?;
+        for st in &mut rep.order {
+            st.members = sizes.get(&st.part).copied();
+        }
+        let ok = rep.ok && group_plans.iter().all(|g| g.ok);
+        warnings.extend(rep.warnings);
+        for g in &group_plans {
+            if !g.ok {
+                warnings.push(format!("group '{}' cannot be fully assembled by slides: see groups", g.name));
+            }
+        }
+        Ok(AssemblyReport { ok, order: rep.order, parts: rep.parts, stuck: rep.stuck, fasteners: rep.fasteners, fused: spec.fused.clone(), groups: group_plans, warnings })
     }
 }

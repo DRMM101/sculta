@@ -436,3 +436,85 @@ fn test_plan_leaves_unprinted_parts_out_and_still_requires_a_material_for_the_re
     let ghost = d.write("ghost.json", r#"{"materials":[{"name":"PLA","parts":["bone"]}],"unprinted":["ghost"]}"#);
     assert_ne!(run(&["plan", &scene, "--spec", &ghost, "--unit", "mm"]).0, 0);
 }
+
+#[test]
+fn test_assembly_plans_sub_assemblies_for_many_parts() {
+    let d = Dir::new();
+    // Two layers of 3 x 3 posts on a base plate; each layer is a sub-assembly.
+    let mut script = String::from("plate = box(40, 40, 2, at=(0, 0, -1))\n");
+    for layer in 0..2 {
+        for i in 0..3 {
+            for j in 0..3 {
+                script += &format!("l{layer}_{i}{j} = box(8, 8, 4, at=({}, {}, {}))\n", (i as f64 - 1.0) * 10.0, (j as f64 - 1.0) * 10.0, 2.0 + layer as f64 * 4.5);
+            }
+        }
+    }
+    let scene = d.write("posts.sculta", &script);
+    let spec = d.write("groups.json", &json!({"groups": {"low": ["l0_*"], "high": ["l1_*"]}}).to_string());
+    let v = ok(&["assembly", &scene, "--spec", &spec, "--unit", "mm"]);
+    assert_eq!(v["ok"], true, "{v}");
+    // The top order has three units: the plate and the two groups, with the plate first (it is below the others).
+    let order = v["order"].as_array().unwrap();
+    assert_eq!(order.len(), 3, "{v}");
+    assert_eq!(order[0]["part"], "plate", "{v}");
+    let members: Vec<(String, u64)> = order.iter().filter_map(|s| Some((s["part"].as_str()?.to_string(), s["members"].as_u64()?))).collect();
+    assert_eq!(members.len(), 2, "{v}");
+    assert!(members.iter().all(|(_, n)| *n == 9), "{members:?}");
+    // Each group has its own nine-step order.
+    let groups = v["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert!(groups.iter().all(|g| g["order"].as_array().unwrap().len() == 9 && g["ok"] == true), "{v}");
+    // Bad groups: unknown part, a part in two groups, a group named like a part.
+    for bad in [json!({"groups": {"g": ["nope"]}}), json!({"groups": {"a": ["l0_*"], "b": ["l0_00"]}}), json!({"groups": {"plate": ["l0_00"]}})] {
+        let b = d.write("bad.json", &bad.to_string());
+        assert_ne!(run(&["assembly", &scene, "--spec", &b, "--unit", "mm"]).0, 0, "{bad}");
+    }
+}
+
+#[test]
+fn test_assembly_of_a_thousand_parts_and_of_a_sealed_case_stays_fast() {
+    let d = Dir::new();
+    // 10 x 10 x 10 boxes with 0.2 mm gaps: every part gets a place in the order.
+    let mut cube = String::new();
+    for i in 0..1000 {
+        cube += &format!("p{i} = box(4.8, 4.8, 4.8, at=({}, {}, {}))\n", (i % 10) as f64 * 5.0, ((i / 10) % 10) as f64 * 5.0, (i / 100) as f64 * 5.0 + 2.4);
+    }
+    let scene = d.write("cube.sculta", &cube);
+    let start = std::time::Instant::now();
+    let v = ok(&["assembly", &scene, "--unit", "mm"]);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["order"].as_array().unwrap().len(), 1000);
+    let took = start.elapsed().as_secs_f64();
+    assert!(took < 20.0, "1000 parts took {took:.1} s");
+    // A sealed case holding 150 parts cannot be taken apart: it is reported stuck, in good time, with the case's
+    // many-triangle mesh slid past each part.
+    let mut sealed = String::from("case = box(50, 50, 50, at=(0, 0, 0), z0=-25) | hollow(3)\n");
+    for i in 0..150 {
+        sealed += &format!("c{i} = box(4.8, 4.8, 4.8, at=({}, {}, {}))\n", ((i % 5) as f64 - 2.0) * 7.0, (((i / 5) % 5) as f64 - 2.0) * 7.0, ((i / 25) as f64 - 2.5) * 7.0);
+    }
+    let scene = d.write("sealed.sculta", &sealed);
+    let start = std::time::Instant::now();
+    let (code, out, _) = run(&["assembly", &scene, "--unit", "mm"]);
+    assert_eq!(code, 3);
+    assert_eq!(out["ok"], false);
+    assert_eq!(out["stuck"].as_array().unwrap().len(), 151, "{}", out["stuck"].as_array().unwrap().len());
+    let took = start.elapsed().as_secs_f64();
+    assert!(took < 30.0, "the sealed case took {took:.1} s");
+}
+
+#[test]
+fn test_check_judges_a_named_part_by_its_own_material() {
+    let d = Dir::new();
+    // A 0.9 mm wall: fine in PLA, thin for TPU (1.2 mm recommended).
+    let scene = d.write("walls.sculta", "thin = box(30, 0.9, 10, at=(0, 0, 5))\nsolid = box(30, 10, 10, at=(0, 20, 5))\n");
+    let status = |extra: &[&str]| {
+        let mut args = vec!["check", scene.as_str(), "--unit", "mm", "--material", "PLA", "--json"];
+        args.extend_from_slice(extra);
+        let (_, v, _) = run(&args);
+        v["checks"]["wall_thickness"].as_str().unwrap_or("").to_string()
+    };
+    assert_eq!(status(&["--per-part"]), "pass");
+    assert_eq!(status(&["--part-material", "thin=TPU"]), "warn", "the thin part is held to TPU's wall");
+    assert_eq!(status(&["--part-material", "solid=TPU"]), "pass", "the other part is not the thin one");
+    assert_ne!(run(&["check", &scene, "--unit", "mm", "--part-material", "thin=NOPE"]).0, 0, "an unknown material is refused");
+}
