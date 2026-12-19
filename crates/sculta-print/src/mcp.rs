@@ -42,6 +42,7 @@ fn property_help(name: &str) -> Option<&'static str> {
 /// Help for one tool's own arguments, where the tool's description does not already sit on the property.
 fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
     Some(match (tool, prop) {
+        ("print_route", "routes") => "Channels to cut: [{name, points: [[x, y, z], ...] world mm, radius mm, min_bend_radius mm}]; the path passes through every point.",
         ("print_plan", "materials") => "[{name, parts: [part names], soft?: bool (checked for tear), tear_min_wall_mm?, max_flow_mm3_s?, speed_mm_s?}]: one entry per material; every part of the scene is listed under exactly one.",
         ("print_plan", "layer_height") => "Layer height in mm; the printer's default when left out.",
         ("print_plan", "layer_zones") => "[{z_from, z_to, layer_height}]: bands of model z (mm) printed at their own layer height; they may not overlap.",
@@ -76,7 +77,149 @@ fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
         ("print_skin", "min_ratio") => "Shortest an edge may get before the skin bunches, as a ratio of rest length (default 0.7).",
         ("print_skin", "suggest_cell") => "A gyroid cell size in mm: adds suggested_blends, one weave patch per anchor zone that is big enough.",
         ("print_robot", "density_g_cm3") => "Density in g/cm^3 for parts not in part_density (default the material's).",
+        ("print_layers", "axis") => "Axis the layers grade along: 0 x, 1 y, 2 z (default 2).",
+        ("print_layers", "core") => "Name of what is left inside the layers (default core).",
+        ("print_layers", "core_color") => "Display colour [r, g, b], 0-255, of the core.",
+        ("print_layers", "voxel") => "Voxel size, mm; 0 picks one.",
+        ("print_interface", "bonds") => "Say the material pair bonds on its own (unknown pairs are taken not to).",
+        ("print_interface", "min_feature") => "Smallest lock feature to accept, mm (default 0.4); smaller is warned.",
+        ("print_interface", "touch_tol") => "How far apart the two solids may be and still count as touching, mm.",
+        ("print_harness", "clearance") => "Running room added around the bundle when a channel is sized for you, mm (default 0.3).",
+        ("print_harness", "max_fill") => "Most of a channel's cross-section the wires may fill, 0 to 1 (default 0.4).",
+        ("print_harness", "parts") => "Part names to cut the channels from (default all of a scene's parts).",
+        ("print_harness", "sweep_steps") => "Samples across a joint's range for slack (default 20).",
+        ("print_harness", "widen_for_motion") => "Widen channels that cross a joint so the wire's path through the whole range fits, not only at rest.",
+        ("print_harness", "widen_steps") => "Poses across the range used to widen (default 6).",
+        ("print_skin", "blend_power") => "How sharply a skin sample prefers its nearest part: weight is 1 / (distance + floor)^power.",
+        ("print_skin", "blend_floor_mm") => "The floor in that weight, mm.",
+        ("print_skin", "max_samples") => "Refuse a skin that needs more surface samples than this (raise sample_mm instead).",
+        ("print_export", "orient") => "Turn the part to its best print orientation first (as print_prep).",
+        ("print_profiles", "tech") => "Only this technology: fdm, sla, msla or sls (all when left out).",
         ("print_sweep", "steps") => "Steps across each joint's range.",
+        _ => return None,
+    })
+}
+
+fn num_array(n: usize, help: &str) -> Value {
+    json!({ "type": "array", "items": { "type": "number" }, "minItems": n, "maxItems": n, "description": help })
+}
+
+/// Full schemas for the structured arguments that the raw list leaves as a bare `object` or `array`.
+fn typed_property(tool: &str, prop: &str) -> Option<Value> {
+    let p3 = |h: &str| num_array(3, h);
+    let site = json!({
+        "type": "object",
+        "description": "A place on the rigid part's surface: point [x, y, z] mm and the normal pointing out of the rigid part, into the soft one.",
+        "properties": { "point": p3("Point on the surface, mm."), "normal": p3("Surface normal, pointing into the soft part.") },
+        "required": ["point", "normal"]
+    });
+    Some(match (tool, prop) {
+        ("print_route", "routes") => json!({
+            "type": "array", "description": "Channels to cut: each a smooth path through its waypoints.",
+            "items": { "type": "object", "properties": {
+                "name": { "type": "string" },
+                "points": { "type": "array", "items": num_array(3, "Waypoint, world mm."), "minItems": 2, "description": "Waypoints, world mm; the path passes through every one." },
+                "radius": { "type": "number", "description": "Channel radius, mm (cable plus running clearance)." },
+                "min_bend_radius": { "type": "number", "description": "Tightest allowed bend of the centreline, mm; at least the channel radius." }
+            }, "required": ["name", "points", "radius", "min_bend_radius"] }
+        }),
+        ("print_harness", "wires") => json!({
+            "type": "array", "description": "Wire types the segments carry.",
+            "items": { "type": "object", "properties": {
+                "name": { "type": "string" },
+                "diameter": { "type": "number", "description": "Outer diameter, mm." },
+                "min_bend_radius": { "type": "number", "description": "Tightest bend the wire tolerates, mm, to its centre." }
+            }, "required": ["name", "diameter", "min_bend_radius"] }
+        }),
+        ("print_harness", "segments") => json!({
+            "type": "array", "description": "Runs of wire; each is cut as one channel (a branch starts on a parent run).",
+            "items": { "type": "object", "properties": {
+                "name": { "type": "string" },
+                "points": { "type": "array", "items": num_array(3, "Waypoint, world mm."), "description": "Waypoints, world mm. For a branch the first point is replaced by the junction on the parent." },
+                "wires": { "type": "array", "items": { "type": "object", "properties": { "wire": { "type": "string", "description": "A wire type's name." }, "count": { "type": "integer", "description": "How many (default 1)." } }, "required": ["wire"] } },
+                "radius": { "type": "number", "description": "Channel radius, mm; left out it is sized so the wires fill max_fill of the channel." },
+                "join": { "type": "object", "description": "Makes this a branch.", "properties": { "parent": { "type": "string", "description": "Name of the parent segment." }, "at": { "type": "number", "description": "0 to 1 along the parent." } }, "required": ["parent", "at"] },
+                "ends": { "type": "array", "items": { "type": "string" }, "description": "Names of keep-outs this segment may reach (the connector it ends at)." },
+                "joint": { "type": "string", "description": "A joint this segment crosses; give with moves_part and moving_from." },
+                "moves_part": { "type": "string", "description": "The part that moves with the joint." },
+                "moving_from": { "type": "integer", "description": "Index of the first waypoint that moves with moves_part." }
+            }, "required": ["name", "points", "wires"] }
+        }),
+        ("print_harness", "keep_outs") => json!({
+            "type": "array", "description": "Spheres the channels must stay out of (connectors, servos), except a segment's `ends`.",
+            "items": { "type": "object", "properties": { "name": { "type": "string" }, "centre": p3("Centre, world mm."), "radius": { "type": "number" } }, "required": ["name", "centre", "radius"] }
+        }),
+        ("print_harness", "clamps") => json!({
+            "type": "array", "description": "Strain-relief clamps: a short pinch of a straight run that grips the bundle.",
+            "items": { "type": "object", "properties": {
+                "segment": { "type": "string" },
+                "at": { "type": "number", "description": "0 to 1 along the segment." },
+                "length": { "type": "number", "description": "Length of the pinch, mm (default 4)." },
+                "grip": { "type": "number", "description": "How much the bundle is squeezed, as a fraction of its diameter." },
+                "taper": { "type": "number", "description": "Ramp at each end, mm (0, or at least 0.3); inside length." }
+            }, "required": ["segment", "at"] }
+        }),
+        ("print_layers", "layers") => json!({
+            "type": "array", "description": "Layers under the surface, outermost first; what is left inside becomes the core.",
+            "items": { "type": "object", "properties": {
+                "name": { "type": "string" },
+                "t_start": { "type": "number", "description": "Thickness at the low end of the part along axis, mm." },
+                "t_end": { "type": "number", "description": "Thickness at the high end (default t_start)." },
+                "color": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3, "description": "Display colour [r, g, b], 0-255." }
+            }, "required": ["name", "t_start"] }
+        }),
+        ("print_stiffness", "layers") => json!({
+            "type": "array", "description": "Layers bottom to top.",
+            "items": { "type": "object", "properties": { "name": { "type": "string" }, "thickness": { "type": "number", "description": "mm" }, "e_mpa": { "type": "number", "description": "Young's modulus, MPa." } }, "required": ["name", "thickness", "e_mpa"] }
+        }),
+        ("print_stiffness", "lattices") => json!({
+            "type": "array", "description": "Lattices whose stiffness is estimated along their grade.",
+            "items": { "type": "object", "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string", "enum": ["cubic", "gyroid"] },
+                "cell": { "type": "number", "description": "Cell size, mm." },
+                "strut": { "type": "number", "description": "Strut thickness at the low end, mm." },
+                "strut_end": { "type": "number", "description": "Strut thickness at the high end (default strut)." },
+                "e_solid_mpa": { "type": "number", "description": "Modulus of the solid material, MPa." }
+            }, "required": ["name", "kind", "cell", "strut", "e_solid_mpa"] }
+        }),
+        ("print_split", "plane") => json!({
+            "type": "object", "description": "The cutting plane; half a is on the side the normal points to.",
+            "properties": { "point": p3("A point on the plane, mm."), "normal": p3("Plane normal.") }, "required": ["point", "normal"]
+        }),
+        ("print_split", "keys") => json!({
+            "type": "array", "description": "Features on the cut face.",
+            "items": { "type": "object", "properties": {
+                "kind": { "type": "string", "enum": ["pin", "bolt"], "description": "pin: a round pin on half a with a socket in half b; bolt: a round hole through both halves." },
+                "at": p3("Position, projected onto the plane, mm."),
+                "radius": { "type": "number" },
+                "depth": { "type": "number", "description": "How far the feature reaches into each half, mm." }
+            }, "required": ["kind", "at", "radius", "depth"] }
+        }),
+        ("print_interface", "anchors") => json!({
+            "type": "array", "description": "Single locks. kind post: {at, shaft_radius, head_radius, length, head_length}; kind rail: {at, along [x,y,z], neck, head, depth, length}.",
+            "items": { "type": "object", "properties": { "kind": { "type": "string", "enum": ["post", "rail"] }, "at": site }, "required": ["kind", "at"] }
+        }),
+        ("print_interface", "blends") => json!({
+            "type": "array", "description": "Woven patches. Each: {at, shape: rect|round, size [across, along] (rect) or radius (round), cell, depth? | depth_ratio?, voxel?, infill? {cell, strut, origin?}, two_sided?, back_depth?, follow_surface?}.",
+            "items": { "type": "object", "properties": {
+                "at": site, "shape": { "type": "string", "enum": ["rect", "round"] },
+                "size": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                "radius": { "type": "number" }, "cell": { "type": "number", "description": "Gyroid cell size, mm." }
+            }, "required": ["at", "shape", "cell"] }
+        }),
+        ("print_interface", "patterns") => json!({
+            "type": "array", "description": "Many locks laid out for you: {pattern: posts_grid, at, nu, nv, pitch, shaft_radius, head_radius, length, head_length} or {pattern: rails_row, at, along, count, pitch, neck, head, depth, length}.",
+            "items": { "type": "object", "properties": { "pattern": { "type": "string", "enum": ["posts_grid", "rails_row"] }, "at": site }, "required": ["pattern", "at"] }
+        }),
+        ("print_features", "build") => json!({
+            "type": "object", "description": "How the part will be printed, for pockets that take a component: where up is, the layer height and whether the printer can pause.",
+            "properties": { "build_dir": p3("Build direction (up) in the part's frame; default [0, 0, 1]."), "layer_height": { "type": "number", "description": "mm" }, "pause": { "type": "boolean", "description": "Whether the printer can stop mid-print for a component to be dropped in (default true)." } }
+        }),
+        ("print_features", "ops") => json!({
+            "type": "array", "description": "Steps applied in order to the part. Each has `op` and that op's fields, listed in the tool description (unknown fields are refused).",
+            "items": { "type": "object", "properties": { "op": { "type": "string", "enum": ["graded_lattice", "shell", "wrap", "living_hinge", "hole", "pocket", "pin"] } }, "required": ["op"] }
+        }),
         _ => return None,
     })
 }
@@ -121,8 +264,12 @@ pub fn tools_list_polished() -> Value {
             for (k, v) in props.iter_mut() {
                 if k == "joints" && v.get("properties").is_none() && v["type"] == "object" {
                     *v = joint_tree_schema();
-                } else if v.get("description").is_none() {
-                    if let (Some(h), Some(o)) = (tool_property_help(&name, k).or_else(|| property_help(k)), v.as_object_mut()) {
+                } else if let Some(full) = typed_property(&name, k).filter(|_| v.get("properties").is_none() && v.get("items").is_none_or(|i| i.get("properties").is_none())) {
+                    *v = full;
+                }
+                if v.get("description").is_none() {
+                    let help = tool_property_help(&name, k).map(str::to_string).or_else(|| typed_property(&name, k).and_then(|t| t["description"].as_str().map(str::to_string))).or_else(|| property_help(k).map(str::to_string));
+                    if let (Some(h), Some(o)) = (help, v.as_object_mut()) {
                         o.insert("description".into(), json!(h));
                     }
                 }

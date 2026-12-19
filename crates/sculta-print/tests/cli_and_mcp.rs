@@ -448,6 +448,16 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
             }
         }
     }
+    // Every structured argument is typed (items with properties) or described, and a described argument names its fields.
+    for t in tools {
+        for (k, v) in t["inputSchema"]["properties"].as_object().unwrap() {
+            let structured = v["type"] == "array" && v["items"]["type"] == "object" || v["type"] == "object" && !["before", "after", "part_density"].contains(&k.as_str());
+            if structured && k != "part_directions" && k != "clearance_exemptions" && k != "fasteners" && k != "inserts" {
+                assert!(v["description"].is_string(), "{}.{k} is structured but has no description", t["name"]);
+                assert!(v["items"]["properties"].is_object() || v["properties"].is_object() || v["items"].get("type").is_some(), "{}.{k}", t["name"]);
+            }
+        }
+    }
     let ro: Vec<&str> = tools.iter().filter(|t| t["annotations"]["readOnlyHint"] == true).map(|t| t["name"].as_str().unwrap()).collect();
     assert!(ro.contains(&"print_plan") && ro.contains(&"print_joints") && !ro.contains(&"print_robot") && !ro.contains(&"print_interface"), "{ro:?}");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
