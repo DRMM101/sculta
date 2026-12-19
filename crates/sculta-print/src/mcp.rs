@@ -19,11 +19,126 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+
+const SERVER_INSTRUCTIONS: &str = "sculta-print checks, plans and prepares multi-part, multi-material 3D prints (rigid and soft parts, woven interfaces, wiring, joints). Every tool takes `input`: a path to a .sculta script or a .stl/.obj/.glb file, or inline Sculta-Pipe script text. In a scene each named part is one part, and parts are referred to by those names everywhere (rigid, soft, parent, child, parts, under, moves_part). Paths, input and output, must be inside the server's roots. Units: model units are guessed (`unit` auto, m or mm) and `scale` multiplies on top; every length argument and result is in mm.\n\nResults are JSON text. A call that cannot run (bad argument, unknown part, path outside the roots, unreadable input) returns isError with text starting `ERR:`; a call that runs always returns a report: print_check says `printable`, print_assembly, print_joints, print_skin and print_diff say `ok`, and the others return measurements plus `warnings` that you should read. Tools marked read-only write nothing; the others write only the files named by out, out_dir or heatmap_out (an existing file there is overwritten), and report what they wrote.\n\nA joint tree is {\"joints\":[{name, type: revolute|continuous|prismatic|fixed, parent, child, origin [x,y,z] in world mm at the rest pose, axis [x,y,z] (default [0,0,1]), lower, upper (degrees for revolute, mm for prismatic; required for those two)}]}. The same object is the `joints` argument of print_sweep, print_robot, print_joints, print_skin, print_assembly and print_harness.\n\nA typical order for a hybrid rigid/soft robot: print_profiles (printer and material ids) -> print_check (printability, clearances) -> print_joints (are the joints where the parts meet, and what load do they hold) -> print_sweep (collisions through the joint range) -> print_interface (weave soft into rigid; its rigid.stl and soft.stl replace the two parts) -> print_harness or print_route (wires and tendons; print_harness cuts channels) -> print_skin (stretch over motion) -> print_plan (material swaps, layers, pauses, time) -> print_assembly (order and screw access) -> print_mass and print_robot (URDF or MJCF). After an edit, print_diff compares a saved report with the new one.";
+
+fn property_help(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "input" => "Path to a .sculta script or a .stl/.obj/.glb file, or inline Sculta-Pipe script text. A scene's named parts are the parts the other arguments refer to. Paths must be inside the server's roots.",
+        "printer" => "Printer profile id (see print_profiles); default bambu_p1s.",
+        "material" => "Material id (see print_profiles); default is the printer's usual material.",
+        "unit" => "Units of the model: auto (guessed from its size, default), m or mm.",
+        "scale" => "Extra multiplier on top of the unit, for example 25.4 for a model in inches; above zero.",
+        "heatmap_out" => "Optional path for a per-face severity heat map PNG (written, overwriting any file there; inside the server's roots).",
+        "part_density" => "Map of part name to density in g/cm^3, overriding the default density for that part.",
+        "density_g_cm3" => "Density in g/cm^3 for parts not in part_density; default is the material's.",
+        "inserts" => "Components seated in parts (see print_features pockets): [{part, component, centre [x,y,z] mm, axis? [x,y,z]}]; their mass joins that part.",
+        "out" => "Output file path (inside the server's roots; overwritten if it exists).",
+        "out_dir" => "Directory to write into (created if needed; inside the server's roots; files of the same name are overwritten).",
+        _ => return None,
+    })
+}
+
+/// Help for one tool's own arguments, where the tool's description does not already sit on the property.
+fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
+    Some(match (tool, prop) {
+        ("print_plan", "materials") => "[{name, parts: [part names], soft?: bool (checked for tear), tear_min_wall_mm?, max_flow_mm3_s?, speed_mm_s?}]: one entry per material; every part of the scene is listed under exactly one.",
+        ("print_plan", "layer_height") => "Layer height in mm; the printer's default when left out.",
+        ("print_plan", "layer_zones") => "[{z_from, z_to, layer_height}]: bands of model z (mm) printed at their own layer height; they may not overlap.",
+        ("print_plan", "slice") => "Decide each layer's materials from a slice through its middle (default true); false counts a part in any layer a face of it touches.",
+        ("print_plan", "pauses") => "[{after_layer | at_z_mm, note}]: where the print stops for a component to be dropped in. Give one of the two per pause; at_z_mm (a pocket's insertion.pause_z_mm) is turned into a layer by this plan's own heights.",
+        ("print_plan", "what_if_layer_heights") => "Up to 6 base layer heights (mm) to plan again at, with the same zones, for comparison.",
+        ("print_plan", "walls") => "Perimeter loops, for the print-time estimate (default 2).",
+        ("print_plan", "infill_fraction") => "Share of the solid interior that is filled, 0 to 1, for the print-time estimate (default 0.2).",
+        ("print_plan", "speed_mm_s") => "Print speed in mm/s for the time estimate (default 60); a material's own speed_mm_s overrides it.",
+        ("print_plan", "layer_overhead_s") => "Seconds added per layer in the time estimate (default 4).",
+        ("print_plan", "purge_mm3_per_swap") => "Purge volume per material swap in mm^3, overriding the printer's.",
+        ("print_plan", "swap_time_s") => "Seconds per material swap, overriding the printer's.",
+        ("print_plan", "thickness_voxel") => "Voxel size in mm for the thin-wall check; 0 picks one.",
+        ("print_assembly", "directions") => "Extra directions [x, y, z] to try for every part, besides the six axes.",
+        ("print_assembly", "part_directions") => "Map of part name to extra directions [[x, y, z], ...] for that part only (its pocket's insertion direction).",
+        ("print_assembly", "fasteners") => "[{name, part (driven once this part is in), head [x, y, z] mm, axis [x, y, z] pointing out toward the driver, tool_radius, tool_length, screw_part?}].",
+        ("print_assembly", "fused") => "[[part a, part b], ...]: pairs printed as one unit (a woven interface); they do not block each other.",
+        ("print_assembly", "dogleg") => "Try a two-leg path for a part with no straight way out (default true).",
+        ("print_assembly", "min_step_mm") => "Smallest step along a slide, mm; thinner walls can be skipped over. 0 picks one from the scene size.",
+        ("print_joints", "gravity") => "Direction gravity pulls, [x, y, z] (any length; default [0, 0, -1]).",
+        ("print_joints", "tolerance_mm") => "How far a joint origin may be from either part's surface before it is flagged, mm (default 2).",
+        ("print_diff", "before") => "The earlier report: the JSON object a print tool returned.",
+        ("print_diff", "after") => "The later report, from the same tool and arguments after the edit.",
+        ("print_diff", "rel_tol") => "A number counts as changed past this share of its before value (default 0.01).",
+        ("print_diff", "abs_tol") => "A number also counts as unchanged within this absolute amount (default 1e-9).",
+        ("print_skin", "skin") => "Name of the skin part; it must not be in the joint tree.",
+        ("print_skin", "under") => "Part names the skin rides on (default every part except the skin).",
+        ("print_skin", "joint") => "Sweep only this joint (default every moving joint, one at a time).",
+        ("print_skin", "steps") => "Steps across each joint's range (default 12).",
+        ("print_skin", "sample_mm") => "The skin surface is resampled until no edge is longer than this, mm.",
+        ("print_skin", "max_stretch") => "Longest an edge may get as a ratio of its rest length (default 1.5).",
+        ("print_skin", "min_ratio") => "Shortest an edge may get before the skin bunches, as a ratio of rest length (default 0.7).",
+        ("print_skin", "suggest_cell") => "A gyroid cell size in mm: adds suggested_blends, one weave patch per anchor zone that is big enough.",
+        ("print_robot", "density_g_cm3") => "Density in g/cm^3 for parts not in part_density (default the material's).",
+        ("print_sweep", "steps") => "Steps across each joint's range.",
+        _ => return None,
+    })
+}
+
+fn joint_tree_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "A joint tree: {joints: [...]}. See the server instructions. Part names must match the scene's part names exactly; origin and axis are world coordinates at the rest pose; lower/upper are degrees for revolute and mm for prismatic joints (required for those two, ignored for continuous and fixed).",
+        "properties": {
+            "joints": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Unique joint name." },
+                        "type": { "type": "string", "enum": ["revolute", "continuous", "prismatic", "fixed"] },
+                        "parent": { "type": "string", "description": "Part name of the link this joint hangs from." },
+                        "child": { "type": "string", "description": "Part name of the link that moves (each part is the child of at most one joint)." },
+                        "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Joint position [x, y, z], mm, world, at the rest pose." },
+                        "axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Rotation or slide axis, default [0, 0, 1]." },
+                        "lower": { "type": "number" },
+                        "upper": { "type": "number" }
+                    },
+                    "required": ["name", "type", "parent", "child", "origin"]
+                }
+            }
+        },
+        "required": ["joints"]
+    })
+}
+
+/// Tools that only read and report; the rest can write the files named by out, out_dir or heatmap_out.
+const READ_ONLY_TOOLS: &[&str] = &["print_mass", "print_sweep", "print_stiffness", "print_plan", "print_assembly", "print_joints", "print_diff", "print_skin", "print_thickness", "print_profiles"];
+
+/// The tool list an agent sees: [`tools_list_json`] with the joint tree typed once, shared argument help filled in
+/// where a tool gave none, and read-only hints. (The raw list stays the one arguments are checked against.)
+pub fn tools_list_polished() -> Value {
+    let mut tools = tools_list_json();
+    for t in tools.as_array_mut().into_iter().flatten() {
+        let name = t["name"].as_str().unwrap_or("").to_string();
+        if let Some(props) = t["inputSchema"]["properties"].as_object_mut() {
+            for (k, v) in props.iter_mut() {
+                if k == "joints" && v.get("properties").is_none() && v["type"] == "object" {
+                    *v = joint_tree_schema();
+                } else if v.get("description").is_none() {
+                    if let (Some(h), Some(o)) = (tool_property_help(&name, k).or_else(|| property_help(k)), v.as_object_mut()) {
+                        o.insert("description".into(), json!(h));
+                    }
+                }
+            }
+        }
+        let read_only = READ_ONLY_TOOLS.contains(&name.as_str());
+        t["annotations"] = json!({ "readOnlyHint": read_only, "idempotentHint": true, "openWorldHint": false });
+    }
+    tools
+}
+
 pub fn tools_list_json() -> Value {
     json!([
         {
             "name": "print_check",
-            "description": "Audit 3D printability (9 DFM checks) on .sculta/.stl/.obj/.glb or Sculta-Pipe script; optional heatmap PNG.",
+            "description": "Audit printability of a part or a multi-part scene for a printer and material. Runs these checks: watertight, wall_thickness, overhangs, bridges, floating_islands, bed_adhesion, clearance (gaps between parts, with near-miss patches), material_and_swaps, and fillets when min_fillet_mm is given; the build volume is checked against the printer. Returns printable (true when no check fails), the status of each check, issues (each names its check, severity and, for a scene, the part, with a location and measured value) and stats. Warnings do not make printable false. printer and material default to bambu_p1s and its usual material (see print_profiles). Read-only unless heatmap_out is given.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -416,7 +531,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_prep",
-            "description": "Auto-orient part for minimal overhangs/islands and bed stability; optional oriented mesh or heatmap PNG.",
+            "description": "Find the orientation that prints best (fewest overhangs and islands, stable on the bed) for a part, and report the best candidate, how many were tried and the print report in that orientation. out? writes the oriented model (format by its extension, as print_export); heatmap_out? writes a severity PNG. Without either it writes nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -433,7 +548,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_export",
-            "description": "Export mm-scaled Deflate .3mf (slicer configs + thumbnail), .step, .stl, .obj, or .glb.",
+            "description": "Write the model to out, in the format of its extension: .3mf (millimetres, compressed, with slicer settings for the printer and material and a thumbnail), .step, .stl, .obj or .glb. orient? turns the part to its best print orientation first (as print_prep). An existing file at out is overwritten. Returns what it wrote.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -450,7 +565,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_profiles",
-            "description": "List built-in FDM/MSLA/SLS printers, materials, and M2-M5 heat-set inserts.",
+            "description": "List the built-in printer profiles, material profiles and M2-M5 heat-set inserts, with the ids the printer and material arguments of the other tools take. tech? (fdm, sla, msla, sls) filters printers and materials. Call this first when you need ids or limits (build volume, nozzle, flow, density).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1188,14 +1303,15 @@ pub fn handle_jsonrpc_value_with_options(req: &Value, opts: McpOptions<'_>) -> O
                 "serverInfo": {
                     "name": "sculta-print-mcp",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": SERVER_INSTRUCTIONS
             }
         }),
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": tools_list_json() }
+            "result": { "tools": tools_list_polished() }
         }),
         "tools/call" => {
             let Some(params) = obj.get("params").and_then(Value::as_object) else {

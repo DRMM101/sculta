@@ -432,6 +432,24 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 20);
+    // What an agent is told: the server overview, a typed joint tree wherever one is taken, read-only hints, and help on
+    // the shared arguments.
+    let ins = init["result"]["instructions"].as_str().unwrap_or("");
+    assert!(ins.contains("joint tree") && ins.contains("isError") && ins.contains("print_profiles"), "{ins}");
+    for t in tools {
+        assert!(t["annotations"]["readOnlyHint"].is_boolean(), "{} has no readOnlyHint", t["name"]);
+        let props = t["inputSchema"]["properties"].as_object().unwrap();
+        if let Some(j) = props.get("joints") {
+            assert!(j["properties"]["joints"]["items"]["required"].is_array(), "{} takes an untyped joint tree", t["name"]);
+        }
+        for k in ["input", "printer", "material", "unit", "scale", "out", "out_dir"] {
+            if let Some(p) = props.get(k) {
+                assert!(p["description"].as_str().is_some_and(|d| d.len() > 10), "{}.{k} has no description", t["name"]);
+            }
+        }
+    }
+    let ro: Vec<&str> = tools.iter().filter(|t| t["annotations"]["readOnlyHint"] == true).map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(ro.contains(&"print_plan") && ro.contains(&"print_joints") && !ro.contains(&"print_robot") && !ro.contains(&"print_interface"), "{ro:?}");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
