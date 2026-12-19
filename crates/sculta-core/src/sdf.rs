@@ -1466,6 +1466,9 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
     let lap = 2.0 * grid.h;
     let mut fr = vec![0f32; nx * ny * nz];
     let mut fs = vec![0f32; nx * ny * nz];
+    // Which nodes sit at the interface, for each net (bit 0: rigid net, bit 1: soft net): the nets are kept only where
+    // they connect back to it (see `drop_islands`).
+    let mut band = vec![0u8; nx * ny * nz];
     let two_pi = std::f64::consts::TAU;
     for i in 0..fr.len() {
         let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
@@ -1496,6 +1499,10 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
                 d
             }
         });
+        // Soft net: its flat top at the plane, or with an infill the stitch sheet standing up in the infill (a finger that
+        // stops a voxel under the plane without reaching the sheet is a sealed pocket under a skin of bone).
+        let soft_from = if sheet.is_some() { 0.0 } else { -2.5 * grid.h };
+        band[i] = u8::from(lz <= 2.5 * grid.h) | (u8::from(lz >= soft_from) << 1);
         let pw = phase.map_or(Vec3::new(lx, ly, plane_z), |o| grid.point(x, y, z) - o);
         let (a, b, c) = (two_pi * pw.x / cell, two_pi * pw.y / cell, two_pi * pw.z / cell);
         let g = a.sin() * b.cos() + b.sin() * c.cos() + c.sin() * a.cos();
@@ -1525,6 +1532,12 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
         fs[i] = foot.max(lz).max(-back - lz).max(-lattice) as f32;
     }
     drop(sdf);
+    // The ramp thins each net out going away from the interface, and a thinning gyroid network pinches off into blobs
+    // around its field extrema. Those would be sealed lumps of one material inside the other (or, for the rigid net in
+    // an infill, rigid lumps floating in air), so each net keeps only what is joined to the interface.
+    drop_islands(&mut fr, &band, 1, grid.n, grid.h);
+    drop_islands(&mut fs, &band, 2, grid.n, grid.h);
+    drop(band);
     let net = |f: &[f32], name: &str| -> Result<PolyMesh, String> {
         let m = extract(f, &grid, op_id, name, None, false).map_err(|e| format!("blend: {e}"))?;
         if !crate::invariants::MeshInvariants::compute(&m).is_valid_solid() {
@@ -1533,6 +1546,41 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
         Ok(m)
     };
     Ok((net(&fr, "blend")?, net(&fs, "blend")?, grid.h))
+}
+
+/// Clears every solid (`f < 0`) region of the field that is not connected, through 26-neighbouring nodes, to a node
+/// flagged `bit` in `band`. Cleared nodes are set to `outside` so no surface is extracted around them: any two nodes of
+/// one cell are 26-neighbours, so a cell never mixes a kept node with a cleared one.
+fn drop_islands(f: &mut [f32], band: &[u8], bit: u8, n: [usize; 3], outside: f64) {
+    let [nx, ny, nz] = n;
+    let mut seen = vec![false; f.len()];
+    let mut stack: Vec<u32> = Vec::new();
+    for (i, &b) in band.iter().enumerate() {
+        if b & bit != 0 && f[i] < 0.0 {
+            seen[i] = true;
+            stack.push(i as u32);
+        }
+    }
+    while let Some(i) = stack.pop() {
+        let i = i as usize;
+        let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+        for dz in z.saturating_sub(1)..=(z + 1).min(nz - 1) {
+            for dy in y.saturating_sub(1)..=(y + 1).min(ny - 1) {
+                for dx in x.saturating_sub(1)..=(x + 1).min(nx - 1) {
+                    let j = dx + nx * (dy + ny * dz);
+                    if !seen[j] && f[j] < 0.0 {
+                        seen[j] = true;
+                        stack.push(j as u32);
+                    }
+                }
+            }
+        }
+    }
+    for (v, &s) in f.iter_mut().zip(&seen) {
+        if !s && *v < 0.0 {
+            *v = outside as f32;
+        }
+    }
 }
 
 /// Checks, along the normal at a lattice of points across the footprint, that the rigid solid really is there to take

@@ -235,7 +235,10 @@ fn add_two_sided(
     if !soft_ok || carved > v_soft_net + tol(footprint * back) || carved < v_soft_net - tol(footprint * back) - stitch_allow {
         return Err("blend: the weave zone is not all inside the two solids (the soft side must be at least `depth` deep and the rigid side at least `back_depth` deep, over the whole patch)".into());
     }
-    let new_rigid = boolean_op(&rigid_cut, &rigid_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
+    let mut new_rigid = boolean_op(&rigid_cut, &rigid_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
+    if infill {
+        drop_loose_shells(&mut new_rigid, crate::boolean::connected_face_groups(rigid).len(), 2.0 * voxel * footprint);
+    }
     let new_soft = boolean_op(&soft_cut, &soft_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
     for (name, m) in [("rigid", &new_rigid), ("soft", &new_soft)] {
         if !MeshInvariants::compute(m).is_valid_solid() {
@@ -329,6 +332,44 @@ fn pos(x: f64) -> bool {
 
 fn vol(m: &PolyMesh) -> f64 {
     m.signed_volume().abs()
+}
+
+/// Removes closed shells of at most `max_vol` that the weave left loose, keeping the largest shell and never going
+/// below `keep` shells in all. With an infill the soft fingers stop a voxel under the surface and the stitch sheet
+/// cuts through the skin of rigid material above them, which can leave a plate of that skin standing alone.
+fn drop_loose_shells(m: &mut PolyMesh, keep: usize, max_vol: f64) {
+    let groups = crate::boolean::connected_face_groups(m);
+    if groups.len() <= keep {
+        return;
+    }
+    let volume = |g: &[usize]| {
+        let mut part = m.clone();
+        part.faces = g.iter().map(|&f| m.faces[f].clone()).collect();
+        part.signed_volume()
+    };
+    let mut sized: Vec<(f64, usize)> = groups.iter().enumerate().map(|(i, g)| (volume(g), i)).collect();
+    // Smallest first; only closed positive shells can be loose plates (a negative one is a void, not for this to remove).
+    sized.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut left = groups.len();
+    let mut gone = vec![false; m.faces.len()];
+    for &(v, i) in &sized {
+        if left <= keep || v <= 0.0 || v > max_vol {
+            continue;
+        }
+        for &f in &groups[i] {
+            gone[f] = true;
+        }
+        left -= 1;
+    }
+    if left == groups.len() {
+        return;
+    }
+    let mut fi = 0;
+    m.faces.retain(|_| {
+        fi += 1;
+        !gone[fi - 1]
+    });
+    m.compact_unused_verts();
 }
 
 /// Grows `anchor` out of `rigid` into `soft`. The soft solid must be there to receive it (at least the lock's own
@@ -695,11 +736,11 @@ mod tests {
         // Soft fingers go into the bone: it loses material that the one-sided weave leaves alone, and the soft part gains it.
         assert!(vol(&r2) < vol(&r1) - 10.0, "bone {} vs {}", vol(&r2), vol(&r1));
         assert!(vol(&s2) > vol(&s1) + 10.0, "muscle {} vs {}", vol(&s2), vol(&s1));
-        // The soft fingers are unioned into the infill, so the muscle gains no pieces over the one-sided weave; the bone's
-        // shell count includes the sealed pockets where thinned-out fingertips end inside it, and stays a handful.
+        // The soft fingers are unioned into the infill, so the muscle gains no pieces over the one-sided weave, and the
+        // fingertips that thin out inside the bone are not left as sealed pockets: the bone stays one shell.
         let (rc, sc) = (MeshInvariants::compute(&r2).components, MeshInvariants::compute(&s2).components);
         let sc1 = MeshInvariants::compute(&s1).components;
-        assert!(rc <= 12, "bone has {rc} shells");
+        assert_eq!(rc, 1, "bone has {rc} shells");
         assert!(sc <= sc1, "muscle {sc} pieces vs {sc1} one-sided and {before} for the infill alone");
     }
 }
