@@ -56,6 +56,8 @@ samples plus bisection: 4.3 s and 0.57 GiB including load.
 
 Lists the parts of a scene so nothing about it is guessed: each part's name, bounding box (`min`, `max`, `size`, `centre`, mm, world), face count, whether it is watertight and its volume, and the box of the whole scene. Read joint origins, route points, sites and keep-outs from it. An unknown part name in any tool now answers with the scene's part names.
 
+Part lists take `prefix*` patterns as well as exact names: `print_plan` (`materials[].parts`, `unprinted`), `print_skin` (`under`), `print_harness` (`parts`), `clearance_exemptions` (`part_a`, `part_b`), `print_scene` (`filter`) and `print_assembly` (`groups`). A pattern that matches no part is an error that lists some of the scene's part names. `print_scene` also reports `total_parts` and `families` (counts by name prefix: `finger_1` and `finger_12` are family `finger`); `names_only`, `filter` and `limit` keep its answer short for scenes of thousands of parts.
+
 ## `joints` (`sculta-print joints`, MCP `print_joints`)
 
 Checks a joint tree against the geometry and reports the static load each joint holds, before the joints are trusted by `sweep`, `robot`, `skin`, `harness` and `assembly`.
@@ -66,6 +68,7 @@ sculta-print joints scene.sculta --spec joints.json     # {"joints": {...tree...
 
 - **Placement.** `origin_to_parent_mm` and `origin_to_child_mm` are how far the joint's origin is from each part's surface (0 when it is inside or touching). Past `tolerance_mm` (default 2) a warning says the joint should sit where the two parts meet, and the check fails (exit 3, `ok: false`).
 - **Load.** `carries` is the child and everything below it in the tree, with its mass from the mass model (inserts included). `samples` give the holding torque (N*mm) of a rotating joint at 21 poses across its range (a continuous joint over a full turn), or the force (N) along a sliding joint's axis; `peak_load` and `peak_at` are the worst of them. Gravity is `gravity` (default straight down). Other joints are held at their rest pose.
+- **Loose parts.** Parts no joint mentions (skin, fat, covers) are counted in the load of the link nearest to them (`attach_loose`, default true), so a cover rides the arm it sits on; false counts only the joint tree's own parts.
 - **Actuators.** `actuators: [{joint, max_torque_nmm | max_force_n | tendon_force_n with moment_arm_mm}]` says what drives each joint (a tendon's moment arm is in the harness slack report). Each joint then reports `actuator_limit` and `margin` (limit over peak load); a margin under `safety_factor` (default 1) is a warning and fails the check. Loads are N*mm (N for a slide).
 - **Limits.** Static load only: no inertia, friction or motion. A range of more than 360 degrees is flagged.
 

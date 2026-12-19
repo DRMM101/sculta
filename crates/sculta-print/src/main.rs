@@ -73,7 +73,7 @@ fn print_help() {
            sculta-print harness <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print plan <input|-> --spec <file.json> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print skin <input|-> --spec <file.json> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
-           sculta-print scene <input|-> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print scene <input|-> [--filter <name|prefix*>]... [--names-only] [--limit <n>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print diff <before.json> <after.json> [--rel-tol <f64>] [--abs-tol <f64>]\n\
            sculta-print joints <input|-> --spec <file.json> [--unit m|mm|auto] [--scale <f64>] [--material <id>] [--max-faces <n>]\n\
            sculta-print assembly <input|-> [--spec <file.json>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
@@ -978,12 +978,29 @@ fn run_skin(args: &[String]) -> Result<ExitCode, CliErr> {
 
 fn run_scene(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
+    let mut q = sculta_print::scene_info::SceneQuery::default();
     let mut i = 0;
     while i < args.len() {
         let raw = args[i].as_str();
         let (flag, inline) = split_flag(raw);
         if parse_common_flag(flag, inline, args, &mut i, &mut common)? {
             continue;
+        }
+        match flag {
+            "--filter" => {
+                q.filter.push(next_value(args, &mut i, inline, flag)?.to_string());
+                continue;
+            }
+            "--limit" => {
+                q.limit = next_value(args, &mut i, inline, flag)?.parse().map_err(|_| CliErr::usage("--limit expects a whole number"))?;
+                continue;
+            }
+            "--names-only" => {
+                q.names_only = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
         }
         if raw != "-" && raw.starts_with('-') {
             return Err(CliErr::usage(format!("unknown flag '{raw}' for scene")));
@@ -998,7 +1015,7 @@ fn run_scene(args: &[String]) -> Result<ExitCode, CliErr> {
     let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
-    let rep = mm_input.scene_info().map_err(CliErr::usage)?;
+    let rep = mm_input.scene_info(&q).map_err(CliErr::usage)?;
     println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| CliErr::usage(format!("json serialization failed: {e}")))?);
     Ok(ExitCode::Ok)
 }

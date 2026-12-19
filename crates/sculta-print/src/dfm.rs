@@ -296,7 +296,7 @@ impl ClearanceExemption {
     }
 
     fn matches(&self, a: &str, b: &str) -> bool {
-        (self.part_a == a && self.part_b == b) || (self.part_a == b && self.part_b == a)
+        (crate::harness::name_matches(&self.part_a, a) && crate::harness::name_matches(&self.part_b, b)) || (crate::harness::name_matches(&self.part_a, b) && crate::harness::name_matches(&self.part_b, a))
     }
 
     /// Validates every exemption and rejects a part pair named twice (in either order). Only the

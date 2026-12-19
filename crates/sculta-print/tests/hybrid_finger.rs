@@ -518,3 +518,34 @@ fn test_check_judges_a_named_part_by_its_own_material() {
     assert_eq!(status(&["--part-material", "solid=TPU"]), "pass", "the other part is not the thin one");
     assert_ne!(run(&["check", &scene, "--unit", "mm", "--part-material", "thin=NOPE"]).0, 0, "an unknown material is refused");
 }
+
+#[test]
+fn test_prefix_patterns_scene_summary_and_loose_mass_in_joints() {
+    let d = Dir::new();
+    // A base, an arm and a loose cover nearest the arm; plus numbered screws.
+    let mut script = String::from("base = box(20, 20, 40, at=(0, 0, 0))\narm = box(100, 10, 10, at=(60, 0, 25))\ncover = box(20, 10, 10, at=(110, 0, 25))\n");
+    for i in 0..12 {
+        script += &format!("screw_{i} = box(1, 1, 1, at=({}, 40, 0))\n", i as f64 * 3.0);
+    }
+    let scene = d.write("many.sculta", &script);
+    // Scene summary: families, names only, filter and limit.
+    let v = ok(&["scene", &scene, "--unit", "mm", "--names-only", "--filter", "screw_*", "--limit", "5"]);
+    assert_eq!(v["total_parts"], 15, "{v}");
+    assert_eq!(v["parts"].as_array().unwrap().len(), 5, "{v}");
+    assert!(v["parts"][0].get("size").is_none() && v["parts"][0]["name"].as_str().unwrap().starts_with("screw_"), "{v}");
+    assert_eq!(v["families"]["screw"], 12, "{v}");
+    let (code, _, err) = run(&["scene", &scene, "--unit", "mm", "--filter", "nothing_*"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("matches no part"), "{err}");
+    // Plan: prefix patterns in material parts and unprinted.
+    let plan = d.write("plan.json", r#"{"materials":[{"name":"PLA","parts":["base","arm","cover"]}],"unprinted":["screw_*"]}"#);
+    let p = ok(&["plan", &scene, "--spec", &plan, "--unit", "mm"]);
+    assert_eq!(p["materials"][0]["parts"].as_array().unwrap().len(), 3, "{p}");
+    // Joints: the cover (10 g at 1 g/cm3 would be 2 g) rides the arm, which is nearest, and adds to what the elbow carries.
+    let joints = |loose: bool| d.write(&format!("j{loose}.json"), &json!({"joints": {"joints": [{"name": "elbow", "type": "revolute", "parent": "base", "child": "arm", "origin": [10, 0, 20], "axis": [0, 1, 0], "lower": -90, "upper": 90}]}, "density_g_cm3": 1.0, "attach_loose": loose}).to_string());
+    let with = ok(&["joints", &scene, "--spec", &joints(true), "--unit", "mm"]);
+    let without = ok(&["joints", &scene, "--spec", &joints(false), "--unit", "mm"]);
+    assert!((without["joints"][0]["carried_mass_g"].as_f64().unwrap() - 10.0).abs() < 0.1, "{without}");
+    assert!(with["joints"][0]["carried_mass_g"].as_f64().unwrap() > 11.9, "the cover joins the arm: {with}");
+    assert!(with["joints"][0]["carries"].as_array().unwrap().iter().any(|n| n == "cover"), "{with}");
+}

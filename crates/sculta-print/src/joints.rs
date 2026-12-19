@@ -35,6 +35,9 @@ pub struct JointsSpec {
     /// What drives each joint, to compare with the load it holds.
     #[serde(default)]
     pub actuators: Vec<Actuator>,
+    /// Count the parts no joint mentions (skin, fat, covers) in the load of the link nearest to them (default true).
+    #[serde(default = "yes")]
+    pub attach_loose: bool,
     /// Load capacity wanted over the peak static load (1 = just enough); an actuator under it is flagged.
     #[serde(default = "one")]
     pub safety_factor: f64,
@@ -42,6 +45,10 @@ pub struct JointsSpec {
 
 fn one() -> f64 {
     1.0
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// What drives one joint: give `max_torque_nmm` (rotating) or `max_force_n` (sliding), or for a tendon the pull
@@ -143,9 +150,28 @@ impl crate::LoadedInput {
         let mass = self.mass_report_with(spec.density_g_cm3.unwrap_or(default_density), &spec.part_density, &spec.inserts)?;
         let by_name: BTreeMap<&str, (f64, Vec3)> = mass.parts.iter().map(|p| (p.name.as_str(), (p.mass_g, v3(p.com_mm)))).collect();
         let probe = sculta_core::primitives::make_sphere(0.05, 8, 6, 1);
+        // Parts no joint mentions ride on the link nearest to them.
+        let mut loose: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if spec.attach_loose {
+            let in_tree: BTreeSet<&str> = spec.joints.joints.iter().flat_map(|j| [j.parent.as_str(), j.child.as_str()]).collect();
+            let links: Vec<(&String, sculta_core::mesh::PolyMesh)> = names.iter().filter(|n| in_tree.contains(n.as_str())).map(|n| self.pick_part(Some(n)).map(|m| (n, m))).collect::<Result<_, _>>()?;
+            for n in names.iter().filter(|n| !in_tree.contains(n.as_str())) {
+                let m = self.pick_part(Some(n))?;
+                let nearest = links
+                    .iter()
+                    .map(|(ln, lm)| {
+                        let r = clearance(&m, lm);
+                        (if r.intersecting || r.flush_contact { 0.0 } else { r.min_distance }, *ln)
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+                if let Some((_, link)) = nearest {
+                    loose.entry(link.clone()).or_default().push(n.clone());
+                }
+            }
+        }
         let mut report = Vec::new();
         for j in &spec.joints.joints {
-            report.push(check_joint(self, spec, j, &by_name, &probe, gdir)?);
+            report.push(check_joint(self, spec, j, &by_name, &probe, gdir, &loose)?);
         }
         let ok = report.iter().all(|c| c.warnings.is_empty());
         Ok(JointsReport { ok, joints: report, warnings: mass.warnings })
@@ -167,7 +193,15 @@ fn subtree(tree: &KinematicTree, root: &str) -> Vec<String> {
     out
 }
 
-fn check_joint(input: &crate::LoadedInput, spec: &JointsSpec, j: &Joint, by_name: &BTreeMap<&str, (f64, Vec3)>, probe: &sculta_core::mesh::PolyMesh, gdir: Vec3) -> Result<JointCheck, String> {
+fn check_joint(
+    input: &crate::LoadedInput,
+    spec: &JointsSpec,
+    j: &Joint,
+    by_name: &BTreeMap<&str, (f64, Vec3)>,
+    probe: &sculta_core::mesh::PolyMesh,
+    gdir: Vec3,
+    loose: &BTreeMap<String, Vec<String>>,
+) -> Result<JointCheck, String> {
     let origin = v3(j.origin);
     let at = |p: Vec3| {
         let mut m = probe.clone();
@@ -188,7 +222,9 @@ fn check_joint(input: &crate::LoadedInput, spec: &JointsSpec, j: &Joint, by_name
     }
     let axis = v3(j.axis);
     let k = axis * (1.0 / axis.len());
-    let carries = subtree(&spec.joints, &j.child);
+    let mut carries = subtree(&spec.joints, &j.child);
+    let extra: Vec<String> = carries.iter().flat_map(|n| loose.get(n).into_iter().flatten().cloned()).collect();
+    carries.extend(extra);
     let (mut m_total, mut weighted) = (0.0, Vec3::ZERO);
     for n in &carries {
         if let Some(&(m, c)) = by_name.get(n.as_str()) {

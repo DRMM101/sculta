@@ -393,21 +393,17 @@ impl crate::LoadedInput {
             return Err("plan: layer height must be above zero".into());
         }
         let all_parts = crate::harness::part_names(self);
-        if let Some(u) = spec.unprinted.iter().find(|u| !all_parts.contains(u)) {
-            return Err(format!("plan: unprinted names '{u}', which is not in the scene"));
-        }
-        let scene_parts: Vec<String> = all_parts.into_iter().filter(|p| !spec.unprinted.contains(p)).collect();
+        let unprinted = crate::harness::expand_names(&spec.unprinted, &all_parts, "plan unprinted")?;
+        let scene_parts: Vec<String> = all_parts.iter().filter(|p| !unprinted.contains(p)).cloned().collect();
         if scene_parts.is_empty() {
             return Err("plan: every part is marked unprinted".into());
         }
         let mut mat_of: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-        for (mi, m) in spec.materials.iter().enumerate() {
-            for p in &m.parts {
-                if spec.unprinted.contains(p) {
+        let expanded: Vec<Vec<String>> = spec.materials.iter().map(|m| crate::harness::expand_names(&m.parts, &all_parts, &format!("plan material '{}'", m.name))).collect::<Result<_, _>>()?;
+        for (mi, (m, parts)) in spec.materials.iter().zip(&expanded).enumerate() {
+            for p in parts {
+                if unprinted.contains(p) {
                     return Err(format!("plan: part '{p}' is both unprinted and listed under material '{}'", m.name));
-                }
-                if !scene_parts.contains(p) {
-                    return Err(format!("plan: material '{}' names part '{p}', which is not in the scene", m.name));
                 }
                 if mat_of.insert(p.as_str(), mi).is_some() {
                     return Err(format!("plan: part '{p}' is listed under two materials"));

@@ -325,6 +325,30 @@ fn clamp_ring(c: &Clamp, path: &RoutedPath, others: &[&[Vec3]], radius: f64, bun
     Ok((ring, ClampReport { segment: sn.clone(), at_mm: mid, length_mm: c.length, bore_radius_mm: bore, channel_radius_mm: radius, grip_pct: c.grip * 100.0, taper_mm: c.taper, on_fixed_run: !others.is_empty() }))
 }
 
+/// Whether `name` is picked by `pattern`: the exact name, or a prefix when the pattern ends in `*`.
+pub fn name_matches(pattern: &str, name: &str) -> bool {
+    pattern.strip_suffix('*').map_or(pattern == name, |prefix| name.starts_with(prefix))
+}
+
+/// The scene's part names picked by `patterns` (exact names or `prefix*`), in the order the patterns are given (scene order within a pattern) and without repeats. A
+/// pattern that matches no part is an error that lists the names it was compared with.
+pub(crate) fn expand_names(patterns: &[String], all: &[String], what: &str) -> Result<Vec<String>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for p in patterns {
+        if !all.iter().any(|n| name_matches(p, n)) {
+            let shown: Vec<&str> = all.iter().map(String::as_str).take(12).collect();
+            return Err(format!("{what}: '{p}' matches no part of the scene (parts: {}{})", shown.join(", "), if all.len() > shown.len() { ", ..." } else { "" }));
+        }
+        for n in all.iter().filter(|n| name_matches(p, n)) {
+            if seen.insert(n.clone()) {
+                out.push(n.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn part_names(input: &crate::LoadedInput) -> Vec<String> {
     match &input.geometry {
         crate::LoadedGeometry::Scene(s) => s.placed_nodes().map(|n| n.name.to_string()).collect(),
@@ -352,7 +376,7 @@ impl crate::LoadedInput {
         }
         let names = part_names(self);
         let name_set: BTreeSet<String> = names.iter().cloned().collect();
-        let cut_parts: Vec<String> = if spec.parts.is_empty() { names } else { spec.parts.clone() };
+        let cut_parts: Vec<String> = if spec.parts.is_empty() { names } else { expand_names(&spec.parts, &names, "harness")? };
         for p in &cut_parts {
             if !name_set.contains(p) {
                 return Err(format!("harness: no part named '{p}'"));

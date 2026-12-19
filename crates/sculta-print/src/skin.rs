@@ -250,7 +250,7 @@ impl crate::LoadedInput {
         if spec.joints.joints.iter().any(|j| j.child == spec.skin || j.parent == spec.skin) {
             return Err("skin: the skin part must not be in the joint tree; it follows the parts under it".into());
         }
-        let under: Vec<String> = if spec.under.is_empty() { names.iter().filter(|n| **n != spec.skin).cloned().collect() } else { spec.under.clone() };
+        let under: Vec<String> = if spec.under.is_empty() { names.iter().filter(|n| **n != spec.skin).cloned().collect() } else { crate::harness::expand_names(&spec.under, &names, "skin")?.into_iter().filter(|n| *n != spec.skin).collect() };
         if under.is_empty() {
             return Err("skin: nothing under the skin".into());
         }
