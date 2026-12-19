@@ -518,6 +518,8 @@ mod tests {
         assert!(rep.rigid_share_pct > 25.0 && rep.rigid_share_pct < 75.0, "rigid share {}", rep.rigid_share_pct);
         assert!((vol(&r) + vol(&s) - vol(&r2) - vol(&s2)).abs() < 1.0);
         assert!(rep.voxel_mm > 0.0);
+        // The network's thinned-out tips stay joined to the rigid surface: no rigid lump floats in the soft side.
+        assert_eq!(MeshInvariants::compute(&r2).components, MeshInvariants::compute(&r).components, "rigid part gained loose pieces");
         let round = Blend { at: top(), shape: BlendShape::Round, size: None, radius: Some(8.0), cell: 6.0, depth: Some(6.0), depth_ratio: None, voxel: 0.5, infill: None, two_sided: false, back_depth: None, follow_surface: false };
         assert!(add_blend(&r, &s, &round, 3).is_ok());
     }

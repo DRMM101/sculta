@@ -1371,6 +1371,7 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(Pol
     let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("blend: {e}"))?;
     let [nx, ny, nz] = grid.n;
     let mut f = vec![0f32; nx * ny * nz];
+    let mut seed = vec![0u8; nx * ny * nz];
     let two_pi = std::f64::consts::TAU;
     for (i, v) in f.iter_mut().enumerate() {
         let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
@@ -1380,6 +1381,7 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(Pol
             PatchShape::Rect { .. } => (lx.abs() - hx).max(ly.abs() - hy),
             PatchShape::Round { radius } => lx.hypot(ly) - radius,
         };
+        seed[i] = u8::from(lz <= 0.0);
         let band = foot.max(-reach - lz).max(lz - depth);
         let pw = phase.map_or(Vec3::new(lx, ly, lz), |o| grid.point(x, y, z) - o);
         let (a, b, c) = (two_pi * pw.x / cell, two_pi * pw.y / cell, two_pi * pw.z / cell);
@@ -1390,6 +1392,10 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(Pol
         let lattice = (cut - g) * cell / (two_pi * 1.2);
         *v = band.max(lattice) as f32;
     }
+    // The network thins out going up and can pinch off into rigid lumps floating in the soft side: keep what is joined
+    // to the rigid surface.
+    drop_islands(&mut f, &seed, 1, grid.n, grid.h);
+    drop(seed);
     let m = extract(&f, &grid, op_id, "blend", None, false).map_err(|e| format!("blend: {e}"))?;
     if !crate::invariants::MeshInvariants::compute(&m).is_valid_solid() {
         return Err("blend: the weave did not come out as a closed solid; try another voxel size or cell".into());
