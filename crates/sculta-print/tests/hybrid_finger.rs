@@ -377,6 +377,21 @@ fn test_joints_check_flags_a_stray_origin_and_reports_the_gravity_torque_of_a_ho
     assert!((j["carried_mass_g"].as_f64().unwrap() - 10.0).abs() < 0.1, "{j}");
     // Swinging the arm 90 degrees up or down puts its weight on the axis: the peak is at the horizontal pose.
     assert!(j["peak_at"].as_f64().unwrap().abs() < 10.0, "{j}");
+    // An actuator is compared with the peak load (about 4.9 N*mm here): a tendon pulling 1 N on a 3 mm lever (3 N*mm)
+    // is too weak, 1 N on 10 mm is enough with room to spare.
+    let drive = |force: f64, arm: f64, factor: f64| {
+        json!({"joints": {"joints": [{"name": "elbow", "type": "revolute", "parent": "base", "child": "arm", "origin": [10, 0, 20], "axis": [0, 1, 0], "lower": -90, "upper": 90}]}, "density_g_cm3": 1.0,
+            "actuators": [{"joint": "elbow", "tendon_force_n": force, "moment_arm_mm": arm}], "safety_factor": factor}).to_string()
+    };
+    let weak = d.write("weak.json", &drive(1.0, 3.0, 1.0));
+    let (code, out, _) = run(&["joints", &scene, "--spec", &weak, "--unit", "mm"]);
+    assert_ne!(code, 0, "{out}");
+    assert!(out["ok"] == false && out["joints"][0]["margin"].as_f64().unwrap() < 1.0, "{out}");
+    let strong = d.write("strong.json", &drive(1.0, 10.0, 1.5));
+    let v2 = ok(&["joints", &scene, "--spec", &strong, "--unit", "mm"]);
+    assert!((v2["joints"][0]["actuator_limit"].as_f64().unwrap() - 10.0).abs() < 1e-9 && v2["joints"][0]["margin"].as_f64().unwrap() > 1.5, "{v2}");
+    let strict = d.write("strict.json", &drive(1.0, 10.0, 3.0));
+    assert_ne!(run(&["joints", &scene, "--spec", &strict, "--unit", "mm"]).0, 0, "a 3x factor is wanted and only about 2x is there");
     // An origin 30 mm away from where the parts meet is flagged and fails the check.
     let bad = d.write(
         "bad.json",

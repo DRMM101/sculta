@@ -2700,3 +2700,88 @@ fn test_mcp_rejects_a_misspelt_argument_instead_of_ignoring_it() {
     assert!(r[0].0, "{}", r[0].1);
     assert!(r[0].1.contains("unknown argument 'densty_g_cm3'"), "{}", r[0].1);
 }
+
+/// The top-level keys named in a tool description's "Result: {...}" text.
+fn promised_keys(desc: &str) -> Vec<String> {
+    let body = desc.split("Result: {").nth(1).expect("a Result clause");
+    let (mut depth, mut cur, mut keys) = (1, String::new(), Vec::new());
+    let mut at_key = true;
+    for c in body.chars() {
+        match c {
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            ':' if depth == 1 && at_key => {
+                keys.push(cur.trim().trim_end_matches('?').to_string());
+                at_key = false;
+            }
+            ',' if depth == 1 => {
+                if at_key && !cur.trim().is_empty() {
+                    keys.push(cur.trim().trim_end_matches('?').to_string());
+                }
+                cur.clear();
+                at_key = true;
+                continue;
+            }
+            _ => {}
+        }
+        if at_key && depth == 1 && c != ':' {
+            cur.push(c);
+        }
+    }
+    if at_key && !cur.trim().is_empty() {
+        keys.push(cur.trim().trim_end_matches('?').to_string());
+    }
+    keys.into_iter().map(|k| k.split_whitespace().next().unwrap_or("").to_string()).filter(|k| !k.is_empty()).collect()
+}
+
+#[test]
+fn test_the_result_text_in_tool_descriptions_names_keys_the_tools_really_return() {
+    let dir = TempDirGuard::new("returns");
+    let scene = dir.join("arm.sculta");
+    std::fs::write(&scene, "base = box(20, 20, 40, at=(0, 0, 0))\narm = box(100, 10, 10, at=(60, 0, 25))\nskin = box(60, 14, 14, at=(40, 0, 25))\n").unwrap();
+    let s = scene.to_str().unwrap();
+    let joints = json!({"joints": [{"name": "elbow", "type": "revolute", "parent": "base", "child": "arm", "origin": [10, 0, 20], "axis": [0, 1, 0], "lower": -90, "upper": 90}]});
+    let mats = json!([{"name": "PLA", "parts": ["base", "arm"]}, {"name": "TPU", "parts": ["skin"], "soft": true}]);
+    let calls = [
+        ("print_scene", json!({"input": s, "unit": "mm"})),
+        ("print_mass", json!({"input": s, "unit": "mm"})),
+        ("print_joints", json!({"input": s, "unit": "mm", "joints": joints})),
+        ("print_plan", json!({"input": s, "unit": "mm", "materials": mats})),
+        ("print_assembly", json!({"input": s, "unit": "mm"})),
+        ("print_diff", json!({"before": {"ok": true}, "after": {"ok": true}})),
+        ("print_check", json!({"input": s, "unit": "mm"})),
+    ];
+    let tools = polished_tools();
+    let results = run_mcp_calls(&[], &calls);
+    for ((name, _), (is_err, text)) in calls.iter().zip(&results) {
+        assert!(!is_err, "{name}: {text}");
+        let v: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{name} did not return JSON: {e}"));
+        let desc = tools.iter().find(|t| t["name"] == *name).and_then(|t| t["description"].as_str()).unwrap();
+        for k in promised_keys(desc) {
+            // `?` keys are optional; the others must be there.
+            if desc.contains(&format!("{k}?")) {
+                continue;
+            }
+            assert!(v.get(&k).is_some(), "{name}: the description promises `{k}` and the result has {:?}", v.as_object().map(|o| o.keys().collect::<Vec<_>>()));
+        }
+    }
+}
+
+fn polished_tools() -> Vec<Value> {
+    let mut child = Command::new(bin_path()).arg("--mcp").env_remove("SCULTA_MCP_ROOT").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn the server");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut out = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n").expect("write");
+    stdin.flush().expect("flush");
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut out, &mut line).expect("read");
+    drop(stdin);
+    let _ = child.wait();
+    let v: Value = serde_json::from_str(line.trim()).expect("json");
+    v["result"]["tools"].as_array().expect("tools").clone()
+}

@@ -32,6 +32,32 @@ pub struct JointsSpec {
     /// How far the origin may be from either part's surface before it is flagged, mm.
     #[serde(default = "default_tolerance")]
     pub tolerance_mm: f64,
+    /// What drives each joint, to compare with the load it holds.
+    #[serde(default)]
+    pub actuators: Vec<Actuator>,
+    /// Load capacity wanted over the peak static load (1 = just enough); an actuator under it is flagged.
+    #[serde(default = "one")]
+    pub safety_factor: f64,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+/// What drives one joint: give `max_torque_nmm` (rotating) or `max_force_n` (sliding), or for a tendon the pull
+/// `tendon_force_n` and the lever it pulls on, `moment_arm_mm` (the harness report's `moment_arm_mm`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Actuator {
+    pub joint: String,
+    #[serde(default)]
+    pub max_torque_nmm: Option<f64>,
+    #[serde(default)]
+    pub max_force_n: Option<f64>,
+    #[serde(default)]
+    pub tendon_force_n: Option<f64>,
+    #[serde(default)]
+    pub moment_arm_mm: Option<f64>,
 }
 
 fn down() -> [f64; 3] {
@@ -66,6 +92,12 @@ pub struct JointCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_at: Option<f64>,
     pub samples: Vec<TorqueSample>,
+    /// What the joint's actuator can deliver, N*mm or N, when one is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actuator_limit: Option<f64>,
+    /// The actuator's limit over the peak load: below `safety_factor` it is flagged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin: Option<f64>,
     pub warnings: Vec<String>,
 }
 
@@ -96,6 +128,12 @@ impl crate::LoadedInput {
         spec.joints.validate(&names)?;
         if !(spec.tolerance_mm.is_finite() && spec.tolerance_mm >= 0.0) {
             return Err("joints: tolerance_mm must be zero or more".into());
+        }
+        if !(spec.safety_factor.is_finite() && spec.safety_factor > 0.0) {
+            return Err("joints: safety_factor must be above zero".into());
+        }
+        if let Some(a) = spec.actuators.iter().find(|a| !spec.joints.joints.iter().any(|j| j.name == a.joint)) {
+            return Err(format!("joints: an actuator names '{}', which is not a joint", a.joint));
         }
         let g = v3(spec.gravity);
         if !g.x.is_finite() || !g.y.is_finite() || !g.z.is_finite() || g.len() < 1e-9 {
@@ -188,6 +226,40 @@ fn check_joint(input: &crate::LoadedInput, spec: &JointsSpec, j: &Joint, by_name
     }
     let peak = samples.iter().max_by(|a, b| a.load.abs().total_cmp(&b.load.abs()));
     let (peak_load, peak_at) = (peak.map(|p| p.load.abs()), peak.map(|p| p.q));
+    // The actuator, if any: a torque limit, a force limit, or a tendon's pull times its moment arm.
+    let mut actuator_limit = None;
+    if let Some(a) = spec.actuators.iter().find(|a| a.joint == j.name) {
+        let sliding = j.kind == JointKind::Prismatic;
+        let limit = match (a.max_torque_nmm, a.max_force_n, a.tendon_force_n, a.moment_arm_mm) {
+            (Some(t), None, None, None) if !sliding => Some(t),
+            (None, Some(f), None, None) if sliding => Some(f),
+            (None, None, Some(f), Some(arm)) if !sliding => Some(f * arm),
+            _ => None,
+        };
+        match limit {
+            Some(l) if l.is_finite() && l > 0.0 => actuator_limit = Some(l),
+            _ => warnings.push(format!(
+                "the actuator for '{}' needs {} (above zero)",
+                j.name,
+                if sliding { "max_force_n" } else { "max_torque_nmm, or tendon_force_n with moment_arm_mm" }
+            )),
+        }
+    }
+    let margin = match (actuator_limit, peak_load) {
+        (Some(l), Some(p)) if p > 1e-12 => Some(l / p),
+        (Some(_), _) => Some(f64::INFINITY),
+        _ => None,
+    };
+    if let (Some(m), Some(l)) = (margin, actuator_limit) {
+        if m < spec.safety_factor {
+            warnings.push(format!(
+                "the actuator ({l:.1}) is {:.2}x the peak load ({:.1}), under the wanted {:.2}x",
+                m,
+                peak_load.unwrap_or(0.0),
+                spec.safety_factor
+            ));
+        }
+    }
     Ok(JointCheck {
         joint: j.name.clone(),
         kind: format!("{:?}", j.kind).to_lowercase(),
@@ -198,6 +270,8 @@ fn check_joint(input: &crate::LoadedInput, spec: &JointsSpec, j: &Joint, by_name
         peak_load,
         peak_at,
         samples,
+        actuator_limit,
+        margin: margin.filter(|m| m.is_finite()),
         warnings,
     })
 }

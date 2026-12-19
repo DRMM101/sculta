@@ -20,7 +20,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 
-const SERVER_INSTRUCTIONS: &str = "sculta-print checks, plans and prepares multi-part, multi-material 3D prints (rigid and soft parts, woven interfaces, wiring, joints). Every tool takes `input`: a path to a .sculta script or a .stl/.obj/.glb file, or inline Sculta-Pipe script text. In a scene each named part is one part, and parts are referred to by those names everywhere (rigid, soft, parent, child, parts, under, moves_part). Paths, input and output, must be inside the server's roots. Units: model units are guessed (`unit` auto, m or mm) and `scale` multiplies on top; every length argument and result is in mm.\n\nResults are JSON text. A call that cannot run (bad argument, unknown part, path outside the roots, unreadable input) returns isError with text starting `ERR:`; a call that runs always returns a report: print_check says `printable`, print_assembly, print_joints, print_skin and print_diff say `ok`, and the others return measurements plus `warnings` that you should read. Tools marked read-only write nothing; the others write only the files named by out, out_dir or heatmap_out (an existing file there is overwritten), and report what they wrote.\n\nA joint tree is {\"joints\":[{name, type: revolute|continuous|prismatic|fixed, parent, child, origin [x,y,z] in world mm at the rest pose, axis [x,y,z] (default [0,0,1]), lower, upper (degrees for revolute, mm for prismatic; required for those two)}]}. The same object is the `joints` argument of print_sweep, print_robot, print_joints, print_skin, print_assembly and print_harness.\n\nStart with print_scene on a scene you have not seen: it lists the parts with their positions and sizes, so joint origins, route points, sites and keep-outs are read from it and not guessed. Joint angles are positive right-handed about the axis; the root link is the part no joint makes a child. print_check judges every part against the one printer and material you give it; print_plan is where materials are assigned to parts.\n\nTo carry on with the output of a tool that writes parts (print_interface writes rigid.stl and soft.stl, print_harness the parts with channels cut, print_features and print_split their meshes), write a scene script that loads them, one line per part, and pass that as input: `bone = load(\"out/rigid.stl\")` then `fat = load(\"out/soft.stl\")` and so on (load reads the files; when the server has roots they must be inside them), and keep the other parts as they were. print_route cuts plain channels with no joint awareness; print_harness is for wire bundles, branches, keep-outs, strain-relief clamps and anything crossing a joint, and reports the slack across the joint (extra_needed_mm), the tendon's moment_arm_mm and its stroke_mm. A pause in print_plan takes at_z_mm, the top of the seated component (a pocket made by print_features reports it as insertion.pause_z_mm; for a pocket already in the scene read the component's top from print_scene). Tools with readOnlyHint false can write when given out, out_dir or heatmap_out and write nothing otherwise.\n\nA typical order for a hybrid rigid/soft robot: print_scene -> print_profiles (printer and material ids) -> print_check (printability, clearances) -> print_joints (are the joints where the parts meet, and what load do they hold) -> print_sweep (collisions through the joint range) -> print_interface (weave soft into rigid; its rigid.stl and soft.stl replace the two parts) -> print_harness or print_route (wires and tendons; print_harness cuts channels) -> print_skin (stretch over motion) -> print_plan (material swaps, layers, pauses, time) -> print_assembly (order and screw access) -> print_mass and print_robot (URDF or MJCF). After an edit, print_diff compares a saved report with the new one.";
+const SERVER_INSTRUCTIONS: &str = "sculta-print checks, plans and prepares multi-part, multi-material 3D prints (rigid and soft parts, woven interfaces, wiring, joints). Every tool takes `input`: a path to a .sculta script or a .stl/.obj/.glb file, or inline Sculta-Pipe script text. In a scene each named part is one part, and parts are referred to by those names everywhere (rigid, soft, parent, child, parts, under, moves_part). Paths, input and output, must be inside the server's roots. Units: model units are guessed (`unit` auto, m or mm) and `scale` multiplies on top; every length argument and result is in mm.\n\nResults are JSON text. A call that cannot run (bad argument, unknown part, path outside the roots, unreadable input) returns isError with text starting `ERR:`; a call that runs always returns a report: print_check says `printable`, print_assembly, print_joints, print_skin and print_diff say `ok`, and the others return measurements plus `warnings` that you should read. Tools marked read-only write nothing; the others write only the files named by out, out_dir or heatmap_out (an existing file there is overwritten), and report what they wrote.\n\nA joint tree is {\"joints\":[{name, type: revolute|continuous|prismatic|fixed, parent, child, origin [x,y,z] in world mm at the rest pose, axis [x,y,z] (default [0,0,1]), lower, upper (degrees for revolute, mm for prismatic; required for those two)}]}. The same object is the `joints` argument of print_sweep, print_robot, print_joints, print_skin, print_assembly and print_harness.\n\nStart with print_scene on a scene you have not seen: it lists the parts with their positions and sizes, so joint origins, route points, sites and keep-outs are read from it and not guessed. Joint angles are positive right-handed about the axis; the root link is the part no joint makes a child. print_check judges every part against the one printer and material you give it; print_plan is where materials are assigned to parts.\n\nTo carry on with the output of a tool that writes parts (print_interface writes rigid.stl and soft.stl, print_harness the parts with channels cut, print_features and print_split their meshes), write a scene script that loads them, one line per part, and pass that as input: `bone = load(\"out/rigid.stl\")` then `fat = load(\"out/soft.stl\")` and so on (load reads the files; when the server has roots they must be inside them), and keep the other parts as they were. print_route cuts plain channels with no joint awareness; print_harness is for wire bundles, branches, keep-outs, strain-relief clamps and anything crossing a joint, and reports the slack across the joint (extra_needed_mm), the tendon's moment_arm_mm and its stroke_mm. A pause in print_plan takes at_z_mm, the top of the seated component (a pocket made by print_features reports it as insertion.pause_z_mm; for a pocket already in the scene read the component's top from print_scene). Tools with readOnlyHint false can write when given out, out_dir or heatmap_out and write nothing otherwise.\n\nA typical order for a hybrid rigid/soft robot: print_scene -> print_profiles (printer and material ids) -> print_check (printability, clearances) -> print_joints (are the joints where the parts meet, and what load do they hold) -> print_sweep (collisions through the joint range) -> print_interface (weave soft into rigid; its rigid.stl and soft.stl replace the two parts) -> print_harness or print_route (wires and tendons; print_harness cuts channels) -> print_skin (stretch over motion) -> print_plan (material swaps, layers, pauses, time) -> print_assembly (order and screw access) -> print_mass and print_robot (URDF or MJCF). Example, a base and an arm hinged at the top of the base: print_scene {input: \"finger.sculta\"} gives the parts and boxes; then print_joints {input: \"finger.sculta\", joints: {joints: [{name: \"elbow\", type: \"revolute\", parent: \"base\", child: \"arm\", origin: [10, 0, 20], axis: [0, 1, 0], lower: -90, upper: 90}]}, actuators: [{joint: \"elbow\", tendon_force_n: 1, moment_arm_mm: 10}]} says whether the origin sits where the two parts meet and whether the tendon can hold the arm up; print_plan {input, materials: [{name: \"PLA\", parts: [\"base\", \"arm\"]}, {name: \"TPU\", parts: [\"skin\"], soft: true}]} plans the print. After an edit, print_diff compares a saved report with the new one.";
 
 fn property_help(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -64,6 +64,8 @@ fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
         ("print_assembly", "min_step_mm") => "Smallest step along a slide, mm; thinner walls can be skipped over. 0 picks one from the scene size.",
         ("print_joints", "gravity") => "Direction gravity pulls, [x, y, z] (any length; default [0, 0, -1]).",
         ("print_joints", "tolerance_mm") => "How far a joint origin may be from either part's surface before it is flagged, mm (default 2).",
+        ("print_joints", "actuators") => "[{joint, max_torque_nmm (rotating) | max_force_n (sliding) | tendon_force_n with moment_arm_mm}]: what drives each joint, N*mm or N. A tendon's limit is its pull times its moment arm.",
+        ("print_joints", "safety_factor") => "Wanted capacity over the peak static load (default 1); an actuator below it is flagged.",
         ("print_diff", "before") => "The earlier report: the JSON object a print tool returned.",
         ("print_diff", "after") => "The later report, from the same tool and arguments after the edit.",
         ("print_diff", "rel_tol") => "A number counts as changed past this share of its before value (default 0.01).",
@@ -257,6 +259,23 @@ fn typed_property(tool: &str, prop: &str) -> Option<Value> {
     })
 }
 
+/// What a tool returns (top-level keys, from the report structs; a tool not listed has its result described in its text).
+fn result_help(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "print_scene" => "{parts: [{name, min, max, size, centre, faces, watertight, volume_mm3}], min, max}",
+        "print_check" => "{printable, printer_id, material_id, checks: {check name: pass|warn|fail|skipped}, issues: [{check, severity, message, location?, measured?, threshold?}], stats}",
+        "print_mass" => "{parts: [{name, density_g_cm3, volume_cm3, mass_g, com_mm, inertia_g_mm2, insert_mass_g?, inserts?}], total (the assembly, same fields), warnings}",
+        "print_joints" => "{ok, joints: [{joint, kind, origin_to_parent_mm, origin_to_child_mm, carries, carried_mass_g, peak_load, peak_at, samples: [{q, load}], actuator_limit?, margin?, warnings}], warnings}",
+        "print_plan" => "{layer_height_mm, layers, sliced, material_order, materials: [{name, parts, first_layer, last_layer, layers_present, sliced_volume_mm3, peak_area_mm2, deposit_mm3, extrude_time_min}], mixed_layers, hotspots, swap_count, swaps: [{layer, z_mm, from, to}], purge_volume_mm3, purge_mass_g, swap_time_min, print_time_min, pauses: [{after_layer, z_mm, note}], voids, thin_soft, what_if?, warnings}",
+        "print_assembly" => "{ok, order: [{step, part, move_in, direction, then?}] (first step goes in first), parts: [{name, free_directions}], stuck: [{part, blocked_by}], fasteners: [{name, part, driven_at_step, accessible, blocked_by}], warnings}",
+        "print_diff" => "{ok, changed, regressions, changes: [{path, before, after, delta?, change_pct?, worse}] (worst first), added, removed}",
+        "print_skin" => "{skin, under, vertices, edges, joints: [{joint, unit, lower, upper, samples, worst_stretch, worst_bunch, ok}], anchors: [{part, centroid, min, max}], blend_zone?, suggested_blends?, ok, warnings}",
+        "print_interface" => "{report: {status, contact_area_mm2, anchors, blends, warnings}, out_dir, files}",
+        "print_harness" => "{report: {segments, clamps?, parts, warnings}, out_dir, files}",
+        _ => return None,
+    })
+}
+
 fn joint_tree_schema() -> Value {
     json!({
         "type": "object",
@@ -306,6 +325,11 @@ pub fn tools_list_polished() -> Value {
                         o.insert("description".into(), json!(h));
                     }
                 }
+            }
+        }
+        if let (Some(r), Some(d)) = (result_help(&name), t["description"].as_str()) {
+            if !d.contains("Result: {") {
+                t["description"] = json!(format!("{d} Result: {r}."));
             }
         }
         let read_only = READ_ONLY_TOOLS.contains(&name.as_str());
@@ -607,7 +631,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_joints",
-            "description": "Check a joint tree against the geometry and report the static (gravity) load each joint holds. For every joint: how far its origin is from the parent and child surfaces (flagged past tolerance_mm, default 2: a joint should sit where the two parts meet), what it carries (the child and everything below it in the tree, with their mass from the mass model including inserts), and the holding torque (N*mm, revolute and continuous) or force (N, prismatic) at 21 samples across its range with the peak and where it occurs. Other joints are taken at their rest pose. gravity? is a direction (default [0,0,-1]). Uses density_g_cm3? (default the material's) and part_density?. ok is false when any joint has a warning. Static load only: no motion, friction or inertia.",
+            "description": "Check a joint tree against the geometry and report the static (gravity) load each joint holds. For every joint: how far its origin is from the parent and child surfaces (flagged past tolerance_mm, default 2: a joint should sit where the two parts meet), what it carries (the child and everything below it in the tree, with their mass from the mass model including inserts), and the holding torque (N*mm, revolute and continuous) or force (N, prismatic) at 21 samples across its range with the peak and where it occurs. Other joints are taken at their rest pose. gravity? is a direction (default [0,0,-1]). Uses density_g_cm3? (default the material's) and part_density?. ok is false when any joint has a warning. actuators? [{joint, max_torque_nmm | max_force_n | tendon_force_n with moment_arm_mm}] compares what drives each joint with its peak load: margin is limit over peak, and a margin under safety_factor? (default 1) is a warning and fails ok (a tendon's moment_arm_mm is in the print_harness slack report). Loads are N*mm (N for a slide). Static load only: no motion, friction or inertia.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -618,6 +642,8 @@ pub fn tools_list_json() -> Value {
                     "inserts": { "type": "array", "items": { "type": "object" } },
                     "gravity": { "type": "array", "items": { "type": "number" } },
                     "tolerance_mm": { "type": "number" },
+                    "actuators": { "type": "array", "items": { "type": "object" } },
+                    "safety_factor": { "type": "number" },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" },
                     "printer": { "type": "string" },
@@ -1272,7 +1298,7 @@ fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Res
 fn handle_print_joints(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["joints", "density_g_cm3", "part_density", "inserts", "gravity", "tolerance_mm"] {
+    for k in ["joints", "density_g_cm3", "part_density", "inserts", "gravity", "tolerance_mm", "actuators", "safety_factor"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }

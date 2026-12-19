@@ -66,6 +66,7 @@ sculta-print joints scene.sculta --spec joints.json     # {"joints": {...tree...
 
 - **Placement.** `origin_to_parent_mm` and `origin_to_child_mm` are how far the joint's origin is from each part's surface (0 when it is inside or touching). Past `tolerance_mm` (default 2) a warning says the joint should sit where the two parts meet, and the check fails (exit 3, `ok: false`).
 - **Load.** `carries` is the child and everything below it in the tree, with its mass from the mass model (inserts included). `samples` give the holding torque (N*mm) of a rotating joint at 21 poses across its range (a continuous joint over a full turn), or the force (N) along a sliding joint's axis; `peak_load` and `peak_at` are the worst of them. Gravity is `gravity` (default straight down). Other joints are held at their rest pose.
+- **Actuators.** `actuators: [{joint, max_torque_nmm | max_force_n | tendon_force_n with moment_arm_mm}]` says what drives each joint (a tendon's moment arm is in the harness slack report). Each joint then reports `actuator_limit` and `margin` (limit over peak load); a margin under `safety_factor` (default 1) is a warning and fails the check. Loads are N*mm (N for a slide).
 - **Limits.** Static load only: no inertia, friction or motion. A range of more than 360 degrees is flagged.
 
 ## `diff` (`sculta-print diff`, MCP `print_diff`)
