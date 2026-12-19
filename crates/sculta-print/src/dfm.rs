@@ -5972,10 +5972,10 @@ mod tests {
         let rep = audit_mesh(&open, p1s, pla, &opts);
         assert!(rep.issues.iter().any(|i| i.check == "fillets" && i.message.contains("not watertight")), "{:?}", rep.issues);
         assert_ne!(rep.checks["fillets"], DfmCheckStatus::Pass);
-        // Too large for the radius: reports a skip, never a pass.
-        let big = make_box(400.0, 400.0, 6.0, 1);
+        // Too large to check at the radius's spacing even in tiles: reports a skip, never a pass.
+        let big = make_box(20000.0, 20000.0, 6.0, 1);
         let rep = audit_mesh(&big, p1s, pla, &DfmOptions { min_fillet_mm: Some(1.0), ..Default::default() });
-        assert!(rep.issues.iter().any(|i| i.check == "fillets" && i.message.contains("under 3 grid cells")), "{:?}", rep.issues);
+        assert!(rep.issues.iter().any(|i| i.check == "fillets" && i.message.contains("over the limit")), "{:?}", rep.issues);
         assert_ne!(rep.checks["fillets"], DfmCheckStatus::Pass);
     }
 

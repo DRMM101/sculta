@@ -693,43 +693,95 @@ pub struct FilletReport {
 /// fillet of at least `r` adds nothing. Resolution-limited: `r` should be at least ~3 voxels, and
 /// additions thinner than three quarters of a voxel are ignored as grid noise.
 pub fn fillet_gaps(mesh: &PolyMesh, r: f64, voxel: f64, max_gaps: usize) -> Result<FilletReport, String> {
+    fillet_gaps_limited(mesh, r, voxel, max_gaps, (MAX_VOXELS, MAX_VOXELS / 4, 2_000_000_000))
+}
+
+/// [`fillet_gaps`] with its size limits explicit: `(nodes in one grid, nodes in one tile, nodes in all tiles)`. A part
+/// that needs more than one grid's worth of nodes is checked tile by tile on the same global grid, each tile with
+/// enough margin round it that the closing is right inside its core, so the result does not depend on the tiling.
+fn fillet_gaps_limited(mesh: &PolyMesh, r: f64, voxel: f64, max_gaps: usize, limits: (usize, usize, usize)) -> Result<FilletReport, String> {
+    let (single_max, tile_max, work_max) = limits;
     if !(r.is_finite() && r > 0.0) {
         return Err("fillet check: radius must be finite and > 0".into());
     }
     let bb = mesh.aabb();
-    let (h, auto) = pick_voxel(&bb, voxel, r, 0.25);
-    // A grid that cannot resolve the radius sees no gap at all, which reads as a pass. Refuse
-    // instead: either the caller's voxel is too coarse, or the part is so large that the
-    // auto spacing (never finer than 1/220 of the longest side) is.
+    let (mut h, auto) = pick_voxel(&bb, voxel, r, 0.25);
+    // The auto spacing is never finer than 1/220 of the longest side, which for a big part reads no gap at all (a pass).
+    // The check can be tiled, so it asks for the spacing the radius needs instead.
+    if auto && h > r / 3.0 * (1.0 + 1e-9) {
+        h = 0.25 * r;
+    }
     if h > r / 3.0 * (1.0 + 1e-9) {
         return Err(format!(
-            "fillet check: radius {r:.3} is under 3 grid cells (voxel {h:.3}); use a radius of at least {:.3} or check the part in smaller pieces",
+            "fillet check: radius {r:.3} is under 3 grid cells (voxel {h:.3}); use a radius of at least {:.3} or a smaller voxel",
             3.0 * h
         ));
     }
     let band = r + 4.0 * h;
-    let grid = Grid::covering(&bb, r + 4.0 * h, h, auto).map_err(|e| format!("fillet check: {e}"))?;
-    let f0 = mesh_field(&grid, mesh, band).map_err(|e| format!("fillet check: {e}"))?.f;
-    let mut f = f0.clone();
+    // The global grid: what one grid would be if it could be built.
+    let margin = r + 4.0 * h;
+    let size = bb.size() + Vec3::splat(2.0 * margin);
+    let n_all = [((size.x / h).ceil() as usize).saturating_add(1), ((size.y / h).ceil() as usize).saturating_add(1), ((size.z / h).ceil() as usize).saturating_add(1)];
+    let total = n_all[0].saturating_mul(n_all[1]).saturating_mul(n_all[2]);
+    if total > work_max {
+        return Err(format!(
+            "fillet check: this part needs {total} grid nodes at voxel {h:.3} for radius {r:.3}, over the limit of {work_max}; check it in smaller pieces"
+        ));
+    }
+    let origin = bb.min - Vec3::splat(margin);
+    // Tiles: halve the longest axis of the core until a tile and its margin fit.
+    let ring = ((2.0 * r + 6.0 * h) / h).ceil() as usize;
+    let mut core = n_all.map(|n| n.max(1));
+    if total > single_max {
+        loop {
+            let nodes: usize = core.iter().map(|&c| (c + 2 * ring).min(usize::MAX / 4)).product();
+            if nodes <= tile_max || core.iter().all(|&c| c <= 1) {
+                break;
+            }
+            let ax = (0..3).max_by_key(|&a| core[a]).unwrap_or(0);
+            core[ax] = core[ax].div_ceil(2);
+        }
+    }
+    let mut tiles: Vec<([usize; 3], [usize; 3])> = Vec::new();
+    for lz in (0..n_all[2]).step_by(core[2]) {
+        for ly in (0..n_all[1]).step_by(core[1]) {
+            for lx in (0..n_all[0]).step_by(core[0]) {
+                tiles.push(([lx, ly, lz], [(lx + core[0]).min(n_all[0]), (ly + core[1]).min(n_all[1]), (lz + core[2]).min(n_all[2])]));
+            }
+        }
+    }
     let rf = r as f32;
-    // Grow by r, restore true distances, shrink by r: the closed shape.
-    f.iter_mut().for_each(|v| *v -= rf);
-    redistance(&mut f, &grid, band);
-    f.iter_mut().for_each(|v| *v += rf);
     let tol = 0.75 * h as f32;
-    let [nx, ny, _] = grid.n;
     let cell = (2.0 * r).max(2.0 * h);
     let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
     let mut clusters: std::collections::HashMap<(i64, i64, i64), (usize, Vec3)> = std::collections::HashMap::new();
     let mut added = 0usize;
-    for (i, (&a, &c)) in f0.iter().zip(&f).enumerate() {
-        // Outside the original by at least a voxel's worth, but inside the closed shape.
-        if a >= tol && c < 0.0 {
-            added += 1;
-            let p = grid.point(i % nx, (i / nx) % ny, i / (nx * ny));
-            let e = clusters.entry(key(p)).or_insert((0, Vec3::ZERO));
-            e.0 += 1;
-            e.1 += p;
+    for (lo, hi) in tiles {
+        // The tile's grid: its core plus the ring, cut at the global grid's edge.
+        let g0 = [lo[0].saturating_sub(ring), lo[1].saturating_sub(ring), lo[2].saturating_sub(ring)];
+        let g1 = [(hi[0] + ring).min(n_all[0]), (hi[1] + ring).min(n_all[1]), (hi[2] + ring).min(n_all[2])];
+        let grid = Grid { origin: origin + Vec3::new(g0[0] as f64, g0[1] as f64, g0[2] as f64) * h, h, n: [g1[0] - g0[0], g1[1] - g0[1], g1[2] - g0[2]] };
+        let f0 = mesh_field(&grid, mesh, band).map_err(|e| format!("fillet check: {e}"))?.f;
+        let mut f = f0.clone();
+        // Grow by r, restore true distances, shrink by r: the closed shape.
+        f.iter_mut().for_each(|v| *v -= rf);
+        redistance(&mut f, &grid, band);
+        f.iter_mut().for_each(|v| *v += rf);
+        let [nx, ny, _] = grid.n;
+        for (i, (&a, &c)) in f0.iter().zip(&f).enumerate() {
+            // Outside the original by at least a voxel's worth, but inside the closed shape.
+            if a >= tol && c < 0.0 {
+                let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+                // Only the core counts: the ring is there so the closing is right, and the next tile owns it.
+                if x + g0[0] < lo[0] || x + g0[0] >= hi[0] || y + g0[1] < lo[1] || y + g0[1] >= hi[1] || z + g0[2] < lo[2] || z + g0[2] >= hi[2] {
+                    continue;
+                }
+                added += 1;
+                let p = grid.point(x, y, z);
+                let e = clusters.entry(key(p)).or_insert((0, Vec3::ZERO));
+                e.0 += 1;
+                e.1 += p;
+            }
         }
     }
     // One gap that straddles a cell boundary must not split into pieces that each fall below the
@@ -987,14 +1039,41 @@ pub fn setback_mesh(
         None => None,
     };
     let d = distance as f32;
-    let mut f = fa.f;
-    for (i, x) in f.iter_mut().enumerate() {
-        // The part minus {within `distance` of a neighbour} outside the kept region.
-        let mut remove = near[i] - d;
+    // The region to take away: within `distance` of a neighbour and outside the kept region (negative inside).
+    let mut cutter = near;
+    for (i, x) in cutter.iter_mut().enumerate() {
+        *x -= d;
         if let Some(kf) = &keepf {
-            remove = remove.max(-kf[i]);
+            *x = x.max(-kf[i]);
         }
-        *x = x.max(-remove);
+    }
+    drop(keepf);
+    // Hybrid: cut that region out of the original mesh with a boolean, so everywhere the cutter does not reach the part
+    // is exactly as it was (no voxel wobble, no extra faces). The cutter is boxed in a little past the part so it is a
+    // closed solid. If the boolean or the result is not clean, fall back to the all-field result below.
+    let slab = {
+        let mut b = bb;
+        b.min = b.min - Vec3::splat(h);
+        b.max += Vec3::splat(h);
+        b
+    };
+    let [nx, ny, _] = grid.n;
+    // (Boxing it in changes nothing the fallback sees: the part's own field is positive out there.)
+    for (i, x) in cutter.iter_mut().enumerate() {
+        let p = grid.point(i % nx, (i / nx) % ny, i / (nx * ny));
+        let out = (slab.min.x - p.x).max(p.x - slab.max.x).max(slab.min.y - p.y).max(p.y - slab.max.y).max(slab.min.z - p.z).max(p.z - slab.max.z);
+        *x = x.max(out as f32);
+    }
+    let exact = extract(&cutter, &grid, op_id, "setback", None, false).ok().filter(|c| crate::invariants::MeshInvariants::compute(c).is_valid_solid()).and_then(|c| {
+        let out = crate::boolean::boolean_op(part, &c, crate::boolean::BoolOp::Difference, Some("setback"), op_id).ok()?;
+        (crate::invariants::MeshInvariants::compute(&out).is_valid_solid() && !out.faces.is_empty()).then_some(out)
+    });
+    if let Some(out) = exact {
+        return Ok(out);
+    }
+    let mut f = fa.f;
+    for (x, c) in f.iter_mut().zip(&cutter) {
+        *x = x.max(-*c);
     }
     extract_checked(&f, &grid, op_id, "setback", part, &fa.face, sharp).map_err(|e| format!("setback: {e}"))
 }
@@ -1974,14 +2053,18 @@ mod tests {
         assert!(MeshInvariants::compute(&kept).is_valid_solid());
         let gap = clearance(&kept, &nb).min_distance;
         assert!((0.15..0.45).contains(&gap), "gap in the kept band {gap}");
-        let top_at = |lo: f64, hi: f64| kept.verts.iter().filter(|v| v.x.abs() >= lo && v.x.abs() < hi && v.y.abs() < 3.0).map(|v| v.z).fold(f64::MIN, f64::max);
-        assert!((top_at(0.0, 3.0) - 5.0).abs() < 0.2, "inside the band the top stays at 5: {}", top_at(0.0, 3.0));
-        assert!((top_at(8.0, 15.0) - 4.55).abs() < 0.2, "outside it is set back: {}", top_at(8.0, 15.0));
+        let top_at = |lo: f64, hi: f64| kept.verts.iter().filter(|v| v.x.abs() >= lo && v.x.abs() < hi && v.y.abs() < 25.0).map(|v| v.z).fold(f64::MIN, f64::max);
+        // The untouched top is one flat face now, so its corners are at the edge of the band.
+        assert!((top_at(4.0, 6.0) - 5.0).abs() < 0.2, "inside the band the top stays at 5: {}", top_at(4.0, 6.0));
+        assert!((top_at(8.0, 25.0) - 4.55).abs() < 0.2, "outside it is set back: {}", top_at(8.0, 25.0));
         // A neighbour that is nowhere near changes nothing; a bad distance is refused.
         let mut far = nb.clone();
         far.translate(Vec3::new(0.0, 0.0, 100.0));
         let same = setback_mesh(&part, &[&far], 0.75, None, 0.5, true, 6).unwrap();
         assert_eq!(same.faces.len(), part.faces.len());
+        // Away from the cut the part is exactly as it was: its far (bottom) face is still a single quad.
+        let bottom = cut.faces.iter().filter(|f| f.verts.iter().all(|&v| (cut.verts[v].z + 5.0).abs() < 1e-9)).count();
+        assert!(bottom <= 2, "bottom face split into {bottom} faces");
         assert!(setback_mesh(&part, &[&nb], 0.0, None, 0.0, true, 1).is_err());
     }
 
@@ -2007,15 +2090,29 @@ mod tests {
     }
 
     #[test]
-    fn fillet_gaps_refuses_a_grid_too_coarse_for_the_radius_and_survives_tiny_voxels() {
-        // 400 mm plate: auto spacing is capped at longest/220 (~1.8 mm), too coarse for r = 1.
-        let plate = make_box(400.0, 400.0, 6.0, 1);
-        let e = fillet_gaps(&plate, 1.0, 0.0, 5).unwrap_err();
+    fn fillet_gaps_tiles_a_part_too_big_for_one_grid_and_refuses_only_past_its_work_limit() {
+        // A post on a plate with a sharp join. Checked in one grid, and again in tiles small enough to cut it, the
+        // volume found and the number of gaps agree.
+        let mut plate = make_box(60.0, 60.0, 6.0, 1);
+        plate.translate(Vec3::new(0.0, 0.0, 3.0));
+        let mut post = crate::primitives::make_cylinder(6.0, 30.0, 64, 2);
+        post.translate(Vec3::new(1.3, 0.7, 20.0));
+        let m = crate::boolean::boolean_op(&plate, &post, crate::boolean::BoolOp::Union, None, 3).unwrap();
+        let whole = fillet_gaps(&m, 3.0, 0.0, 5).unwrap();
+        let tiled = fillet_gaps_limited(&m, 3.0, 0.0, 5, (50_000, 40_000, usize::MAX)).unwrap();
+        assert_eq!(whole.count, tiled.count, "{whole:?} vs {tiled:?}");
+        assert!((whole.total_volume - tiled.total_volume).abs() < 0.02 * whole.total_volume, "{} vs {}", whole.total_volume, tiled.total_volume);
+        // A big plate used to be refused as too coarse for r = 1 (auto spacing is capped at longest/220); it is now
+        // checked at the spacing the radius needs, as long as the work stays under the limit.
+        let big = make_box(400.0, 400.0, 6.0, 1);
+        let e = fillet_gaps_limited(&big, 1.0, 0.0, 5, (MAX_VOXELS, MAX_VOXELS / 4, 1_000_000)).unwrap_err();
+        assert!(e.contains("over the limit"), "{e}");
+        // An explicit voxel coarser than r/3 is refused, not silently reported as clean.
+        let e = fillet_gaps(&make_box(20.0, 20.0, 6.0, 1), 1.0, 0.8, 5).unwrap_err();
         assert!(e.contains("under 3 grid cells"), "{e}");
-        // An explicit voxel coarser than r/3 is refused too, not silently reported as clean.
-        assert!(fillet_gaps(&make_box(20.0, 20.0, 6.0, 1), 1.0, 0.8, 5).is_err());
         // A voxel so small that size/h overflows usize must be an error, not a wrapped grid.
         assert!(offset_mesh(&make_box(10.0, 10.0, 10.0, 1), 1.0, 1e-18, false, 1).is_err());
+        assert!(fillet_gaps(&make_box(10.0, 10.0, 10.0, 1), 1.0, 1e-18, 5).is_err());
     }
 
     #[test]

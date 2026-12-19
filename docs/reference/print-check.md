@@ -93,10 +93,10 @@ are ignored, and the report says so in a `single mesh input` warning instead of 
 
 Reports every inside corner or narrow slot sharper than the given radius. A join with a fillet of at least that
 radius passes; elsewhere the check finds what a fillet of that radius would add and where. It builds a distance
-field of each part (grid spacing a quarter of the radius, never finer than 1/220 of the part's longest side), so
-use a radius of at least three grid cells. When the grid cannot resolve the radius (a very large part, or a radius
-under three cells) or the part is not watertight, the check reports `fillet check skipped` and says why, rather than
-passing.
+field of each part at a grid spacing of a quarter of the radius. A part too big for one grid is checked in tiles on
+the same grid (the result does not depend on the tiling), up to two billion grid nodes in all; past that, or with an
+explicit `voxel` coarser than a third of the radius, or when the part is not watertight, the check reports `fillet
+check skipped` and says why, rather than passing.
 
 ```text
 join sharper than a 1.50 mm fillet near (46.5, 46.6, 1010.9): a fillet would add 4.1 mm^3 (1 of 74 sharp joins, voxel 0.57 mm)
