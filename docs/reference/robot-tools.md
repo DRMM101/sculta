@@ -52,6 +52,10 @@ overlap by design. Exit code `0` if every sweep is clear, `3` if any collides. M
 Cost: static parts are prepared once; each sample flattens the moving parts. About 1M faces in three parts, 37
 samples plus bisection: 4.3 s and 0.57 GiB including load.
 
+## `scene` (`sculta-print scene`, MCP `print_scene`)
+
+Lists the parts of a scene so nothing about it is guessed: each part's name, bounding box (`min`, `max`, `size`, `centre`, mm, world), face count, whether it is watertight and its volume, and the box of the whole scene. Read joint origins, route points, sites and keep-outs from it. An unknown part name in any tool now answers with the scene's part names.
+
 ## `joints` (`sculta-print joints`, MCP `print_joints`)
 
 Checks a joint tree against the geometry and reports the static load each joint holds, before the joints are trusted by `sweep`, `robot`, `skin`, `harness` and `assembly`.

@@ -7,6 +7,7 @@
 pub mod assembly;
 pub mod diff;
 pub mod joints;
+pub mod scene_info;
 pub mod skin;
 pub mod bvh;
 pub mod dfm;

@@ -73,6 +73,7 @@ fn print_help() {
            sculta-print harness <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print plan <input|-> --spec <file.json> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print skin <input|-> --spec <file.json> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print scene <input|-> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print diff <before.json> <after.json> [--rel-tol <f64>] [--abs-tol <f64>]\n\
            sculta-print joints <input|-> --spec <file.json> [--unit m|mm|auto] [--scale <f64>] [--material <id>] [--max-faces <n>]\n\
            sculta-print assembly <input|-> [--spec <file.json>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
@@ -967,6 +968,33 @@ fn run_skin(args: &[String]) -> Result<ExitCode, CliErr> {
     Ok(if rep.ok { ExitCode::Ok } else { ExitCode::DfmFail })
 }
 
+fn run_scene(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut common = CommonFlags::default();
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        if parse_common_flag(flag, inline, args, &mut i, &mut common)? {
+            continue;
+        }
+        if raw != "-" && raw.starts_with('-') {
+            return Err(CliErr::usage(format!("unknown flag '{raw}' for scene")));
+        }
+        if common.input.is_some() {
+            return Err(CliErr::usage(format!("unexpected positional argument '{raw}'")));
+        }
+        common.input = Some(raw.to_string());
+        i += 1;
+    }
+    let input_arg = common.input.as_deref().ok_or_else(|| CliErr::usage("missing <input> path (or '-' for stdin)"))?;
+    let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
+    let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
+    let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
+    let rep = mm_input.scene_info().map_err(CliErr::usage)?;
+    println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| CliErr::usage(format!("json serialization failed: {e}")))?);
+    Ok(ExitCode::Ok)
+}
+
 fn run_diff(args: &[String]) -> Result<ExitCode, CliErr> {
     let (mut files, mut rel, mut abs) = (Vec::new(), 0.01, 1e-9);
     let mut i = 0;
@@ -1640,6 +1668,7 @@ fn run() -> Result<ExitCode, CliErr> {
         "assembly" => run_assembly(&args[1..]),
         "joints" => run_joints(&args[1..]),
         "diff" => run_diff(&args[1..]),
+        "scene" => run_scene(&args[1..]),
         "skin" => run_skin(&args[1..]),
         "thickness" => run_thickness(&args[1..]),
         "orient" => run_orient(&args[1..]),

@@ -31,7 +31,7 @@ impl crate::LoadedInput {
                 .placed_nodes()
                 .find(|n| n.name == p)
                 .map(|n| n.world_mesh().into_owned())
-                .ok_or_else(|| format!("no part named '{p}'")),
+                .ok_or_else(|| format!("no part named '{p}' (the scene's parts: {})", s.placed_nodes().map(|n| n.name.to_string()).collect::<Vec<_>>().join(", "))),
             (crate::LoadedGeometry::Scene(s), None) => {
                 let mut it = s.placed_nodes();
                 match (it.next(), it.next()) {

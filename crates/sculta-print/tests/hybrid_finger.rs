@@ -386,3 +386,20 @@ fn test_joints_check_flags_a_stray_origin_and_reports_the_gravity_torque_of_a_ho
     assert_ne!(code, 0);
     assert!(out.to_string().contains("a joint should sit where"), "{out}");
 }
+
+#[test]
+fn test_scene_lists_parts_and_an_unknown_part_error_names_them() {
+    let d = Dir::new();
+    let scene = d.write("two.sculta", "base = box(20, 20, 10, at=(0, 0, 5))\narm = box(40, 10, 10, at=(30, 0, 5))\n");
+    let v = ok(&["scene", &scene, "--unit", "mm"]);
+    let parts = v["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "{v}");
+    let arm = parts.iter().find(|p| p["name"] == "arm").expect("arm listed");
+    assert!((arm["size"][0].as_f64().unwrap() - 40.0).abs() < 1e-6 && (arm["centre"][0].as_f64().unwrap() - 30.0).abs() < 1e-6, "{arm}");
+    assert_eq!(arm["watertight"], true);
+    assert!((arm["volume_mm3"].as_f64().unwrap() - 4000.0).abs() < 1.0, "{arm}");
+    assert!((v["max"][0].as_f64().unwrap() - 50.0).abs() < 1e-6, "{v}");
+    let (code, out, err) = run(&["thickness", &scene, "--part", "ghost", "--unit", "mm"]);
+    assert_ne!(code, 0);
+    assert!(format!("{out}{err}").contains("base, arm") || format!("{out}{err}").contains("arm, base"), "{out}{err}");
+}
