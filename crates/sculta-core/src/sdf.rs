@@ -1342,7 +1342,7 @@ pub struct PatchSpec {
 /// side, so the soft material is locked into the rigid one by its shape and not glued. Both run through the patch as
 /// connected networks. Union the result with the rigid solid and take it out of the soft one. Returns the patch and
 /// the voxel size used.
-pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(PolyMesh, f64), String> {
+pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32, follow: Option<&PolyMesh>) -> Result<(PolyMesh, f64), String> {
     let PatchSpec { origin, frame: (fu, fv, fn_), shape, cell, depth, reach, phase, end_cut } = *spec;
     let (hx, hy) = match shape {
         PatchShape::Rect { half } => (half[0], half[1]),
@@ -1357,11 +1357,12 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(Pol
     if hx.min(hy) < cell * 0.5 {
         return Err("blend: the patch must be at least one cell across".into());
     }
-    // Bounds of the prism the patch fills.
+    // Bounds of the prism the patch fills; a curved surface can sit above or below the plane, so it gets slack.
+    let slack = if follow.is_some() { 0.5 * depth.max(reach) } else { 0.0 };
     let mut bb = Aabb::empty();
     for &x in &[-hx, hx] {
         for &y in &[-hy, hy] {
-            for &z in &[-reach, depth] {
+            for &z in &[-reach - slack, depth + slack] {
                 bb.include(origin + fu * x + fv * y + fn_ * z);
             }
         }
@@ -1370,20 +1371,28 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(Pol
     let (h, auto) = pick_voxel(&bb, voxel, cell, 0.1);
     let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("blend: {e}"))?;
     let [nx, ny, nz] = grid.n;
+    let sdf = match follow {
+        Some(m) => Some(mesh_field(&grid, m, depth.max(reach) + 3.0 * h).map_err(|e| format!("blend: {e}"))?.f),
+        None => None,
+    };
+    if let Some(f) = &sdf {
+        probe_rigid_depth(f, &grid, (origin, fu, fv, fn_), shape, (hx, hy), (depth, reach, slack))?;
+    }
     let mut f = vec![0f32; nx * ny * nz];
     let mut seed = vec![0u8; nx * ny * nz];
     let two_pi = std::f64::consts::TAU;
     for (i, v) in f.iter_mut().enumerate() {
         let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
         let q = grid.point(x, y, z) - origin;
-        let (lx, ly, lz) = (q.dot(fu), q.dot(fv), q.dot(fn_));
+        let (lx, ly, plane_z) = (q.dot(fu), q.dot(fv), q.dot(fn_));
         let foot = match shape {
             PatchShape::Rect { .. } => (lx.abs() - hx).max(ly.abs() - hy),
             PatchShape::Round { radius } => lx.hypot(ly) - radius,
         };
+        let lz = sdf.as_ref().map_or(plane_z, |d| surface_depth(d[i], plane_z, slack, h));
         seed[i] = u8::from(lz <= 0.0);
         let band = foot.max(-reach - lz).max(lz - depth);
-        let pw = phase.map_or(Vec3::new(lx, ly, lz), |o| grid.point(x, y, z) - o);
+        let pw = phase.map_or(Vec3::new(lx, ly, plane_z), |o| grid.point(x, y, z) - o);
         let (a, b, c) = (two_pi * pw.x / cell, two_pi * pw.y / cell, two_pi * pw.z / cell);
         let g = a.sin() * b.cos() + b.sin() * c.cos() + c.sin() * a.cos();
         // Rigid where g is above the cut: the cut climbs from below every value (all rigid) at the surface to above
@@ -1395,12 +1404,28 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32) -> Result<(Pol
     // The network thins out going up and can pinch off into rigid lumps floating in the soft side: keep what is joined
     // to the rigid surface.
     drop_islands(&mut f, &seed, 1, grid.n, grid.h);
-    drop(seed);
+    drop((seed, sdf));
     let m = extract(&f, &grid, op_id, "blend", None, false).map_err(|e| format!("blend: {e}"))?;
     if !crate::invariants::MeshInvariants::compute(&m).is_valid_solid() {
         return Err("blend: the weave did not come out as a closed solid; try another voxel size or cell".into());
     }
     Ok((m, grid.h))
+}
+
+/// Depth into the soft side from a sampled signed distance to the rigid surface (`d`, negative inside it).
+/// Nodes that sit on the surface (a flat face on the grid) are snapped to exactly zero, as the flat path has them: float
+/// noise of either sign there would leave the nets with a ragged, non-manifold meeting plane. Far on the wrong side of
+/// the plane (more than `slack`), the distance to some other face of the rigid solid must not read as depth: fall back
+/// to the plane there, which puts those nodes outside the zone.
+fn surface_depth(d: f32, plane_z: f64, slack: f64, h: f64) -> f64 {
+    let d = f64::from(d);
+    if d.abs() < 1e-3 * h {
+        0.0
+    } else if (d > 0.0 && plane_z < -slack) || (d < 0.0 && plane_z > slack) {
+        plane_z
+    } else {
+        d
+    }
 }
 
 /// The two-sided version of [`blend_patch_mesh`]: one gyroid field runs across the interface, from all rigid `back` mm
@@ -1493,18 +1518,7 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
         // Depth into the soft side: from the plane, or from the rigid surface when following it.
         // Nodes that sit on the surface (a flat face on the grid) are snapped to exactly zero, as the flat path has them:
         // float noise of either sign there would leave the two nets with a ragged, non-manifold meeting plane.
-        let lz = sdf.as_ref().map_or(plane_z, |f| {
-            let d = f64::from(f[i]);
-            // Far on the wrong side of the plane (more than the slack), the distance to some other face of the rigid
-            // solid must not read as depth: fall back to the plane there, which puts those nodes outside the zone.
-            if d.abs() < 1e-3 * h {
-                0.0
-            } else if (d > 0.0 && plane_z < -slack) || (d < 0.0 && plane_z > slack) {
-                plane_z
-            } else {
-                d
-            }
-        });
+        let lz = sdf.as_ref().map_or(plane_z, |f| surface_depth(f[i], plane_z, slack, h));
         // Soft net: its flat top at the plane, or with an infill the stitch sheet standing up in the infill (a finger that
         // stops a voxel under the plane without reaching the sheet is a sealed pocket under a skin of bone).
         let soft_from = if sheet.is_some() { 0.0 } else { -2.5 * grid.h };

@@ -161,20 +161,19 @@ pub fn add_blend(rigid: &PolyMesh, soft: &PolyMesh, blend: &Blend, op_id: u32) -
             (Some(o), (0.5 * i.strut * std::f64::consts::TAU * 1.2 / i.cell).min(1.5))
         }
     };
-    if blend.follow_surface && !blend.two_sided {
-        return Err("blend: follow_surface needs two_sided".into());
-    }
     if blend.two_sided {
         return add_two_sided(rigid, soft, blend, (o, n, shape, footprint, cell, depth), (phase, end_cut), op_id);
     }
     // The weave reaches back into the rigid solid by half a cell so the two join over some depth.
     let spec = PatchSpec { origin: o, frame: frame(n), shape, cell, depth, reach: (cell * 0.5).max(0.5), phase, end_cut };
-    let (patch, voxel) = blend_patch_mesh(&spec, blend.voxel, op_id)?;
+    let (patch, voxel) = blend_patch_mesh(&spec, blend.voxel, op_id, blend.follow_surface.then_some(rigid))?;
     let new_rigid = boolean_op(rigid, &patch, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
     let gained = vol(&new_rigid) - vol(rigid);
     let new_soft = boolean_op(soft, &patch, BoolOp::Difference, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
     let taken = vol(soft) - vol(&new_soft);
     let slab = footprint * depth;
+    // A weave that follows a curved surface is cut at the iso-surface of a sampled field, a fraction of a voxel off the mesh.
+    let sliver = if blend.follow_surface { 0.02 * voxel * footprint } else { 0.0 };
     // Rooted: the patch has to run into the rigid solid, or the site is not on its surface.
     let inside = vol(&patch) - gained;
     if inside < footprint * spec.reach * 0.3 {
@@ -185,7 +184,7 @@ pub fn add_blend(rigid: &PolyMesh, soft: &PolyMesh, blend: &Blend, op_id: u32) -
     let filled = if blend.infill.is_some() {
         taken > slab * 0.02 && gained > slab * 0.05
     } else {
-        gained - taken <= 0.5 + 1e-5 * slab && gained >= slab * 0.05
+        gained - taken <= 0.5 + 1e-5 * slab + sliver && gained >= slab * 0.05
     };
     if !filled {
         return Err("blend: the soft solid does not fill the whole patch (it must be at least `depth` deep and wide here)".into());
@@ -570,8 +569,15 @@ mod tests {
         assert!(rep.rigid_share_pct > 8.0 && rep.rigid_share_pct < 45.0, "{}", rep.rigid_share_pct);
         // Soft reaches into the sphere and rigid out of it at the pole.
         assert!(s2.aabb().min.z < 17.0 && r2.aabb().max.z > 22.0);
-        // Following needs two_sided.
-        assert!(add_blend(&rigid, &soft, &Blend { two_sided: false, ..mk(true) }, 3).is_err());
+        // A one-sided weave follows the curved surface too, so its depth is measured from the sphere and not the plane.
+        let one = |follow: bool| Blend { two_sided: false, ..mk(follow) };
+        let (r3, s3, rep1) = add_blend(&rigid, &soft, &one(true), 3).unwrap();
+        let (_, _, flat) = add_blend(&rigid, &soft, &one(false), 3).unwrap();
+        // The flat plane reaches `depth` into the soft dips at the corners of the patch; following counts from the sphere.
+        assert!(rep1.volume_mm3 > 0.0 && rep1.volume_mm3 < flat.volume_mm3 * 0.95, "following {} vs flat {}", rep1.volume_mm3, flat.volume_mm3);
+        assert!(MeshInvariants::compute(&r3).is_valid_solid() && MeshInvariants::compute(&s3).is_valid_solid());
+        assert!((vol(&rigid) + vol(&soft) - vol(&r3) - vol(&s3)).abs() < 1.0 + 1e-5 * vol(&rigid));
+        assert!(r3.aabb().max.z > 22.0, "rigid reaches {}", r3.aabb().max.z);
     }
 
     #[test]
