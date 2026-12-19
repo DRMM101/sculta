@@ -236,7 +236,7 @@ fn add_two_sided(
     }
     let mut new_rigid = boolean_op(&rigid_cut, &rigid_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
     if infill {
-        drop_loose_shells(&mut new_rigid, crate::boolean::connected_face_groups(rigid).len(), 2.0 * voxel * footprint);
+        drop_loose_shells(&mut new_rigid, rigid, 2.0 * voxel * footprint);
     }
     let new_soft = boolean_op(&soft_cut, &soft_net, BoolOp::Union, Some("blend"), op_id).map_err(|e| format!("blend failed: {e}"))?;
     for (name, m) in [("rigid", &new_rigid), ("soft", &new_soft)] {
@@ -333,14 +333,20 @@ fn vol(m: &PolyMesh) -> f64 {
     m.signed_volume().abs()
 }
 
-/// Removes closed shells of at most `max_vol` that the weave left loose, keeping the largest shell and never going
-/// below `keep` shells in all. With an infill the soft fingers stop a voxel under the surface and the stitch sheet
+/// Removes closed shells of at most `max_vol` that the weave left loose, never going below the original part's shell
+/// count and never removing a shell that is the original's own. With an infill the soft fingers stop a voxel under the surface and the stitch sheet
 /// cuts through the skin of rigid material above them, which can leave a plate of that skin standing alone.
-fn drop_loose_shells(m: &mut PolyMesh, keep: usize, max_vol: f64) {
+fn drop_loose_shells(m: &mut PolyMesh, original: &PolyMesh, max_vol: f64) {
     let groups = crate::boolean::connected_face_groups(m);
+    let keep = crate::boolean::connected_face_groups(original).len();
     if groups.len() <= keep {
         return;
     }
+    // A shell whose vertices are all vertices of the original part is the part's own (a boolean leaves untouched
+    // pieces as they were); only shells with a new vertex, made by the weave, can be loose plates.
+    let key = |v: Vec3| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits());
+    let own: std::collections::HashSet<(u64, u64, u64)> = original.verts.iter().map(|&v| key(v)).collect();
+    let is_own = |g: &[usize]| g.iter().all(|&f| m.faces[f].verts.iter().all(|&v| own.contains(&key(m.verts[v]))));
     // Signed volume of one shell from its faces (no copy of the mesh).
     let volume = |g: &[usize]| -> f64 {
         let mut v = 0.0;
@@ -357,7 +363,7 @@ fn drop_loose_shells(m: &mut PolyMesh, keep: usize, max_vol: f64) {
     let mut left = groups.len();
     let mut gone = vec![false; m.faces.len()];
     for &(v, i) in &sized {
-        if left <= keep || v <= 0.0 || v > max_vol {
+        if left <= keep || v <= 0.0 || v > max_vol || is_own(&groups[i]) {
             continue;
         }
         for &f in &groups[i] {

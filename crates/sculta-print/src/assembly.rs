@@ -228,9 +228,18 @@ type Removal = (usize, Vec3, Option<(Vec3, f64)>);
 /// Samples along the first leg of a two-leg path.
 const DOGLEG_SAMPLES: usize = 24;
 
+/// Most clearance tests one part's two-leg search may run before giving up.
+const DOGLEG_BUDGET: usize = 3000;
+
 /// A way out for a part with no straight one: slide along `d1` for `len`, then free along `d2`, against `others`.
 fn dogleg_path(p: &PolyMesh, others: &[(&PolyMesh, &PreparedMesh)], dirs: &[Vec3], reach: f64, min_step: f64) -> Option<(Vec3, f64, Vec3)> {
-    let clear = |m: &PolyMesh, d: Vec3, r: f64| others.iter().all(|(q, prep)| slides_clear(m, q, prep, d, r, min_step));
+    // Each clearance test is a slide against every other part; a fixed budget keeps a large stuck scene from running
+    // for minutes (and keeps the answer the same every run).
+    let tests = std::cell::Cell::new(0usize);
+    let clear = |m: &PolyMesh, d: Vec3, r: f64| {
+        tests.set(tests.get() + 1);
+        tests.get() <= DOGLEG_BUDGET && others.iter().all(|(q, prep)| slides_clear(m, q, prep, d, r, min_step))
+    };
     for &d1 in dirs {
         // How far it goes along d1 before something stops it.
         if !clear(p, d1, min_step) {
