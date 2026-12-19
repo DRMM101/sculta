@@ -693,7 +693,7 @@ pub struct FilletReport {
 /// fillet of at least `r` adds nothing. Resolution-limited: `r` should be at least ~3 voxels, and
 /// additions thinner than three quarters of a voxel are ignored as grid noise.
 pub fn fillet_gaps(mesh: &PolyMesh, r: f64, voxel: f64, max_gaps: usize) -> Result<FilletReport, String> {
-    fillet_gaps_limited(mesh, r, voxel, max_gaps, (MAX_VOXELS, MAX_VOXELS / 4, 2_000_000_000))
+    fillet_gaps_limited(mesh, r, voxel, max_gaps, (MAX_VOXELS, MAX_VOXELS / 4, 400_000_000))
 }
 
 /// [`fillet_gaps`] with its size limits explicit: `(nodes in one grid, nodes in one tile, nodes in all tiles)`. A part
@@ -734,7 +734,7 @@ fn fillet_gaps_limited(mesh: &PolyMesh, r: f64, voxel: f64, max_gaps: usize, lim
     let mut core = n_all.map(|n| n.max(1));
     if total > single_max {
         loop {
-            let nodes: usize = core.iter().map(|&c| (c + 2 * ring).min(usize::MAX / 4)).product();
+            let nodes = core.iter().fold(1usize, |acc, &c| acc.saturating_mul(c.saturating_add(2 * ring)));
             if nodes <= tile_max || core.iter().all(|&c| c <= 1) {
                 break;
             }
@@ -1437,7 +1437,7 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32, follow: Option
         return Err("blend: the patch must be at least one cell across".into());
     }
     // Bounds of the prism the patch fills; a curved surface can sit above or below the plane, so it gets slack.
-    let slack = if follow.is_some() { 0.5 * depth.max(reach) } else { 0.0 };
+    let slack = if follow.is_some() { (0.5 * depth.max(reach)).max(reach) } else { 0.0 };
     let mut bb = Aabb::empty();
     for &x in &[-hx, hx] {
         for &y in &[-hy, hy] {

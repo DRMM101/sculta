@@ -341,10 +341,15 @@ fn drop_loose_shells(m: &mut PolyMesh, keep: usize, max_vol: f64) {
     if groups.len() <= keep {
         return;
     }
-    let volume = |g: &[usize]| {
-        let mut part = m.clone();
-        part.faces = g.iter().map(|&f| m.faces[f].clone()).collect();
-        part.signed_volume()
+    // Signed volume of one shell from its faces (no copy of the mesh).
+    let volume = |g: &[usize]| -> f64 {
+        let mut v = 0.0;
+        for &fi in g {
+            for [a, b, c] in m.triangulate_face(fi) {
+                v += m.verts[a].dot(m.verts[b].cross(m.verts[c]));
+            }
+        }
+        v / 6.0
     };
     let mut sized: Vec<(f64, usize)> = groups.iter().enumerate().map(|(i, g)| (volume(g), i)).collect();
     // Smallest first; only closed positive shells can be loose plates (a negative one is a void, not for this to remove).

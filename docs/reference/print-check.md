@@ -94,7 +94,7 @@ are ignored, and the report says so in a `single mesh input` warning instead of 
 Reports every inside corner or narrow slot sharper than the given radius. A join with a fillet of at least that
 radius passes; elsewhere the check finds what a fillet of that radius would add and where. It builds a distance
 field of each part at a grid spacing of a quarter of the radius. A part too big for one grid is checked in tiles on
-the same grid (the result does not depend on the tiling), up to two billion grid nodes in all; past that, or with an
+the same grid (the result does not depend on the tiling), up to 400 million grid nodes in all; past that, or with an
 explicit `voxel` coarser than a third of the radius, or when the part is not watertight, the check reports `fillet
 check skipped` and says why, rather than passing.
 

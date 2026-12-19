@@ -701,6 +701,9 @@ impl crate::LoadedInput {
                     continue;
                 }
                 let speed = m.speed_mm_s.unwrap_or(spec.speed_mm_s);
+                if !(speed.is_finite() && speed > 0.0) {
+                    return Err(format!("plan: speed_mm_s for '{}' must be above zero", m.name));
+                }
                 for l in 0..layers {
                     let a = sect[mi][l];
                     if a <= MIN_SECTION_MM2 {
