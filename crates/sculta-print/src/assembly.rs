@@ -276,8 +276,14 @@ type Removal = (usize, Vec3, Option<(Vec3, f64)>);
 /// Samples along the first leg of a two-leg path.
 const DOGLEG_SAMPLES: usize = 24;
 
-/// Most clearance tests one part's two-leg search may run before giving up.
+/// Most clearance tests one part's two-leg search may run before giving up. A test is charged by the part's size (see
+/// `DOGLEG_FACES_PER_TEST`), so the budget is work, not a count of tests.
 const DOGLEG_BUDGET: usize = 3000;
+
+/// Faces of the moving part that one budget test pays for. A slide test costs about as many surface samples as the part
+/// has faces, so a scanned part of 800 000 faces uses up the budget 400 times faster than a part of 2000: without this
+/// a stuck dense scene ran for minutes (128 real anatomical parts: over 9 minutes, 8 GB) while boxes took milliseconds.
+const DOGLEG_FACES_PER_TEST: usize = 2000;
 
 /// Most clearance tests all two-leg searches of one plan may run between them: with hundreds of parts stuck, trying
 /// every one of them would take minutes, so the search gives up (and the parts are reported stuck) past this.
@@ -288,9 +294,10 @@ fn dogleg_path(p: Body, others: &[Body], dirs: &[Vec3], reach: f64, min_step: f6
     // Each clearance test is a slide against every other part; a fixed budget keeps a large stuck scene from running
     // for minutes (and keeps the answer the same every run).
     let tests = std::cell::Cell::new(0usize);
+    let cost = (p.mesh.faces.len() / DOGLEG_FACES_PER_TEST).max(1);
     let clear = |start: Vec3, d: Vec3, r: f64| {
-        tests.set(tests.get() + 1);
-        total.set(total.get().saturating_sub(1));
+        tests.set(tests.get() + cost);
+        total.set(total.get().saturating_sub(cost));
         tests.get() <= DOGLEG_BUDGET && total.get() > 0 && others.iter().all(|q| slides_clear_from(p, start, *q, d, r, min_step))
     };
     for &d1 in dirs {
@@ -587,6 +594,9 @@ impl crate::LoadedInput {
         let mut scene = sculta_core::scene::Scene::new();
         // The parts are only measured here: a unit made of several touching parts is not one clean solid.
         scene.strict_manifold = false;
+        // The parent scene already accepted these meshes under the user's face budget; a fresh scene would apply the
+        // default 200 000 and refuse any dense part (a scanned bone) that the whole-scene plan took.
+        scene.max_faces_per_part = 0;
         for (n, m) in parts {
             scene.set_part(n, m).map_err(|e| format!("assembly: {e}"))?;
         }

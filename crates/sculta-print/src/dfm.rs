@@ -205,8 +205,8 @@ fn audit_parts_separately(
         first = false;
     }
     if com_weight > 0.0 {
-        for k in 0..3 {
-            stats.com_mm[k] /= com_weight;
+        for c in &mut stats.com_mm {
+            *c /= com_weight;
         }
     } else {
         stats.com_mm = [0.0; 3];
