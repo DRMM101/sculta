@@ -418,3 +418,21 @@ fn test_scene_lists_parts_and_an_unknown_part_error_names_them() {
     assert_ne!(code, 0);
     assert!(format!("{out}{err}").contains("base, arm") || format!("{out}{err}").contains("arm, base"), "{out}{err}");
 }
+
+#[test]
+fn test_plan_leaves_unprinted_parts_out_and_still_requires_a_material_for_the_rest() {
+    let d = Dir::new();
+    let scene = d.write("servo.sculta", "bone = box(30, 12, 10, at=(0, 0, 5))\nservo = box(10, 8, 6, at=(0, 0, 8))\n");
+    let plain = d.write("plain.json", r#"{"materials":[{"name":"PLA","parts":["bone"]}]}"#);
+    let (code, out, err) = run(&["plan", &scene, "--spec", &plain, "--unit", "mm"]);
+    assert_ne!(code, 0, "the servo has no material: {out}{err}");
+    assert!(format!("{out}{err}").contains("servo"), "{out}{err}");
+    let skip = d.write("skip.json", r#"{"materials":[{"name":"PLA","parts":["bone"]}],"unprinted":["servo"]}"#);
+    let v = ok(&["plan", &scene, "--spec", &skip, "--unit", "mm"]);
+    assert_eq!(v["materials"].as_array().unwrap().len(), 1, "{v}");
+    assert!((v["materials"][0]["sliced_volume_mm3"].as_f64().unwrap() - 3600.0).abs() < 36.0, "only the bone is sliced: {v}");
+    let both = d.write("both.json", r#"{"materials":[{"name":"PLA","parts":["bone","servo"]}],"unprinted":["servo"]}"#);
+    assert_ne!(run(&["plan", &scene, "--spec", &both, "--unit", "mm"]).0, 0);
+    let ghost = d.write("ghost.json", r#"{"materials":[{"name":"PLA","parts":["bone"]}],"unprinted":["ghost"]}"#);
+    assert_ne!(run(&["plan", &scene, "--spec", &ghost, "--unit", "mm"]).0, 0);
+}

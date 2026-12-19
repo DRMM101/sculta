@@ -101,6 +101,10 @@ pub struct PlanSpec {
     pub slice: bool,
     #[serde(default)]
     pub pauses: Vec<PlanPause>,
+    /// Scene parts that are not printed (a servo or a wire modelled as a part, dropped in at a pause): left out of the
+    /// layers, swaps and volumes, and not required to have a material.
+    #[serde(default)]
+    pub unprinted: Vec<String>,
     /// Override the printer's purge per swap, mm^3.
     #[serde(default)]
     pub purge_mm3_per_swap: Option<f64>,
@@ -388,10 +392,20 @@ impl crate::LoadedInput {
         if !(lh.is_finite() && lh > 0.0) {
             return Err("plan: layer height must be above zero".into());
         }
-        let scene_parts = crate::harness::part_names(self);
+        let all_parts = crate::harness::part_names(self);
+        if let Some(u) = spec.unprinted.iter().find(|u| !all_parts.contains(u)) {
+            return Err(format!("plan: unprinted names '{u}', which is not in the scene"));
+        }
+        let scene_parts: Vec<String> = all_parts.into_iter().filter(|p| !spec.unprinted.contains(p)).collect();
+        if scene_parts.is_empty() {
+            return Err("plan: every part is marked unprinted".into());
+        }
         let mut mat_of: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
         for (mi, m) in spec.materials.iter().enumerate() {
             for p in &m.parts {
+                if spec.unprinted.contains(p) {
+                    return Err(format!("plan: part '{p}' is both unprinted and listed under material '{}'", m.name));
+                }
                 if !scene_parts.contains(p) {
                     return Err(format!("plan: material '{}' names part '{p}', which is not in the scene", m.name));
                 }
