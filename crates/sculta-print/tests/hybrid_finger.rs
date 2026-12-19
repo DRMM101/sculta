@@ -81,6 +81,11 @@ fn test_synthetic_finger_builds_end_to_end_inside_the_time_budget() {
     assert!(h["report"]["warnings"].as_array().unwrap().is_empty(), "{h}");
     let trunk = &h["report"]["segments"][0];
     assert!(trunk["fill_pct"].as_f64().unwrap() < 40.0 && trunk["slack"]["tightest_bend_mm"].as_f64().unwrap() >= 6.0, "{trunk}");
+    // The wire's length changes as the joint turns: that is the tendon's lever, and the stroke is what it pulls through.
+    let sl = &trunk["slack"];
+    let (arm, peak, stroke) = (sl["moment_arm_mm"].as_f64().unwrap(), sl["peak_moment_arm_mm"].as_f64().unwrap(), sl["stroke_mm"].as_f64().unwrap());
+    assert!(arm > 0.0 && peak >= arm - 1e-9, "{sl}");
+    assert!((stroke - (sl["length_max_mm"].as_f64().unwrap() - sl["length_min_mm"].as_f64().unwrap())).abs() < 1e-9, "{sl}");
 
     // 3. Servo pocket (a drop-in component) and a wire exit hole in the proximal bone.
     let feat = json!({"ops": [
@@ -143,10 +148,16 @@ fn test_synthetic_finger_builds_end_to_end_inside_the_time_budget() {
     assert_ne!(run(&["assembly", &s5, "--spec", &bad, "--unit", "mm"]).0, 0);
 
     // 9. Print plan, wall check, URDF export and stiffness estimate.
-    let plan_body = r#"{"materials":[{"name":"PLA","parts":["bone_p","bone_d"]},{"name":"TPU","parts":["fat","skin"],"soft":true,"tear_min_wall_mm":0.8}],"layer_height":0.2,"pauses":[{"after_layer":25,"note":"drop in the servo"}]}"#;
+    let plan_body = r#"{"materials":[{"name":"PLA","parts":["bone_p","bone_d"]},{"name":"TPU","parts":["fat","skin"],"soft":true,"tear_min_wall_mm":0.8}],"layer_height":0.2,"pauses":[{"after_layer":25,"note":"drop in the servo"},{"at_z_mm":3.0,"note":"by height"}]}"#;
     let plan = d.write("plan.json", plan_body);
     let p = ok(&["plan", &s5, "--spec", &plan, "--unit", "mm"]);
     assert!(p["swap_count"].as_u64().unwrap() > 0, "a woven interface has to swap materials layer by layer: {p}");
+    // A pause given as a height lands on the first layer boundary at or above it, whatever the layer height.
+    let by_height = p["pauses"].as_array().unwrap().iter().find(|q| q["note"] == "by height").expect("the height pause");
+    let z = by_height["z_mm"].as_f64().unwrap();
+    assert!((3.0 - 1e-6..3.0 + 0.2 + 1e-6).contains(&z), "pause at z {z}");
+    let both = d.write("plan_both.json", &plan_body.replace("{\"at_z_mm\":3.0,", "{\"at_z_mm\":3.0,\"after_layer\":5,"));
+    assert_ne!(run(&["plan", &s5, "--spec", &both, "--unit", "mm"]).0, 0, "after_layer and at_z_mm together are refused");
     // Thicker layers through the weave zone (z 2.5 to 7.5) cut the swaps there; overlapping zones are refused.
     let zoned = d.write("plan_zoned.json", &plan_body.replace("\"pauses\"", "\"layer_zones\":[{\"z_from\":2.5,\"z_to\":7.5,\"layer_height\":0.4}],\"pauses\""));
     let pz = ok(&["plan", &s5, "--spec", &zoned, "--unit", "mm"]);
@@ -345,4 +356,33 @@ fn test_assembly_finds_a_two_leg_path_for_a_pin_in_an_l_shaped_tunnel() {
     assert!((9.0..=10.6).contains(&dist), "{cage}");
     assert!(v["order"][0].get("then").is_none(), "the pin is a straight slide: {v}");
     assert!(v["warnings"].to_string().contains("two-leg"), "{v}");
+}
+
+#[test]
+fn test_joints_check_flags_a_stray_origin_and_reports_the_gravity_torque_of_a_horizontal_link() {
+    let d = Dir::new();
+    // An upright post (base) and a 100 mm arm (arm) lying along +x, hinged about y at the post's top.
+    let scene = d.write("arm.sculta", "base = box(20, 20, 40, at=(0, 0, 0))\narm = box(100, 10, 10, at=(60, 0, 25))\n");
+    let good = d.write(
+        "good.json",
+        &json!({"joints": {"joints": [{"name": "elbow", "type": "revolute", "parent": "base", "child": "arm", "origin": [10, 0, 20], "axis": [0, 1, 0], "lower": -90, "upper": 90}]}, "density_g_cm3": 1.0}).to_string(),
+    );
+    let v = ok(&["joints", &scene, "--spec", &good, "--unit", "mm"]);
+    assert_eq!(v["ok"], true, "{v}");
+    let j = &v["joints"][0];
+    // 100 x 10 x 10 mm at 1 g/cm3 is 10 g; its centre is 50 mm from the hinge: m g r = 0.01 kg * 9.80665 * 50 mm.
+    let want = 0.01 * 9.80665 * 50.0;
+    let rest = j["samples"].as_array().unwrap().iter().min_by(|a, b| a["q"].as_f64().unwrap().abs().total_cmp(&b["q"].as_f64().unwrap().abs())).unwrap();
+    assert!((rest["load"].as_f64().unwrap().abs() - want).abs() < 0.02 * want, "{rest} vs {want}");
+    assert!((j["carried_mass_g"].as_f64().unwrap() - 10.0).abs() < 0.1, "{j}");
+    // Swinging the arm 90 degrees up or down puts its weight on the axis: the peak is at the horizontal pose.
+    assert!(j["peak_at"].as_f64().unwrap().abs() < 10.0, "{j}");
+    // An origin 30 mm away from where the parts meet is flagged and fails the check.
+    let bad = d.write(
+        "bad.json",
+        &json!({"joints": {"joints": [{"name": "elbow", "type": "revolute", "parent": "base", "child": "arm", "origin": [10, 30, 20], "axis": [0, 1, 0], "lower": -90, "upper": 90}]}}).to_string(),
+    );
+    let (code, out, _) = run(&["joints", &scene, "--spec", &bad, "--unit", "mm"]);
+    assert_ne!(code, 0);
+    assert!(out.to_string().contains("a joint should sit where"), "{out}");
 }

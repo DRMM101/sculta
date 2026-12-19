@@ -64,8 +64,13 @@ pub struct PlanMaterial {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanPause {
-    /// Pause after this many layers have printed (a component goes in here: see the pocket's `insertion`).
-    pub after_layer: u32,
+    /// Pause after this many layers have printed. Give this or `at_z_mm`.
+    #[serde(default)]
+    pub after_layer: Option<u32>,
+    /// Pause once the print reaches this model height, mm (a pocket's `insertion.pause_z_mm`): the plan finds the layer
+    /// from its own layer heights and zones, so the pause stays right when the layer height changes.
+    #[serde(default)]
+    pub at_z_mm: Option<f64>,
     #[serde(default)]
     pub note: String,
 }
@@ -602,10 +607,21 @@ impl crate::LoadedInput {
         // Pauses.
         let mut pauses = Vec::new();
         for p in &spec.pauses {
-            if p.after_layer as usize > layers {
-                return Err(format!("plan: a pause after layer {} is beyond the last layer ({layers})", p.after_layer));
+            let after = match (p.after_layer, p.at_z_mm) {
+                (Some(n), None) => n as usize,
+                (None, Some(z)) => {
+                    if !z.is_finite() {
+                        return Err("plan: a pause's at_z_mm must be a number".into());
+                    }
+                    // The fewest layers whose top reaches z (a layer's start is the previous one's top).
+                    (0..=layers).find(|&l| layer_start(l) >= z - 1e-6).ok_or_else(|| format!("plan: a pause at z = {z} mm is above the top of the print"))?
+                }
+                _ => return Err("plan: each pause needs exactly one of after_layer and at_z_mm".into()),
+            };
+            if after > layers {
+                return Err(format!("plan: a pause after layer {after} is beyond the last layer ({layers})"));
             }
-            pauses.push(PlannedPause { after_layer: p.after_layer, z_mm: layer_z(p.after_layer as usize), note: p.note.clone() });
+            pauses.push(PlannedPause { after_layer: after as u32, z_mm: layer_z(after), note: p.note.clone() });
         }
         pauses.sort_by_key(|p| p.after_layer);
 

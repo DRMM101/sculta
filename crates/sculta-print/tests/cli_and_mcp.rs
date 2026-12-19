@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (18 tools)
+    // 3. tools/list (19 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_assembly", "print_skin", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_assembly", "print_joints", "print_skin", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601

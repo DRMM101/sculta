@@ -1,0 +1,203 @@
+// Copyright © 2026 D.R.M Manthorpe. All rights reserved.
+// Proprietary and confidential. Unauthorised copying, modification,
+// or distribution is strictly prohibited.
+
+// Joint check: does each joint sit where its two parts actually meet, and what static (gravity) load does it carry
+// over its range. Input is the mm-scaled scene and a joint tree; the mass model is the same one `mass` reports.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sculta_core::component::Insert;
+use sculta_core::kinematics::{Joint, JointKind, KinematicTree};
+use sculta_core::math::Vec3;
+use sculta_core::spatial::clearance;
+use serde::{Deserialize, Serialize};
+
+const G: f64 = 9.80665;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointsSpec {
+    pub joints: KinematicTree,
+    /// Default density, g/cm^3 (the material's when left out).
+    #[serde(default)]
+    pub density_g_cm3: Option<f64>,
+    #[serde(default)]
+    pub part_density: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub inserts: Vec<Insert>,
+    /// Which way gravity pulls (any non-zero vector); default straight down, -z.
+    #[serde(default = "down")]
+    pub gravity: [f64; 3],
+    /// How far the origin may be from either part's surface before it is flagged, mm.
+    #[serde(default = "default_tolerance")]
+    pub tolerance_mm: f64,
+}
+
+fn down() -> [f64; 3] {
+    [0.0, 0.0, -1.0]
+}
+
+fn default_tolerance() -> f64 {
+    2.0
+}
+
+#[derive(Debug, Serialize)]
+pub struct TorqueSample {
+    /// Joint value: degrees (revolute, continuous) or mm (prismatic).
+    pub q: f64,
+    /// Holding torque, N*mm (revolute, continuous) or force, N (prismatic).
+    pub load: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JointCheck {
+    pub joint: String,
+    pub kind: String,
+    pub origin_to_parent_mm: f64,
+    pub origin_to_child_mm: f64,
+    /// The child and everything below it in the tree: what the joint holds up.
+    pub carries: Vec<String>,
+    pub carried_mass_g: f64,
+    /// Peak static load over the range, N*mm for a rotating joint, N for a sliding one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_load: Option<f64>,
+    /// Joint value at the peak.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_at: Option<f64>,
+    pub samples: Vec<TorqueSample>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JointsReport {
+    /// False when any joint has a warning.
+    pub ok: bool,
+    pub joints: Vec<JointCheck>,
+    pub warnings: Vec<String>,
+}
+
+fn v3(a: [f64; 3]) -> Vec3 {
+    Vec3::new(a[0], a[1], a[2])
+}
+
+/// `p` turned `deg` degrees about the line through `o` along unit `k` (Rodrigues).
+fn rotate_about(p: Vec3, o: Vec3, k: Vec3, deg: f64) -> Vec3 {
+    let (s, c) = deg.to_radians().sin_cos();
+    let v = p - o;
+    o + v * c + k.cross(v) * s + k * (k.dot(v) * (1.0 - c))
+}
+
+impl crate::LoadedInput {
+    /// Checks every joint against the geometry and reports the gravity load it holds over its range (mm input).
+    /// Other joints are taken at their rest pose; the load of a joint is that of everything below it in the tree.
+    pub fn joints_check(&self, spec: &JointsSpec, default_density: f64) -> Result<JointsReport, String> {
+        let names: BTreeSet<String> = crate::harness::part_names(self).into_iter().collect();
+        spec.joints.validate(&names)?;
+        if !(spec.tolerance_mm.is_finite() && spec.tolerance_mm >= 0.0) {
+            return Err("joints: tolerance_mm must be zero or more".into());
+        }
+        let g = v3(spec.gravity);
+        if !g.x.is_finite() || !g.y.is_finite() || !g.z.is_finite() || g.len() < 1e-9 {
+            return Err("joints: gravity needs a finite non-zero direction".into());
+        }
+        let gdir = g * (1.0 / g.len());
+        let mass = self.mass_report_with(spec.density_g_cm3.unwrap_or(default_density), &spec.part_density, &spec.inserts)?;
+        let by_name: BTreeMap<&str, (f64, Vec3)> = mass.parts.iter().map(|p| (p.name.as_str(), (p.mass_g, v3(p.com_mm)))).collect();
+        let probe = sculta_core::primitives::make_sphere(0.05, 8, 6, 1);
+        let mut report = Vec::new();
+        for j in &spec.joints.joints {
+            report.push(check_joint(self, spec, j, &by_name, &probe, gdir)?);
+        }
+        let ok = report.iter().all(|c| c.warnings.is_empty());
+        Ok(JointsReport { ok, joints: report, warnings: mass.warnings })
+    }
+}
+
+fn subtree(tree: &KinematicTree, root: &str) -> Vec<String> {
+    let mut out = vec![root.to_string()];
+    let mut i = 0;
+    while i < out.len() {
+        let at = out[i].clone();
+        for j in &tree.joints {
+            if j.parent == at && !out.contains(&j.child) {
+                out.push(j.child.clone());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn check_joint(input: &crate::LoadedInput, spec: &JointsSpec, j: &Joint, by_name: &BTreeMap<&str, (f64, Vec3)>, probe: &sculta_core::mesh::PolyMesh, gdir: Vec3) -> Result<JointCheck, String> {
+    let origin = v3(j.origin);
+    let at = |p: Vec3| {
+        let mut m = probe.clone();
+        m.translate(p);
+        m
+    };
+    let dist = |part: &str| -> Result<f64, String> {
+        let mesh = input.pick_part(Some(part))?;
+        let r = clearance(&mesh, &at(origin));
+        Ok(if r.intersecting || r.flush_contact { 0.0 } else { r.min_distance })
+    };
+    let (dp, dc) = (dist(&j.parent)?, dist(&j.child)?);
+    let mut warnings = Vec::new();
+    for (role, n, d) in [("parent", &j.parent, dp), ("child", &j.child, dc)] {
+        if d > spec.tolerance_mm {
+            warnings.push(format!("the origin is {d:.2} mm from the {role} '{n}': a joint should sit where the two parts meet"));
+        }
+    }
+    let axis = v3(j.axis);
+    let k = axis * (1.0 / axis.len());
+    let carries = subtree(&spec.joints, &j.child);
+    let (mut m_total, mut weighted) = (0.0, Vec3::ZERO);
+    for n in &carries {
+        if let Some(&(m, c)) = by_name.get(n.as_str()) {
+            m_total += m;
+            weighted += c * m;
+        }
+    }
+    let com = if m_total > 0.0 { weighted * (1.0 / m_total) } else { origin };
+    // Weight of what the joint carries, N, along gravity.
+    let weight = gdir * (m_total / 1000.0 * G);
+    let mut samples = Vec::new();
+    match j.kind {
+        JointKind::Fixed => {}
+        JointKind::Revolute | JointKind::Continuous => {
+            let (lo, hi) = if j.kind == JointKind::Continuous { (0.0, 360.0) } else { (j.lower.unwrap_or(0.0), j.upper.unwrap_or(0.0)) };
+            let n = if j.kind == JointKind::Continuous { 24 } else { 20 };
+            if j.kind == JointKind::Revolute && hi - lo > 360.0 {
+                warnings.push(format!("the range is {:.0} degrees, more than a full turn", hi - lo));
+            }
+            for s in 0..=n {
+                let q = lo + (hi - lo) * s as f64 / n as f64;
+                let c = rotate_about(com, origin, k, q);
+                // Torque of the weight about the axis: axis . (r x F), N*mm (r in mm).
+                samples.push(TorqueSample { q, load: k.dot((c - origin).cross(weight)) });
+            }
+        }
+        JointKind::Prismatic => {
+            // A slide holds the part of the weight along its axis, wherever it is.
+            let f = k.dot(weight);
+            let (lo, hi) = (j.lower.unwrap_or(0.0), j.upper.unwrap_or(0.0));
+            for q in [lo, hi] {
+                samples.push(TorqueSample { q, load: f });
+            }
+        }
+    }
+    let peak = samples.iter().max_by(|a, b| a.load.abs().total_cmp(&b.load.abs()));
+    let (peak_load, peak_at) = (peak.map(|p| p.load.abs()), peak.map(|p| p.q));
+    Ok(JointCheck {
+        joint: j.name.clone(),
+        kind: format!("{:?}", j.kind).to_lowercase(),
+        origin_to_parent_mm: dp,
+        origin_to_child_mm: dc,
+        carries,
+        carried_mass_g: m_total,
+        peak_load,
+        peak_at,
+        samples,
+        warnings,
+    })
+}

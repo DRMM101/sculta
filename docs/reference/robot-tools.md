@@ -52,6 +52,18 @@ overlap by design. Exit code `0` if every sweep is clear, `3` if any collides. M
 Cost: static parts are prepared once; each sample flattens the moving parts. About 1M faces in three parts, 37
 samples plus bisection: 4.3 s and 0.57 GiB including load.
 
+## `joints` (`sculta-print joints`, MCP `print_joints`)
+
+Checks a joint tree against the geometry and reports the static load each joint holds, before the joints are trusted by `sweep`, `robot`, `skin`, `harness` and `assembly`.
+
+```sh
+sculta-print joints scene.sculta --spec joints.json     # {"joints": {...tree...}, "density_g_cm3": 1.1, "gravity": [0,0,-1]}
+```
+
+- **Placement.** `origin_to_parent_mm` and `origin_to_child_mm` are how far the joint's origin is from each part's surface (0 when it is inside or touching). Past `tolerance_mm` (default 2) a warning says the joint should sit where the two parts meet, and the check fails (exit 3, `ok: false`).
+- **Load.** `carries` is the child and everything below it in the tree, with its mass from the mass model (inserts included). `samples` give the holding torque (N*mm) of a rotating joint at 21 poses across its range (a continuous joint over a full turn), or the force (N) along a sliding joint's axis; `peak_load` and `peak_at` are the worst of them. Gravity is `gravity` (default straight down). Other joints are held at their rest pose.
+- **Limits.** Static load only: no inertia, friction or motion. A range of more than 360 degrees is flagged.
+
 ## `robot`
 
 ```bash
@@ -252,7 +264,7 @@ sculta-print harness arm.sculta --spec harness.json --out-dir out --unit mm
 - **Bend.** The stiffest wire in a segment sets its minimum bend radius. A path tighter than that is refused, naming the wires' limit.
 - **Branches.** A segment with `join` leaves its parent at `at` (0 to 1 along it). Its first point is replaced by the junction, and it starts with a short run back along the parent, so the turn off the trunk has to respect the bend radius. The report gives `branch_angle_deg`.
 - **Keep-outs.** A sphere around a connector body; a channel passing closer than its own radius plus the keep-out's is refused, unless the segment lists the keep-out in `ends`.
-- **Slack across a joint.** Give `joint`, `moves_part` and `moving_from` (waypoints from that index on move with the part), plus a `joints` tree. The joint is swept over its range and the path re-routed at every step: `extra_needed_mm` is how much longer the wire gets than at rest, `excess_to_absorb_mm` how much shorter, and `tightest_bend_mm` the tightest bend met in the sweep (a sweep that forces a bend tighter than the wires allow is refused). A wire running through the joint axis only gets shorter; one offset from it needs extra.
+- **Slack across a joint.** Give `joint`, `moves_part` and `moving_from` (waypoints from that index on move with the part), plus a `joints` tree. The joint is swept over its range and the path re-routed at every step: `extra_needed_mm` is how much longer the wire gets than at rest, `excess_to_absorb_mm` how much shorter, and `tightest_bend_mm` the tightest bend met in the sweep (a sweep that forces a bend tighter than the wires allow is refused). A wire running through the joint axis only gets shorter; one offset from it needs extra. `moment_arm_mm` is how far the length changes per radian of a rotating joint (per mm of a sliding one), averaged over the range, `peak_moment_arm_mm` the largest over any step, and `stroke_mm` the wire pulled through (longest minus shortest): tendon force times the moment arm is the joint torque.
 - Writes each cut part as `<n>_<name>.stl`. A channel that misses a part leaves it alone; if no channel touches any part the call is refused.
 - **Widening for motion.** `"widen_for_motion": true` (with `widen_steps`, default 6) cuts one tube around the wire's path at rest and at poses across each joint's range, instead of the rest-pose channel alone. Each pose's path is taken back into the frame of the part it is cut from (the moving part moves with the joint), so the wire's path through the whole motion has room where it leaves the fixed part and enters the moving one. The tube comes from one distance field (surface within about half a voxel of the exact tube, voxel a sixth of the radius), because tubes that differ by a hair do not union reliably as meshes. The segment report gives `widened_poses`. Off by default; when on, the channel is the voxel tube, not the exact round one. If the swept tube breaks through a part's wall the cut is refused with a hint.
 - **Strain-relief clamps.** `"clamps": [{"segment": "trunk", "at": 0.2, "length": 4, "grip": 0.12}]` leaves a ring of material in the channel that squeezes the bundle (its diameter, taken as wires packing 80% of a circle, reduced by `grip`) over `length` mm, so a pull on the wire is held there and does not reach the connector. It needs a straight run (the run must not leave the line by more than 0.05 mm across the pinch), must fit on the segment, and is refused if the channel is already as tight as the squeezed bundle, if `grip` is over 0.4, or where the wire moves with a joint. On a segment widened for motion, a clamp is accepted on the fixed run that every sampled pose shares (it must lie on the same straight line at every pose) and is taken out of the cutter of the parts that do not move with the joint; nearer the joint it is refused with the offset reported. A warning says when the bore is under 80% of the widest wire's radius. `taper` (mm, default 0) ramps the bore in over that distance at each end instead of a square step, so the insulation is not cut by an edge; the ramps lie inside `length` and 0.5 mm of full grip must remain. The report lists each clamp's bore and position.
@@ -294,7 +306,7 @@ For a scene whose parts are each made of one material (the layer stack, an inter
 ```json
 { "materials": [ { "name": "PLA", "parts": ["frame", "case"] },
                  { "name": "TPU", "parts": ["skin"], "soft": true, "tear_min_wall_mm": 0.8 } ],
-  "layer_height": 0.2, "pauses": [ { "after_layer": 120, "note": "drop in the battery" } ] }
+  "layer_height": 0.2, "pauses": [ { "after_layer": 120, "note": "drop in the battery" } ] }  // or { "at_z_mm": 24.6 }, a pocket's insertion.pause_z_mm
 ```
 
 ```

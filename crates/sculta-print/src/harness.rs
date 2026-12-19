@@ -161,6 +161,13 @@ pub struct Slack {
     pub excess_to_absorb_mm: f64,
     /// Tightest bend met anywhere in the sweep.
     pub tightest_bend_mm: Option<f64>,
+    /// How far the wire's length changes per radian of a rotating joint (mm per mm for a sliding one), averaged over the
+    /// range: the lever a tendon pulls on. Tendon force times this is the joint torque.
+    pub moment_arm_mm: f64,
+    /// The largest of that over any step of the sweep.
+    pub peak_moment_arm_mm: f64,
+    /// Wire pulled through across the whole range (longest minus shortest).
+    pub stroke_mm: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -490,6 +497,16 @@ impl crate::LoadedInput {
                         }
                     }
                     let rest = lens.last().map_or(path.length, |l| l.1);
+                    // Length against joint value over the sweep (not the extra rest sample), in mm per radian or per mm.
+                    let per = if joint.kind == sculta_core::kinematics::JointKind::Prismatic { 1.0 } else { std::f64::consts::PI / 180.0 };
+                    let sweep = &lens[..lens.len() - 1];
+                    let steps: Vec<f64> = sweep.windows(2).filter(|w| (w[1].0 - w[0].0).abs() > 1e-12).map(|w| ((w[1].1 - w[0].1) / ((w[1].0 - w[0].0) * per)).abs()).collect();
+                    let range = (hi - lo).abs() * per;
+                    let moment_arm = match (sweep.first(), sweep.last()) {
+                        (Some(a), Some(b)) if range > 1e-12 => (b.1 - a.1).abs() / range,
+                        _ => 0.0,
+                    };
+                    let peak_arm = steps.iter().copied().fold(0.0, f64::max);
                     let (mn, mx) = lens.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, l| (a.0.min(l.1), a.1.max(l.1)));
                     Some(Slack {
                         joint: jn.clone(),
@@ -499,6 +516,9 @@ impl crate::LoadedInput {
                         extra_needed_mm: (mx - rest).max(0.0),
                         excess_to_absorb_mm: (rest - mn).max(0.0),
                         tightest_bend_mm: tightest.is_finite().then_some(tightest),
+                        moment_arm_mm: moment_arm,
+                        peak_moment_arm_mm: peak_arm,
+                        stroke_mm: mx - mn,
                     })
                 }
                 _ => return Err(format!("harness: segment '{sn}': joint, moves_part and moving_from go together")),

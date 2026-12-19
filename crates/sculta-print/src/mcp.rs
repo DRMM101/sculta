@@ -250,7 +250,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_plan",
-            "description": "Plan a multi-material print of a scene whose parts are each one material. materials: [{name, parts:[scene part names], soft? (checked for tear), tear_min_wall_mm? (default 0.8)}]; every part must be listed once. layer_height? (printer default), layer_zones?: [{z_from, z_to, layer_height}] (bands of model z printed at their own layer height, such as thick layers through a woven interface so fewer swaps are needed; they may not overlap), pauses?: [{after_layer, note}] (where components are dropped in), purge_mm3_per_swap? and swap_time_s? to override the printer. Reports each material's first and last layer, the order they are first printed, the swap schedule (planned to end each layer on the material the next layer needs) with swap count, purge volume and mass and swap time; enclosed voids that no part fills, each with a suggested drain site you can pass to a hole op; and soft walls under the tear limit. The first material loaded costs no swap. slice? default true decides which materials are in each layer from a slice through the middle of it (so a sliver that only grazes a layer no longer costs a swap) and reports each material's sliced volume and peak cross-section; a part thinner than a layer everywhere is flagged. false counts a part in every layer any face of it reaches into. Reports mixed_layers and hotspots (runs of layers holding more than one material, most swaps first); what_if_layer_heights? [h, ...] (up to 6) plans again at each base height with the same zones and reports layers, mixed layers, swaps, purge and time, so a thicker height through a weave can be compared before committing. With slice on and an extruding printer it also estimates print_time_min and plastic deposited per material from the slices (walls loops, infill_fraction of the interior, speed_mm_s, layer_overhead_s; per material max_flow_mm3_s and speed_mm_s, because a soft filament is far slower): a guide for comparing plans, not a slicer (no skins, supports or travel).",
+            "description": "Plan a multi-material print of a scene whose parts are each one material. materials: [{name, parts:[scene part names], soft? (checked for tear), tear_min_wall_mm? (default 0.8)}]; every part must be listed once. layer_height? (printer default), layer_zones?: [{z_from, z_to, layer_height}] (bands of model z printed at their own layer height, such as thick layers through a woven interface so fewer swaps are needed; they may not overlap), pauses?: [{after_layer or at_z_mm, note}] (where components are dropped in; at_z_mm takes a pocket's insertion.pause_z_mm and finds the layer from this plan's own layer heights and zones, so it stays right when the height changes), purge_mm3_per_swap? and swap_time_s? to override the printer. Reports each material's first and last layer, the order they are first printed, the swap schedule (planned to end each layer on the material the next layer needs) with swap count, purge volume and mass and swap time; enclosed voids that no part fills, each with a suggested drain site you can pass to a hole op; and soft walls under the tear limit. The first material loaded costs no swap. slice? default true decides which materials are in each layer from a slice through the middle of it (so a sliver that only grazes a layer no longer costs a swap) and reports each material's sliced volume and peak cross-section; a part thinner than a layer everywhere is flagged. false counts a part in every layer any face of it reaches into. Reports mixed_layers and hotspots (runs of layers holding more than one material, most swaps first); what_if_layer_heights? [h, ...] (up to 6) plans again at each base height with the same zones and reports layers, mixed layers, swaps, purge and time, so a thicker height through a weave can be compared before committing. With slice on and an extruding printer it also estimates print_time_min and plastic deposited per material from the slices (walls loops, infill_fraction of the interior, speed_mm_s, layer_overhead_s; per material max_flow_mm3_s and speed_mm_s, because a soft filament is far slower): a guide for comparing plans, not a slicer (no skins, supports or travel).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -294,6 +294,27 @@ pub fn tools_list_json() -> Value {
                     "scale": { "type": "number" }
                 },
                 "required": ["input"]
+            }
+        },
+        {
+            "name": "print_joints",
+            "description": "Check a joint tree against the geometry and report the static (gravity) load each joint holds. For every joint: how far its origin is from the parent and child surfaces (flagged past tolerance_mm, default 2: a joint should sit where the two parts meet), what it carries (the child and everything below it in the tree, with their mass from the mass model including inserts), and the holding torque (N*mm, revolute and continuous) or force (N, prismatic) at 21 samples across its range with the peak and where it occurs. Other joints are taken at their rest pose. gravity? is a direction (default [0,0,-1]). Uses density_g_cm3? (default the material's) and part_density?. ok is false when any joint has a warning. Static load only: no motion, friction or inertia.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "joints": { "type": "object" },
+                    "density_g_cm3": { "type": "number" },
+                    "part_density": { "type": "object", "additionalProperties": { "type": "number" } },
+                    "inserts": { "type": "array", "items": { "type": "object" } },
+                    "gravity": { "type": "array", "items": { "type": "number" } },
+                    "tolerance_mm": { "type": "number" },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" },
+                    "printer": { "type": "string" },
+                    "material": { "type": "string" }
+                },
+                "required": ["input", "joints"]
             }
         },
         {
@@ -917,6 +938,19 @@ fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Res
     serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_joints(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let common = resolve_common(args, opts)?;
+    let mut spec = serde_json::Map::new();
+    for k in ["joints", "density_g_cm3", "part_density", "inserts", "gravity", "tolerance_mm"] {
+        if let Some(v) = args.get(k) {
+            spec.insert(k.to_string(), v.clone());
+        }
+    }
+    let spec: crate::joints::JointsSpec = serde_json::from_value(Value::Object(spec)).map_err(|e| format!("joints spec is invalid: {e}"))?;
+    let rep = common.loaded_mm.joints_check(&spec, common.material.density_g_cm3)?;
+    serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_skin(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
@@ -1082,6 +1116,7 @@ fn handle_tool_call(
         "print_stiffness" => handle_print_stiffness(args),
         "print_plan" => handle_print_plan(args, opts),
         "print_assembly" => handle_print_assembly(args, opts),
+        "print_joints" => handle_print_joints(args, opts),
         "print_skin" => handle_print_skin(args, opts),
         "print_features" => handle_print_features(args, opts),
         "print_thickness" => handle_print_thickness(args, opts),
