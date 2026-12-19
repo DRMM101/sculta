@@ -38,6 +38,9 @@ pub struct RobotOptions {
     /// URDF requires effort and velocity limits on revolute and prismatic joints.
     pub effort: f64,
     pub velocity: f64,
+    /// Fold each part that no joint mentions (skin, fat, covers) into the link nearest to it, so its mass and inertia
+    /// move with that link, instead of fixing it to the root link where it is wrong whenever the joints move.
+    pub attach_loose: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +120,23 @@ pub fn export_robot(
         ));
     }
     let root = tree_roots[0].to_string();
-    let loose: Vec<String> = roots.iter().filter(|n| !jointed.contains(n.as_str())).map(|n| n.to_string()).collect();
+    let mut loose: Vec<String> = roots.iter().filter(|n| !jointed.contains(n.as_str())).map(|n| n.to_string()).collect();
+    // With `attach_loose`, each loose part goes to the nearest link (touching counts as zero; ties go by name).
+    let mut attached: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if opts.attach_loose {
+        for l in std::mem::take(&mut loose) {
+            let mut best: Option<(f64, &String)> = None;
+            for link in jointed.iter().map(|n| n.to_string()).collect::<Vec<_>>().iter().filter_map(|n| names.get(n)) {
+                let r = sculta_core::spatial::clearance(&parts[&l], &parts[link]);
+                let d = if r.intersecting || r.flush_contact { 0.0 } else { r.min_distance };
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, link));
+                }
+            }
+            let (_, link) = best.ok_or_else(|| "robot export: no link to attach a loose part to".to_string())?;
+            attached.entry(link.clone()).or_default().push(l);
+        }
+    }
 
     // Link frames: root at the world origin; a child at its joint's origin.
     let mut frame: BTreeMap<String, Vec3> = BTreeMap::from([(root.clone(), Vec3::ZERO)]);
@@ -136,13 +155,27 @@ pub fn export_robot(
     emit_order.extend(order.iter().map(|&i| (tree.joints[i].child.clone(), Some(i))));
     emit_order.extend(loose.iter().map(|l| (l.clone(), None)));
     for (name, joint) in emit_order {
+        let mut merged = parts[&name].clone();
         let mesh = &parts[&name];
         if !MeshInvariants::compute(mesh).watertight {
             return Err(format!("robot export: part '{name}' is not watertight, so its mass is undefined"));
         }
         let density = opts.part_density.get(&name).copied().unwrap_or(opts.default_density);
         let mp = mass_properties(mesh, density / 1000.0).map_err(|e| format!("part '{name}': {e}"))?;
-        let (mp, _, _) = crate::mass_report::with_inserts(mp, &name, &opts.inserts)?;
+        let (mut mp, _, _) = crate::mass_report::with_inserts(mp, &name, &opts.inserts)?;
+        // Loose parts folded into this link: their mass and geometry join it.
+        for l in attached.get(&name).into_iter().flatten() {
+            let lm = &parts[l];
+            if !MeshInvariants::compute(lm).watertight {
+                return Err(format!("robot export: part '{l}' is not watertight, so its mass is undefined"));
+            }
+            let ld = opts.part_density.get(l).copied().unwrap_or(opts.default_density);
+            let lp = mass_properties(lm, ld / 1000.0).map_err(|e| format!("part '{l}': {e}"))?;
+            let (lp, _, _) = crate::mass_report::with_inserts(lp, l, &opts.inserts)?;
+            mp = sculta_core::mass::combine_mass_properties(&[mp, lp])?;
+            merged.append_mesh(lm);
+        }
+        let mesh = &merged;
         let f = frame[&name];
         let mut local = mesh.clone();
         for v in &mut local.verts {
@@ -343,7 +376,7 @@ mod tests {
     }
 
     fn opts(format: RobotFormat) -> RobotOptions {
-        RobotOptions { name: "arm".into(), format, default_density: 1.0, part_density: BTreeMap::new(), inserts: Vec::new(), effort: 50.0, velocity: 5.0 }
+        RobotOptions { name: "arm".into(), format, default_density: 1.0, part_density: BTreeMap::new(), inserts: Vec::new(), effort: 50.0, velocity: 5.0, attach_loose: false }
     }
 
     fn attr(s: &str, tag: &str, key: &str) -> String {
@@ -378,6 +411,21 @@ mod tests {
         assert!((attr(elbow, "<limit", "lower").parse::<f64>().unwrap() + 30f64.to_radians()).abs() < 1e-9);
         // The loose cover is attached to the root so the file is a single tree.
         assert!(e.xml.contains("fixed_cover") && e.xml.contains("<child link=\"cover\"/>"));
+    }
+
+    #[test]
+    fn a_loose_part_can_be_folded_into_its_nearest_link() {
+        let (parts, tree) = arm();
+        let mut o = opts(RobotFormat::Urdf);
+        o.attach_loose = true;
+        let e = export_robot(&parts, &tree, &o).unwrap();
+        // The cover (5 mm cube, 0.125 g) is nearest the base (its box spans y = -10..10, the cover y = 27.5..32.5).
+        assert!(!e.xml.contains("fixed_cover") && !e.meshes.iter().any(|(n, _)| n == "cover.stl"), "the cover is no longer its own link");
+        let base = e.xml.split("<link name=\"base\">").nth(1).unwrap();
+        // The base is 20 x 20 x 20 mm = 8 g, plus the cover's 0.125 g.
+        assert!((attr(base, "<mass", "value").parse::<f64>().unwrap() - 0.008125).abs() < 1e-9, "{base}");
+        let c: Vec<f64> = attr(base, "<origin", "xyz").split(' ').map(|v| v.parse().unwrap()).collect();
+        assert!(c[1] > 0.0, "the centre of mass moves toward the cover: {c:?}");
     }
 
     #[test]

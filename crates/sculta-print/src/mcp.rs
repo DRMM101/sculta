@@ -141,6 +141,7 @@ pub fn tools_list_json() -> Value {
                     "inserts": { "type": "array", "description": "Components seated in parts: [{part, component:{name, envelope, mass_g}, centre, axis?, spin_deg?}]. Their mass joins the part's link.", "items": { "type": "object" } },
                     "effort": { "type": "number", "description": "URDF joint effort limit (default 100)." },
                     "velocity": { "type": "number", "description": "URDF joint velocity limit (default 10)." },
+                    "attach_loose": { "type": "boolean", "description": "Fold each part no joint mentions (skin, fat, covers) into the link nearest to it, so its mass and inertia move with that link; off, it is fixed to the root link." },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }
                 },
@@ -318,8 +319,22 @@ pub fn tools_list_json() -> Value {
             }
         },
         {
+            "name": "print_diff",
+            "description": "Compare two saved reports (the JSON any print tool returned, for example two print_plan or print_joints results from before and after an edit) and say what changed and which changes are for the worse. Lists line up by name, part, joint, segment or step, so a reordered list still compares. A number counts as changed past rel_tol (default 0.01, a share of the before value) or abs_tol (default 1e-9); regressions are rises in keys where more is worse (swaps, print time, mass, stroke, extra wire, thin-wall counts) and falls in keys where less is worse (clearance, bend radius, wall thickness), and an ok that goes from true to false. Worst first. No geometry is recomputed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "before": { "type": "object" },
+                    "after": { "type": "object" },
+                    "rel_tol": { "type": "number" },
+                    "abs_tol": { "type": "number" }
+                },
+                "required": ["before", "after"]
+            }
+        },
+        {
             "name": "print_skin",
-            "description": "Check a skin part over the motion of a joint tree. The skin's surface is resampled (sample_mm), each sample is tied to the parts under it by closeness (blend_power, blend_floor_mm; a sample over a joint follows both links), and each moving joint is swept through its range in steps. Reports per step the longest and shortest edge as a ratio of its rest length, the worst stretch and the worst bunching with where they happen, and a pass or fail against max_stretch (default 1.5) and min_ratio (default 0.7). Also reports anchor zones where the skin follows one part and can be bonded, and the blend zone where it must stretch or slide and should stay unbonded. A kinematic estimate, not a soft-body solve. skin: the skin part name (must not be in the joint tree). joints: a kinematic tree. under? (default all other parts), joint? (default every moving joint), steps?, sample_mm?, max_samples?.",
+            "description": "Check a skin part over the motion of a joint tree. The skin's surface is resampled (sample_mm), each sample is tied to the parts under it by closeness (blend_power, blend_floor_mm; a sample over a joint follows both links), and each moving joint is swept through its range in steps. Reports per step the longest and shortest edge as a ratio of its rest length, the worst stretch and the worst bunching with where they happen, and a pass or fail against max_stretch (default 1.5) and min_ratio (default 0.7). Also reports anchor zones where the skin follows one part and can be bonded, and the blend zone where it must stretch or slide and should stay unbonded. A kinematic estimate, not a soft-body solve. skin: the skin part name (must not be in the joint tree). joints: a kinematic tree. under? (default all other parts), joint? (default every moving joint), steps?, sample_mm?, max_samples?. suggest_cell? (a gyroid cell size, mm) adds suggested_blends: one rect weave patch per anchor zone big enough for it (at a point on the under part facing the skin, size 0.6 of the zone across), ready to pass to print_interface as blends with that rigid and soft part; zones too small are listed in warnings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -335,6 +350,7 @@ pub fn tools_list_json() -> Value {
                     "max_stretch": { "type": "number" },
                     "min_ratio": { "type": "number" },
                     "max_samples": { "type": "integer" },
+                    "suggest_cell": { "type": "number" },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }
                 },
@@ -874,6 +890,7 @@ fn handle_print_robot(args: &Value, opts: McpOptions<'_>) -> std::result::Result
         inserts: parse_inserts(args)?,
         effort: opt_f64_arg(args, "effort")?.unwrap_or(100.0),
         velocity: opt_f64_arg(args, "velocity")?.unwrap_or(10.0),
+        attach_loose: args.get("attach_loose").and_then(Value::as_bool).unwrap_or(false),
     };
     let export = common.loaded_mm.export_robot(&tree, &ro)?;
     let model = write_robot_export(&export, std::path::Path::new(out_dir))?;
@@ -951,10 +968,18 @@ fn handle_print_joints(args: &Value, opts: McpOptions<'_>) -> std::result::Resul
     serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_diff(args: &Value) -> std::result::Result<String, String> {
+    let get = |k: &str| args.get(k).cloned().ok_or_else(|| format!("missing '{k}'"));
+    let rel = opt_f64_arg(args, "rel_tol")?.unwrap_or(0.01);
+    let abs = opt_f64_arg(args, "abs_tol")?.unwrap_or(1e-9);
+    let rep = crate::diff::diff_reports(&get("before")?, &get("after")?, rel, abs)?;
+    serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_skin(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["skin", "joints", "under", "joint", "steps", "sample_mm", "blend_power", "blend_floor_mm", "max_stretch", "min_ratio", "max_samples"] {
+    for k in ["skin", "joints", "under", "joint", "steps", "sample_mm", "blend_power", "blend_floor_mm", "max_stretch", "min_ratio", "max_samples", "suggest_cell"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }
@@ -1117,6 +1142,7 @@ fn handle_tool_call(
         "print_plan" => handle_print_plan(args, opts),
         "print_assembly" => handle_print_assembly(args, opts),
         "print_joints" => handle_print_joints(args, opts),
+        "print_diff" => handle_print_diff(args),
         "print_skin" => handle_print_skin(args, opts),
         "print_features" => handle_print_features(args, opts),
         "print_thickness" => handle_print_thickness(args, opts),

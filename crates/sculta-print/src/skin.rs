@@ -81,6 +81,21 @@ pub struct SkinSpec {
     /// Refuses a skin that needs more surface samples than this (raise `sample_mm` instead).
     #[serde(default = "default_max_samples")]
     pub max_samples: usize,
+    /// Gyroid cell size, mm: when given, each anchor zone big enough for a weave of this cell gets a suggested
+    /// interface blend (a patch on the part under the skin, facing the skin) in `suggested_blends`.
+    #[serde(default)]
+    pub suggest_cell: Option<f64>,
+}
+
+/// A ready `print_interface` blend for one anchor zone: the rigid part is `rigid`, the soft one the skin.
+#[derive(Debug, Clone, Serialize)]
+pub struct SuggestedBlend {
+    pub rigid: String,
+    pub soft: String,
+    pub at: serde_json::Value,
+    pub shape: &'static str,
+    pub size: [f64; 2],
+    pub cell: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +159,9 @@ pub struct SkinReport {
     /// Where it follows two or more parts and has to stretch or slide; keep it unbonded here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blend_zone: Option<Zone>,
+    /// With `suggest_cell`: one weave patch per anchor zone, as `print_interface` blends (a starting point to check).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suggested_blends: Vec<SuggestedBlend>,
     pub ok: bool,
     pub warnings: Vec<String>,
 }
@@ -388,6 +406,41 @@ impl crate::LoadedInput {
         let blend_zone = (!blend_pts.is_empty()).then(|| zone_of(&blend_pts));
 
         let mut warnings = Vec::new();
+        let mut suggested_blends = Vec::new();
+        if let Some(cell) = spec.suggest_cell {
+            if !(cell.is_finite() && cell > 0.0) {
+                return Err("skin: suggest_cell must be above zero".into());
+            }
+            for a in &anchors {
+                let part = self.pick_part(Some(&a.part))?;
+                let c = Vec3::new(a.zone.centroid[0], a.zone.centroid[1], a.zone.centroid[2]);
+                let mut probe = sculta_core::primitives::make_sphere(0.05, 8, 6, 1);
+                probe.translate(c);
+                let r = sculta_core::spatial::clearance(&part, &probe);
+                let (on, away) = (Vec3::new(r.closest_a[0], r.closest_a[1], r.closest_a[2]), c - Vec3::new(r.closest_a[0], r.closest_a[1], r.closest_a[2]));
+                if away.len() < 1e-6 {
+                    warnings.push(format!("no blend suggested for '{}': the anchor zone's centre is on or inside the part", a.part));
+                    continue;
+                }
+                let n = away * (1.0 / away.len());
+                let ext = [a.zone.max[0] - a.zone.min[0], a.zone.max[1] - a.zone.min[1], a.zone.max[2] - a.zone.min[2]];
+                let drop = [n.x.abs(), n.y.abs(), n.z.abs()].iter().enumerate().fold((0, -1.0), |b, (i, v)| if *v > b.1 { (i, *v) } else { b }).0;
+                let mut across: Vec<f64> = (0..3).filter(|&i| i != drop).map(|i| 0.6 * ext[i]).collect();
+                across.sort_by(|x, y| y.total_cmp(x));
+                if across[1] < cell {
+                    warnings.push(format!("no blend suggested for '{}': its anchor zone is only {:.1} mm across, under one {cell} mm cell (use posts)", a.part, across[1] / 0.6));
+                    continue;
+                }
+                suggested_blends.push(SuggestedBlend {
+                    rigid: a.part.clone(),
+                    soft: spec.skin.clone(),
+                    at: serde_json::json!({"point": [on.x, on.y, on.z], "normal": [n.x, n.y, n.z]}),
+                    shape: "rect",
+                    size: [across[0], across[1]],
+                    cell,
+                });
+            }
+        }
         if joints_out.iter().all(|j| (j.worst_stretch.ratio - 1.0).abs() < 1e-9 && (j.worst_bunch.ratio - 1.0).abs() < 1e-9) {
             warnings.push("the skin does not change length over any joint's range: either it sits over a single part or the joints do not move what is under it".into());
         }
@@ -402,6 +455,7 @@ impl crate::LoadedInput {
             joints: joints_out,
             anchors,
             blend_zone,
+            suggested_blends,
             ok,
             warnings,
         })

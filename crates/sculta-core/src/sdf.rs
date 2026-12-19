@@ -705,6 +705,9 @@ fn fillet_gaps_limited(mesh: &PolyMesh, r: f64, voxel: f64, max_gaps: usize, lim
         return Err("fillet check: radius must be finite and > 0".into());
     }
     let bb = mesh.aabb();
+    if !bb.is_valid() {
+        return Err("fillet check: empty or invalid geometry".into());
+    }
     let (mut h, auto) = pick_voxel(&bb, voxel, r, 0.25);
     // The auto spacing is never finer than 1/220 of the longest side, which for a big part reads no gap at all (a pass).
     // The check can be tiled, so it asks for the spacing the radius needs instead.
@@ -735,8 +738,12 @@ fn fillet_gaps_limited(mesh: &PolyMesh, r: f64, voxel: f64, max_gaps: usize, lim
     if total > single_max {
         loop {
             let nodes = core.iter().fold(1usize, |acc, &c| acc.saturating_mul(c.saturating_add(2 * ring)));
-            if nodes <= tile_max || core.iter().all(|&c| c <= 1) {
+            if nodes <= tile_max {
                 break;
+            }
+            // The ring alone is bigger than a tile can be: tiling would make a tile per node.
+            if core.iter().all(|&c| c <= 4) {
+                return Err(format!("fillet check: radius {r:.3} needs a ring of {ring} cells round every tile, too many for the tile size; check the part in smaller pieces"));
             }
             let ax = (0..3).max_by_key(|&a| core[a]).unwrap_or(0);
             core[ax] = core[ax].div_ceil(2);
@@ -1064,9 +1071,24 @@ pub fn setback_mesh(
         let out = (slab.min.x - p.x).max(p.x - slab.max.x).max(slab.min.y - p.y).max(p.y - slab.max.y).max(slab.min.z - p.z).max(p.z - slab.max.z);
         *x = x.max(out as f32);
     }
-    let exact = extract(&cutter, &grid, op_id, "setback", None, false).ok().filter(|c| crate::invariants::MeshInvariants::compute(c).is_valid_solid()).and_then(|c| {
+    // The cutter's faces take the nearest part face's tags and material, so the new cut surface reads as the part.
+    let exact = extract(&cutter, &grid, op_id, "setback", Some(Provenance { face: &fa.face, mesh: part }), false).ok().filter(|c| crate::invariants::MeshInvariants::compute(c).is_valid_solid()).and_then(|c| {
         let out = crate::boolean::boolean_op(part, &c, crate::boolean::BoolOp::Difference, Some("setback"), op_id).ok()?;
         (crate::invariants::MeshInvariants::compute(&out).is_valid_solid() && !out.faces.is_empty()).then_some(out)
+    });
+    // The cut surface is the part's own material: a part of one material id gives that id to the faces the cut made.
+    let exact = exact.map(|mut out| {
+        if let Some(first) = part.faces.first().map(|f| f.mat_id) {
+            if part.faces.iter().all(|f| f.mat_id == first) {
+                for f in &mut out.faces {
+                    if f.tags.iter().any(|t| t.as_str() == "setback") {
+                        f.mat_id = first;
+                    }
+                }
+            }
+        }
+        out.materials = part.materials.clone();
+        out
     });
     if let Some(out) = exact {
         return Ok(out);
@@ -1449,6 +1471,8 @@ pub fn blend_patch_mesh(spec: &PatchSpec, voxel: f64, op_id: u32, follow: Option
     // About ten voxels to a cell keeps the gyroid smooth enough to print.
     let (h, auto) = pick_voxel(&bb, voxel, cell, 0.1);
     let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("blend: {e}"))?;
+    // Auto spacing may have been coarsened to fit the grid: everything below goes by the spacing the grid has.
+    let h = grid.h;
     let [nx, ny, nz] = grid.n;
     let sdf = match follow {
         Some(m) => Some(mesh_field(&grid, m, depth.max(reach) + 3.0 * h).map_err(|e| format!("blend: {e}"))?.f),
@@ -1553,6 +1577,8 @@ pub fn blend_two_sided_meshes(spec: &PatchSpec, back: f64, voxel: f64, op_id: u3
     }
     let (h, auto) = pick_voxel(&bb, voxel, cell, 0.1);
     let grid = Grid::covering(&bb, 3.0 * h, h, auto).map_err(|e| format!("blend: {e}"))?;
+    // Auto spacing may have been coarsened to fit the grid: everything below goes by the spacing the grid has.
+    let h = grid.h;
     let [nx, ny, nz] = grid.n;
     // Signed distance to the rigid surface (negative inside it), clamped past the reach on both sides.
     let sdf = match follow {
@@ -2065,6 +2091,15 @@ mod tests {
         // Away from the cut the part is exactly as it was: its far (bottom) face is still a single quad.
         let bottom = cut.faces.iter().filter(|f| f.verts.iter().all(|&v| (cut.verts[v].z + 5.0).abs() < 1e-9)).count();
         assert!(bottom <= 2, "bottom face split into {bottom} faces");
+        // The cut surface is tagged like the part it was cut from, not as a new object.
+        let before = part.tag_histogram();
+        let after = cut.tag_histogram();
+        assert!(after.keys().all(|k| before.contains_key(k) || k.ends_with("setback")), "{after:?} vs {before:?}");
+        // A part of one material id keeps it on the cut faces.
+        let mut tinted = part.clone();
+        tinted.faces.iter_mut().for_each(|f| f.mat_id = 2);
+        let cut2 = setback_mesh(&tinted, &[&nb], 0.75, None, 0.15, true, 7).unwrap();
+        assert!(cut2.faces.iter().all(|f| f.mat_id == 2), "material ids differ after the cut");
         assert!(setback_mesh(&part, &[&nb], 0.0, None, 0.0, true, 1).is_err());
     }
 
@@ -2093,15 +2128,19 @@ mod tests {
     fn fillet_gaps_tiles_a_part_too_big_for_one_grid_and_refuses_only_past_its_work_limit() {
         // A post on a plate with a sharp join. Checked in one grid, and again in tiles small enough to cut it, the
         // volume found and the number of gaps agree.
-        let mut plate = make_box(60.0, 60.0, 6.0, 1);
+        let mut plate = make_box(36.0, 36.0, 6.0, 1);
         plate.translate(Vec3::new(0.0, 0.0, 3.0));
         let mut post = crate::primitives::make_cylinder(6.0, 30.0, 64, 2);
         post.translate(Vec3::new(1.3, 0.7, 20.0));
         let m = crate::boolean::boolean_op(&plate, &post, crate::boolean::BoolOp::Union, None, 3).unwrap();
         let whole = fillet_gaps(&m, 3.0, 0.0, 5).unwrap();
-        let tiled = fillet_gaps_limited(&m, 3.0, 0.0, 5, (50_000, 40_000, usize::MAX)).unwrap();
-        assert_eq!(whole.count, tiled.count, "{whole:?} vs {tiled:?}");
-        assert!((whole.total_volume - tiled.total_volume).abs() < 0.02 * whole.total_volume, "{} vs {}", whole.total_volume, tiled.total_volume);
+        // Several tile sizes, so the tile edges fall at different places across the join (one of them cuts it).
+        for (single, tile) in [(60_000, 70_000), (60_000, 45_000)] {
+            let tiled = fillet_gaps_limited(&m, 3.0, 0.0, 5, (single, tile, usize::MAX)).unwrap();
+            assert_eq!(whole.count, tiled.count, "tile {tile}: {whole:?} vs {tiled:?}");
+            assert!((whole.total_volume - tiled.total_volume).abs() < 0.02 * whole.total_volume, "tile {tile}: {} vs {}", whole.total_volume, tiled.total_volume);
+        }
+        assert!(fillet_gaps(&PolyMesh::new(), 1.0, 0.0, 5).is_err());
         // A big plate used to be refused as too coarse for r = 1 (auto spacing is capped at longest/220); it is now
         // checked at the spacing the radius needs, as long as the work stays under the limit.
         let big = make_box(400.0, 400.0, 6.0, 1);

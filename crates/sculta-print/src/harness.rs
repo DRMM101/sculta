@@ -268,8 +268,8 @@ fn clamp_ring(c: &Clamp, path: &RoutedPath, others: &[&[Vec3]], radius: f64, bun
     if !(c.at.is_finite() && (0.0..=1.0).contains(&c.at) && c.length.is_finite() && c.length > 0.0 && c.grip.is_finite() && c.grip > 0.0 && c.grip <= 0.4) {
         return Err(format!("harness: clamp on '{sn}': `at` must be 0 to 1, `length` above 0 and `grip` above 0 and at most 0.4"));
     }
-    if !(c.taper.is_finite() && c.taper >= 0.0 && c.length - 2.0 * c.taper >= 0.5) {
-        return Err(format!("harness: clamp on '{sn}': `taper` is a ramp at each end and must leave at least 0.5 mm of full grip inside `length`"));
+    if !(c.taper.is_finite() && (c.taper == 0.0 || c.taper >= 0.3) && c.length - 2.0 * c.taper >= 0.5) {
+        return Err(format!("harness: clamp on '{sn}': `taper` is a ramp at each end (0 or at least 0.3 mm) and must leave at least 0.5 mm of full grip inside `length`"));
     }
     let total = path.length;
     let mid = c.at * total;

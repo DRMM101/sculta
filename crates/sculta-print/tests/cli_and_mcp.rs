@@ -428,14 +428,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (19 tools)
+    // 3. tools/list (20 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 20);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_assembly", "print_joints", "print_skin", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_assembly", "print_joints", "print_diff", "print_skin", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -2609,6 +2609,20 @@ fn test_skin_stretch_grows_with_the_bend_and_a_clear_skin_passes() {
     let v: Value = serde_json::from_slice(&r.stdout).unwrap();
     assert!(v["joints"][0]["worst_stretch"]["ratio"].as_f64().unwrap() < 1.02, "{v}");
     assert!(v["joints"][0]["worst_bunch"]["ratio"].as_f64().unwrap() > 0.98, "{v}");
+
+    // suggest_cell: the patch's anchor zone on the distal link becomes a weave patch on the link's top face.
+    let r = run(&format!(r#"{{"skin":"patch","under":["proximal","distal"],{joints},"steps":3,"sample_mm":3,"suggest_cell":4}}"#));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    let sb = &v["suggested_blends"][0];
+    assert_eq!((sb["rigid"].as_str(), sb["soft"].as_str()), (Some("distal"), Some("patch")), "{v}");
+    assert!(sb["at"]["normal"][2].as_f64().unwrap() > 0.9, "faces up toward the skin: {sb}");
+    assert!((sb["at"]["point"][2].as_f64().unwrap() - 6.0).abs() < 0.3, "on the top face: {sb}");
+    assert!(sb["size"][0].as_f64().unwrap() >= sb["size"][1].as_f64().unwrap() && sb["size"][1].as_f64().unwrap() >= 4.0, "{sb}");
+    // A cell bigger than the zone gets no blend and a warning instead.
+    let r = run(&format!(r#"{{"skin":"patch","under":["proximal","distal"],{joints},"steps":3,"sample_mm":3,"suggest_cell":40}}"#));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert!(v.get("suggested_blends").is_none() && v["warnings"].to_string().contains("under one 40"), "{v}");
+    assert!(!run(&format!(r#"{{"skin":"patch",{joints},"suggest_cell":0}}"#)).status.success());
 
     // Bad specs are refused: skin in the joint tree, unknown part, unknown joint, bad limits, too many samples.
     assert!(!run(&format!(r#"{{"skin":"distal",{joints}}}"#)).status.success());

@@ -64,6 +64,18 @@ sculta-print joints scene.sculta --spec joints.json     # {"joints": {...tree...
 - **Load.** `carries` is the child and everything below it in the tree, with its mass from the mass model (inserts included). `samples` give the holding torque (N*mm) of a rotating joint at 21 poses across its range (a continuous joint over a full turn), or the force (N) along a sliding joint's axis; `peak_load` and `peak_at` are the worst of them. Gravity is `gravity` (default straight down). Other joints are held at their rest pose.
 - **Limits.** Static load only: no inertia, friction or motion. A range of more than 360 degrees is flagged.
 
+## `diff` (`sculta-print diff`, MCP `print_diff`)
+
+Compares two saved reports (the JSON any print tool printed) after an edit, so an agent sees what the edit changed without re-reading each report.
+
+```sh
+sculta-print plan scene.sculta --spec plan.json > before.json   # edit the design...
+sculta-print plan scene.sculta --spec plan.json > after.json
+sculta-print diff before.json after.json                        # exit 3 when something got worse
+```
+
+Lists line up by `name`, `part`, `joint`, `segment`, `id` or `step`, so a reordered list still compares; other lists go by index. A number counts as changed past `--rel-tol` (default 0.01 of the before value) or `--abs-tol` (default 1e-9). A change is flagged `worse` when a key where more is worse rises (swaps, purge, print time, mass, stroke, extra wire, thin-wall counts, peak joint load) or one where less is worse falls (clearance, bend radius, wall thickness), or when `ok` goes from true to false; worst first, with keys added and removed listed. The key lists are fixed; a key it does not know is reported as changed but never as worse. Nothing is recomputed.
+
 ## `robot`
 
 ```bash
@@ -77,6 +89,7 @@ origin with the world axes (the root is at the world origin), and its STL holds 
 joint mentions are fixed to the root. URDF needs effort and velocity limits: `--effort` (default 100) and
 `--velocity` (default 10). Open parts are refused. MCP: `print_robot` (writes only inside the server's roots).
 
+Parts that no joint mentions (skin, fat, a cover) are fixed to the root link by default, which puts their mass in the wrong place whenever the joints move. `--attach-loose` (MCP `attach_loose`) folds each into the link nearest to it (touching counts as nearest; ties go by name): its mass and inertia are combined into that link and its mesh is merged into the link's mesh. A skin that spans a joint still goes whole to one link.
 
 ## Tendon and cable routing (`sculta-print route`, MCP `print_route`)
 
@@ -367,6 +380,8 @@ Limits to know:
 * A ratio near 0 means the surface folded through itself, which a real skin would bunch up instead. Treat the number as "much too tight", not as a measurement.
 * The skin should sit outside the links. Skin surface buried inside a link follows its nearest surface, so a closed skin with end faces inside a link reports stretch that is not real.
 * Weights are by distance to each part's surface, so a skin far from every link follows the closest one and ignores the rest.
+
+`suggest_cell` (a gyroid cell size, mm) adds `suggested_blends`: for each anchor zone, a rect weave patch on the part under the skin, at the point nearest the zone's centre with the normal pointing at the skin, sized 0.6 of the zone across, as a `print_interface` blend (`rigid` is the part under, `soft` the skin). A zone smaller than one cell gets a warning instead (use posts), and so does a zone whose centre is on or inside the part, such as a sleeve that wraps it. It is a starting point to run through `interface`, which refuses a patch the soft side cannot fill.
 
 ## Wall-thickness map (`sculta-print thickness`, MCP `print_thickness`)
 

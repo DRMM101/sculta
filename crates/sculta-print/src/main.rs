@@ -73,11 +73,12 @@ fn print_help() {
            sculta-print harness <input|-> --spec <file.json> --out-dir <dir> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print plan <input|-> --spec <file.json> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print skin <input|-> --spec <file.json> [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print diff <before.json> <after.json> [--rel-tol <f64>] [--abs-tol <f64>]\n\
            sculta-print joints <input|-> --spec <file.json> [--unit m|mm|auto] [--scale <f64>] [--material <id>] [--max-faces <n>]\n\
            sculta-print assembly <input|-> [--spec <file.json>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print stiffness --spec <file.json>\n\
            sculta-print thickness <input|-> [--part <name>] [--cap <mm>] [--voxel <mm>] [--below <mm>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
-           sculta-print robot <input|-> --joints <file.json> --out-dir <dir> [--format urdf|mjcf] [--name <id>] [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--inserts <file.json>] [--effort <N*m>] [--velocity <rad/s>] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
+           sculta-print robot <input|-> --joints <file.json> --out-dir <dir> [--format urdf|mjcf] [--name <id>] [--material <id>] [--density <g/cm3>] [--part-density <name=g/cm3>]... [--inserts <file.json>] [--effort <N*m>] [--velocity <rad/s>] [--attach-loose] [--unit m|mm|auto] [--scale <f64>] [--max-faces <n>]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--max-faces <n>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
            sculta-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
@@ -697,6 +698,7 @@ fn run_robot(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut part_density: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
     let (mut effort, mut velocity) = (100.0, 10.0);
     let mut inserts = Vec::new();
+    let mut attach_loose = false;
     let mut i = 0;
     while i < args.len() {
         let raw = args[i].as_str();
@@ -705,6 +707,10 @@ fn run_robot(args: &[String]) -> Result<ExitCode, CliErr> {
             continue;
         }
         match flag {
+            "--attach-loose" => {
+                attach_loose = true;
+                i += 1;
+            }
             "--joints" => joints_path = Some(next_value(args, &mut i, inline, flag)?.to_string()),
             "--inserts" => inserts = read_inserts(next_value(args, &mut i, inline, flag)?)?,
             "--out-dir" => out_dir = Some(next_value(args, &mut i, inline, flag)?.to_string()),
@@ -746,7 +752,7 @@ fn run_robot(args: &[String]) -> Result<ExitCode, CliErr> {
     let loaded = load_input_path_with_limits(input_arg, &[], common.max_faces)?;
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
-    let opts = RobotOptions { name, format, default_density: density.unwrap_or(material.density_g_cm3), part_density, inserts, effort, velocity };
+    let opts = RobotOptions { name, format, default_density: density.unwrap_or(material.density_g_cm3), part_density, inserts, effort, velocity, attach_loose };
     let export = mm_input.export_robot(&tree, &opts).map_err(CliErr::usage)?;
     let model = write_robot_export(&export, std::path::Path::new(&dir)).map_err(CliErr::usage)?;
     println!("wrote {} and {} mesh files under {}/meshes", model.display(), export.meshes.len(), dir);
@@ -958,6 +964,34 @@ fn run_skin(args: &[String]) -> Result<ExitCode, CliErr> {
     let rep = mm_input.skin_check(&spec).map_err(CliErr::usage)?;
     println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| CliErr::usage(format!("json serialization failed: {e}")))?);
     // A skin stretched or squashed past its limits anywhere in a joint's range is a failed check.
+    Ok(if rep.ok { ExitCode::Ok } else { ExitCode::DfmFail })
+}
+
+fn run_diff(args: &[String]) -> Result<ExitCode, CliErr> {
+    let (mut files, mut rel, mut abs) = (Vec::new(), 0.01, 1e-9);
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--rel-tol" => rel = parse_pos_f64(next_value(args, &mut i, inline, flag)?, flag)?,
+            "--abs-tol" => abs = parse_pos_f64(next_value(args, &mut i, inline, flag)?, flag)?,
+            _ if raw.starts_with('-') => return Err(CliErr::usage(format!("unknown flag '{raw}' for diff"))),
+            _ => {
+                files.push(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+    if files.len() != 2 {
+        return Err(CliErr::usage("diff needs two report files: <before.json> <after.json>"));
+    }
+    let read = |p: &str| -> Result<serde_json::Value, CliErr> {
+        let raw = std::fs::read_to_string(p).map_err(|e| CliErr::usage(format!("cannot read '{p}': {e}")))?;
+        serde_json::from_str(&raw).map_err(|e| CliErr::usage(format!("'{p}' is not JSON: {e}")))
+    };
+    let rep = sculta_print::diff::diff_reports(&read(&files[0])?, &read(&files[1])?, rel, abs).map_err(CliErr::usage)?;
+    println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| CliErr::usage(format!("json serialization failed: {e}")))?);
     Ok(if rep.ok { ExitCode::Ok } else { ExitCode::DfmFail })
 }
 
@@ -1605,6 +1639,7 @@ fn run() -> Result<ExitCode, CliErr> {
         "plan" => run_plan(&args[1..]),
         "assembly" => run_assembly(&args[1..]),
         "joints" => run_joints(&args[1..]),
+        "diff" => run_diff(&args[1..]),
         "skin" => run_skin(&args[1..]),
         "thickness" => run_thickness(&args[1..]),
         "orient" => run_orient(&args[1..]),
