@@ -85,6 +85,14 @@ pub struct AssemblySpec {
     /// motion frees them), so they do not block each other's slide. Anything else that locks them in still does.
     #[serde(default)]
     pub joint_release: bool,
+    /// Soft tissue that is anchored into whatever it touches (muscle, ligament, capsule): part names or `prefix*`.
+    /// With `auto_fuse_mm`, a part named here and any part it touches (within that distance, or overlapping) are one
+    /// anchored pair: they are not blockers of each other, like `fused` pairs but found from the geometry.
+    #[serde(default)]
+    pub soft_parts: Vec<String>,
+    /// How close a soft part must be to another part to count as anchored to it, mm; 0 turns this off.
+    #[serde(default)]
+    pub auto_fuse_mm: f64,
     /// Most worker threads; 0 uses up to 16 (every core up to that).
     #[serde(default)]
     pub threads: usize,
@@ -299,6 +307,49 @@ fn slides_clear_from(p: Body, start: Vec3, other: Body, dir: Vec3, reach: f64, m
     false
 }
 
+/// Pairs (smaller index first) with at least one part in `soft` that touch, overlap or lie within `tol` mm of each other.
+fn anchored_pairs(meshes: &[PolyMesh], preps: &[PreparedMesh], bodies: &[Body], soft: &BTreeSet<usize>, tol: f64, threads: usize) -> BTreeSet<(usize, usize)> {
+    let cap = if threads > 0 { threads } else { 16 };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cap).min(soft.len().max(1));
+    let list: Vec<usize> = soft.iter().copied().collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out = BTreeSet::new();
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut found = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&i) = list.get(k) else { break };
+                        for j in 0..bodies.len() {
+                            if j == i || (soft.contains(&j) && j < i) {
+                                continue;
+                            }
+                            let (a, b) = (bodies[i].bb, bodies[j].bb);
+                            let gap = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(a.min.y - b.max.y).max(b.min.y - a.max.y).max(a.min.z - b.max.z).max(b.min.z - a.max.z);
+                            if gap > tol {
+                                continue;
+                            }
+                            let r = clearance_prepared(&meshes[i], Some(&preps[i]), &meshes[j], Some(&preps[j]));
+                            if r.intersecting || r.flush_contact || r.min_distance <= tol {
+                                found.push((i.min(j), i.max(j)));
+                            }
+                        }
+                    }
+                    found
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(f) = h.join() {
+                out.extend(f);
+            }
+        }
+    });
+    out
+}
+
 /// A part taken out: its index, the direction it finally leaves in, and for a two-leg path the first leg and how far.
 type Removal = (usize, Vec3, Option<(Vec3, f64)>);
 
@@ -395,9 +446,21 @@ impl crate::LoadedInput {
         let joint_pair = |a: &str, b: &str| {
             spec.joint_release && spec.joints.as_ref().is_some_and(|t| t.joints.iter().any(|j| (j.parent == a && j.child == b) || (j.parent == b && j.child == a)))
         };
-        let no_block = |a: &str, b: &str| is_fused(a, b) || joint_pair(a, b);
         let idx: BTreeMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
         let mut warnings = Vec::new();
+        let anchored = if spec.auto_fuse_mm > 0.0 && !spec.soft_parts.is_empty() {
+            let soft: BTreeSet<usize> = crate::harness::expand_names(&spec.soft_parts, &names, "assembly soft_parts")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect();
+            let found = anchored_pairs(&meshes, &preps, &bodies, &soft, spec.auto_fuse_mm, spec.threads);
+            warnings.push(format!("{} anchored pair(s) found from {} soft part(s) within {} mm; they do not block each other", found.len(), soft.len(), spec.auto_fuse_mm));
+            found
+        } else {
+            BTreeSet::new()
+        };
+        let anchor_pair = |a: &str, b: &str| match (idx.get(a), idx.get(b)) {
+            (Some(&i), Some(&j)) => anchored.contains(&(i.min(j), i.max(j))),
+            _ => false,
+        };
+        let no_block = |a: &str, b: &str| is_fused(a, b) || joint_pair(a, b) || anchor_pair(a, b);
 
         // Scene size sets how far a part has to slide to be clear, and the smallest step.
         let (mut lo, mut hi) = (Vec3::splat(f64::INFINITY), Vec3::splat(f64::NEG_INFINITY));
@@ -687,6 +750,8 @@ impl crate::LoadedInput {
             min_step_mm: spec.min_step_mm,
             overlap_ok: spec.overlap_ok,
             joint_release: spec.joint_release,
+            soft_parts: spec.soft_parts.clone(),
+            auto_fuse_mm: spec.auto_fuse_mm,
             threads: spec.threads,
         };
         let mut warnings = Vec::new();

@@ -65,6 +65,8 @@ fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
         ("print_assembly", "dogleg") => "Try a two-leg path for a part with no straight way out (default true).",
         ("print_assembly", "min_step_mm") => "Smallest step along a slide, mm; thinner walls can be skipped over. 0 picks one from the scene size.",
         ("print_assembly", "joint_release") => "True with `joints`: the two parts of a joint do not block each other (the joint's own motion frees them); other parts still do.",
+        ("print_assembly", "soft_parts") => "Soft tissue anchored into what it touches (muscle, ligament, capsule): part names or prefix*. Used with auto_fuse_mm.",
+        ("print_assembly", "auto_fuse_mm") => "With soft_parts: a soft part and any part within this many mm (or overlapping) are an anchored pair and do not block each other. 0 is off.",
         ("print_assembly", "threads") => "Most worker threads, 0 for up to 16.",
         ("print_assembly", "overlap_ok") => "True when parts that overlap in the scene are meant to (muscle anchored in bone, scanned parts with overlapping segmentations): a slide that starts inside an overlap is clear once the part leaves it. Default false.",
         ("print_joints", "gravity") => "Direction gravity pulls, [x, y, z] (any length; default [0, 0, -1]).",
@@ -640,6 +642,8 @@ pub fn tools_list_json() -> Value {
                     "overlap_ok": { "type": "boolean" },
                     "joint_release": { "type": "boolean" },
                     "threads": { "type": "integer" },
+                    "soft_parts": { "type": "array", "items": { "type": "string" } },
+                    "auto_fuse_mm": { "type": "number" },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }
                 },
@@ -1327,7 +1331,7 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
 fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "groups", "joints", "min_step_mm", "overlap_ok", "joint_release", "threads"] {
+    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "groups", "joints", "min_step_mm", "overlap_ok", "joint_release", "threads", "soft_parts", "auto_fuse_mm"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }

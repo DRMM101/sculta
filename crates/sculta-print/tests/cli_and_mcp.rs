@@ -2592,6 +2592,15 @@ fn test_assembly_orders_a_buried_core_checks_screw_access_and_reports_a_sealed_c
     let r = run(&sealed, &joined.replace("\"joint_release\":true,", ""));
     assert_eq!(r.status.code(), Some(3), "{}", err(&r));
 
+    // A soft part anchored to what is within auto_fuse_mm of it: the core is 7 mm from the case wall, so 8 mm anchors it
+    // and 2 mm does not; a soft_parts pattern that matches nothing is refused.
+    let r = run(&sealed, r#"{"soft_parts":["co*"],"auto_fuse_mm":8}"#);
+    assert_eq!(r.status.code(), Some(0), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert!(v["warnings"].to_string().contains("anchored pair"), "{v}");
+    assert_eq!(run(&sealed, r#"{"soft_parts":["core"],"auto_fuse_mm":2}"#).status.code(), Some(3));
+    assert!(!run(&sealed, r#"{"soft_parts":["ghost*"],"auto_fuse_mm":8}"#).status.success());
+
     // A single part, an unknown part and a bad direction are refused. MCP carries it.
     let one = scene("one.sculta", "a = box(10, 10, 10)");
     assert!(!run(&one, "{}").status.success());
