@@ -241,8 +241,61 @@ pub(crate) fn revolved_mesh(from: Vec3, axis: Vec3, stations: &[(f64, f64)], sid
     m
 }
 
-/// For one part: each direction it was tried in and the parts that block it there.
-type Blocked = Vec<(Vec3, BTreeSet<usize>)>;
+/// How far one part's check of one direction has got. The parts it could hit are tried nearest first; the first one
+/// found in the way (`witness`) is enough to rule the direction out, and the rest are only tried if that part is later
+/// taken out. Candidates before `pos` were tried and are clear (or gone), so nothing is ever tried twice.
+#[derive(Clone, Copy)]
+struct Scan {
+    pos: usize,
+    witness: Option<usize>,
+}
+
+/// `f(0..n)` on up to `threads` workers (0 = up to 16), results in index order.
+fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Result<Vec<T>, String> {
+    let cap = if threads > 0 { threads } else { 16 };
+    let workers = std::thread::available_parallelism().map_or(1, |c| c.get()).min(cap).min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    let mut panicked = false;
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        done.push((i, f(i)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for h in handles {
+            match h.join() {
+                Ok(done) => {
+                    for (i, r) in done {
+                        slots[i] = Some(r);
+                    }
+                }
+                Err(_) => panicked = true,
+            }
+        }
+    });
+    if panicked || slots.iter().any(Option::is_none) {
+        return Err("assembly: a worker thread failed while checking slides".into());
+    }
+    Ok(slots.into_iter().flatten().collect())
+}
+
+/// Squared distance between two boxes (0 when they touch or overlap).
+fn box_gap2(a: &Aabb, b: &Aabb) -> f64 {
+    let d = |lo_a: f64, hi_a: f64, lo_b: f64, hi_b: f64| (lo_a - hi_b).max(lo_b - hi_a).max(0.0);
+    let (dx, dy, dz) = (d(a.min.x, a.max.x, b.min.x, b.max.x), d(a.min.y, a.max.y, b.min.y, b.max.y), d(a.min.z, a.max.z, b.min.z, b.max.z));
+    dx * dx + dy * dy + dz * dz
+}
 
 /// A part with what a slide test reuses: its mesh, the prepared triangles and tree, and its box.
 #[derive(Clone, Copy)]
@@ -499,58 +552,39 @@ impl crate::LoadedInput {
         };
         let dir_label = |d: Vec3| dir_name(d).map_or_else(|| format!("({:.2}, {:.2}, {:.2})", d.x, d.y, d.z), str::to_string);
 
-        // Which parts block each part's slide, for every direction, with all parts in place.
-        // Each part's slides are independent of the others', so they run on all the cores.
+        // Which parts could block each part, nearest first. A slide check stops at the first part found in the way, and only
+        // goes on to the others if that part is later taken out; so most (part, direction) pairs cost a few slide tests, not one
+        // per part in the scene.
         let all_dirs: Vec<Vec<Vec3>> = (0..meshes.len()).map(dirs_of).collect::<Result<_, _>>()?;
-        let one_part = |pi: usize| -> Blocked {
-            all_dirs[pi]
-                .iter()
-                .map(|&d| {
-                    let set: BTreeSet<usize> = (0..bodies.len()).filter(|&qi| qi != pi && !no_block(&names[pi], &names[qi]) && !slides_clear(bodies[pi], bodies[qi], d, reach, min_step, spec.overlap_ok)).collect();
-                    (d, set)
-                })
-                .collect()
-        };
-        let cap = if spec.threads > 0 { spec.threads } else { 16 };
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cap).min(meshes.len().max(1));
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut slots: Vec<Option<Blocked>> = vec![None; meshes.len()];
-        let mut worker_panicked = false;
-        std::thread::scope(|sc| {
-            let handles: Vec<_> = (0..threads)
-                .map(|_| {
-                    sc.spawn(|| {
-                        let mut done = Vec::new();
-                        loop {
-                            let pi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if pi >= bodies.len() {
-                                break;
-                            }
-                            done.push((pi, one_part(pi)));
-                        }
-                        done
-                    })
-                })
-                .collect();
-            for h in handles {
-                match h.join() {
-                    Ok(done) => {
-                        for (pi, r) in done {
-                            slots[pi] = Some(r);
-                        }
-                    }
-                    Err(_) => worker_panicked = true,
+        let cands: Vec<Vec<usize>> = (0..bodies.len())
+            .map(|pi| {
+                let mut v: Vec<usize> = (0..bodies.len()).filter(|&q| q != pi && !no_block(&names[pi], &names[q])).collect();
+                v.sort_by(|&a, &b| box_gap2(&bodies[pi].bb, &bodies[a].bb).total_cmp(&box_gap2(&bodies[pi].bb, &bodies[b].bb)).then(a.cmp(&b)));
+                v
+            })
+            .collect();
+        let is_free = |pi: usize, s: Scan| s.witness.is_none() && s.pos >= cands[pi].len();
+        let advance = |pi: usize, di: usize, mut s: Scan, live: &BTreeSet<usize>| -> Scan {
+            if s.witness.is_some_and(|w| live.contains(&w)) {
+                return s;
+            }
+            s.witness = None;
+            while s.pos < cands[pi].len() {
+                let q = cands[pi][s.pos];
+                s.pos += 1;
+                if live.contains(&q) && !slides_clear(bodies[pi], bodies[q], all_dirs[pi][di], reach, min_step, spec.overlap_ok) {
+                    s.witness = Some(q);
+                    break;
                 }
             }
-        });
-        if worker_panicked || slots.iter().any(Option::is_none) {
-            return Err("assembly: a worker thread failed while checking slides".into());
-        }
-        let blockers: Vec<Blocked> = slots.into_iter().flatten().collect();
-        let parts: Vec<PartAccess> = blockers
+            s
+        };
+        let everyone: BTreeSet<usize> = (0..bodies.len()).collect();
+        let mut scans: Vec<Vec<Scan>> = par_map(bodies.len(), spec.threads, |pi| (0..all_dirs[pi].len()).map(|di| advance(pi, di, Scan { pos: 0, witness: None }, &everyone)).collect())?;
+        let parts: Vec<PartAccess> = scans
             .iter()
             .enumerate()
-            .map(|(pi, per)| PartAccess { name: names[pi].clone(), free_directions: per.iter().filter(|(_, s)| s.is_empty()).map(|(d, _)| dir_label(*d)).collect() })
+            .map(|(pi, per)| PartAccess { name: names[pi].clone(), free_directions: per.iter().enumerate().filter(|(_, s)| is_free(pi, **s)).map(|(di, _)| dir_label(all_dirs[pi][di])).collect() })
             .collect();
 
         // Depth in the joint tree: a part hanging off another is fitted after it, so it is taken out first.
@@ -572,6 +606,36 @@ impl crate::LoadedInput {
         // (part, the direction it finally leaves in, and for a two-leg path the first leg out and how far).
         let mut removed: Vec<Removal> = Vec::new();
         while !remaining.is_empty() {
+            // A direction ruled out by a part that has now gone is looked at again, from where it left off, on all the cores.
+            let stale: Vec<usize> = remaining
+                .iter()
+                .copied()
+                .filter(|&pi| {
+                    for s in &scans[pi] {
+                        if is_free(pi, *s) {
+                            return false;
+                        }
+                        if !s.witness.is_some_and(|w| remaining.contains(&w)) {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .collect();
+            let fresh = par_map(stale.len(), spec.threads, |k| {
+                let pi = stale[k];
+                let mut v = scans[pi].clone();
+                for (di, s) in v.iter_mut().enumerate() {
+                    *s = advance(pi, di, *s, &remaining);
+                    if is_free(pi, *s) {
+                        break;
+                    }
+                }
+                v
+            })?;
+            for (&pi, v) in stale.iter().zip(fresh) {
+                scans[pi] = v;
+            }
             // Among the parts that can leave now: the fused partner of the part just taken out first (so a fused pair
             // is assembled one straight after the other), then hanging-off parts, then the one whose first free way
             // out is the earliest in the direction list (from above), then by name so the answer is the same every run.
@@ -579,7 +643,7 @@ impl crate::LoadedInput {
             let not_partner = |pi: usize| !last.is_some_and(|l| is_fused(&names[pi], &names[l]));
             let pick = remaining
                 .iter()
-                .filter_map(|&pi| blockers[pi].iter().enumerate().find(|(_, (_, s))| s.is_disjoint(&remaining)).map(|(di, (d, _))| (pi, *d, di)))
+                .filter_map(|&pi| scans[pi].iter().enumerate().find(|(_, s)| is_free(pi, **s)).map(|(di, _)| (pi, all_dirs[pi][di], di)))
                 .min_by(|a, b| not_partner(a.0).cmp(&not_partner(b.0)).then(depth[b.0].cmp(&depth[a.0])).then(a.2.cmp(&b.2)).then(names[a.0].cmp(&names[b.0])))
                 .map(|(pi, d, _)| (pi, d));
             match pick {
@@ -637,17 +701,24 @@ impl crate::LoadedInput {
         for n in &dogleg_parts {
             warnings.push(format!("part '{n}' has no straight way out and goes in by a two-leg path (see `then`)"));
         }
-        let stuck: Vec<Stuck> = remaining
+        // For the parts left, every part in the way in every direction (what the report lists).
+        let left: Vec<usize> = remaining.iter().copied().collect();
+        let in_way: Vec<Vec<Vec<usize>>> = par_map(left.len(), spec.threads, |k| {
+            let pi = left[k];
+            (0..all_dirs[pi].len())
+                .map(|di| {
+                    let mut v: Vec<usize> = cands[pi].iter().copied().filter(|q| remaining.contains(q) && !slides_clear(bodies[pi], bodies[*q], all_dirs[pi][di], reach, min_step, spec.overlap_ok)).collect();
+                    v.sort_unstable();
+                    v
+                })
+                .collect()
+        })?;
+        let stuck: Vec<Stuck> = left
             .iter()
-            .map(|&pi| {
-                let best = blockers[pi].iter().map(|(_, s)| s.intersection(&remaining).copied().collect::<Vec<_>>()).min_by_key(Vec::len).unwrap_or_default();
-                let directions = blockers[pi]
-                    .iter()
-                    .map(|(d, set)| {
-                        let live: Vec<usize> = set.intersection(&remaining).copied().collect();
-                        StuckDirection { direction: dir_label(*d), blockers: live.len(), first: live.iter().take(3).map(|&q| names[q].clone()).collect() }
-                    })
-                    .collect();
+            .zip(&in_way)
+            .map(|(&pi, per)| {
+                let best = per.iter().min_by_key(|v| v.len()).cloned().unwrap_or_default();
+                let directions = per.iter().enumerate().map(|(di, live)| StuckDirection { direction: dir_label(all_dirs[pi][di]), blockers: live.len(), first: live.iter().take(3).map(|&q| names[q].clone()).collect() }).collect();
                 Stuck { part: names[pi].clone(), blocked_by: best.into_iter().map(|q| names[q].clone()).collect(), directions }
             })
             .collect();
