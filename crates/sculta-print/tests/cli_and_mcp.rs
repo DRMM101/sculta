@@ -2556,6 +2556,21 @@ fn test_assembly_orders_a_buried_core_checks_screw_access_and_reports_a_sealed_c
     assert!(lid_all > 1, "{v_all}");
     assert_eq!(v_all["order"], v["order"]);
 
+    // Layers: the geometry still decides what can go in, so a layer the geometry contradicts is warned about, not obeyed.
+    let r_l = run(&f, r#"{"layers":[["lid"],["core"]]}"#);
+    let v_l: Value = serde_json::from_slice(&r_l.stdout).unwrap();
+    assert_eq!(v_l["order"], v["order"], "{v_l}");
+    assert!(v_l["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("layers below")), "{v_l}");
+    // Two parts that don't touch go in layer by layer: the inner layer first, whatever their names sort to.
+    let pair = scene("layers.sculta", "a = box(10, 10, 10, at=(0, 0, 0))\nb = box(10, 10, 10, at=(40, 0, 0))");
+    let names_of = |spec: &str| -> Vec<String> {
+        let r = run(&pair, spec);
+        let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+        v["order"].as_array().unwrap().iter().map(|s| s["part"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(names_of(r#"{"layers":[["b"],["a"]]}"#), ["b", "a"]);
+    assert_eq!(names_of(r#"{"layers":[["a"],["b"]]}"#), ["a", "b"]);
+
     // Screw access depends on when it is driven: a driver from above reaches the core before the lid is on, not after.
     let fasteners = r#""fasteners":[
         {"name":"side","part":"cup","head":[20,0,15],"axis":[1,0,0],"tool_radius":3,"tool_length":10},

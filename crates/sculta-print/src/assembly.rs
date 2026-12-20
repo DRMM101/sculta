@@ -105,6 +105,12 @@ pub struct AssemblySpec {
     /// stops at its first free direction, which is all the order needs and far cheaper on scenes of hundreds of parts.
     #[serde(default)]
     pub all_free_directions: bool,
+    /// Tissue layers, innermost first (bone, then cartilage and ligament, then muscle): each entry is a list of part
+    /// names or `prefix*`. Among the parts free to leave, the outermost layer is taken out first, so reversed the
+    /// innermost goes in first wherever the geometry allows it. A part not listed has no layer. A part that still has
+    /// to go in ahead of a lower layer is warned about.
+    #[serde(default)]
+    pub layers: Vec<Vec<String>>,
     /// Most worker threads; 0 uses up to 16 (every core up to that).
     #[serde(default)]
     pub threads: usize,
@@ -637,6 +643,15 @@ impl crate::LoadedInput {
         }
 
         // Take parts out one at a time from a free direction; reversed, that is the assembly order.
+        // Layer rank per part (innermost 1); unlisted parts are 0 and carry no preference.
+        let mut layer = vec![0usize; names.len()];
+        for (k, list) in spec.layers.iter().enumerate() {
+            for n in crate::harness::expand_names(list, &names, "assembly layers")? {
+                if let Some(&i) = idx.get(n.as_str()) {
+                    layer[i] = k + 1;
+                }
+            }
+        }
         let mut remaining: BTreeSet<usize> = (0..names.len()).collect();
         let mut dogleg_parts: Vec<String> = Vec::new();
         let dogleg_left = std::cell::Cell::new(DOGLEG_TOTAL_BUDGET);
@@ -681,7 +696,7 @@ impl crate::LoadedInput {
             let pick = remaining
                 .iter()
                 .filter_map(|&pi| scans[pi].iter().enumerate().find(|(_, s)| is_free(pi, **s)).map(|(di, _)| (pi, all_dirs[pi][di], di)))
-                .min_by(|a, b| not_partner(a.0).cmp(&not_partner(b.0)).then(depth[b.0].cmp(&depth[a.0])).then(a.2.cmp(&b.2)).then(names[a.0].cmp(&names[b.0])))
+                .min_by(|a, b| not_partner(a.0).cmp(&not_partner(b.0)).then(layer[b.0].cmp(&layer[a.0])).then(depth[b.0].cmp(&depth[a.0])).then(a.2.cmp(&b.2)).then(names[a.0].cmp(&names[b.0])))
                 .map(|(pi, d, _)| (pi, d));
             match pick {
                 Some((pi, d)) => {
@@ -733,6 +748,24 @@ impl crate::LoadedInput {
                 if a.abs_diff(b) != 1 {
                     warnings.push(format!("fused pair '{}' + '{}' could not be assembled one straight after the other (steps {a} and {b})", pair[0], pair[1]));
                 }
+            }
+        }
+        // Layer order: a part that goes in while a lower layer is still to come was forced by the geometry.
+        if !spec.layers.is_empty() {
+            let rank_of = |step: &AssemblyStep| idx.get(step.part.as_str()).map_or(0, |&i| layer[i]);
+            let mut lowest_after = usize::MAX;
+            let mut out_of_order = Vec::new();
+            for step in order.iter().rev() {
+                let r = rank_of(step);
+                if r > 0 {
+                    if r > lowest_after {
+                        out_of_order.push(step.part.as_str());
+                    }
+                    lowest_after = lowest_after.min(r);
+                }
+            }
+            if !out_of_order.is_empty() {
+                warnings.push(format!("{} part(s) could not go in after the layers below them (the geometry forces them in first): {}", out_of_order.len(), out_of_order.iter().take(12).copied().collect::<Vec<_>>().join(", ")));
             }
         }
         for n in &dogleg_parts {
@@ -863,6 +896,7 @@ impl crate::LoadedInput {
             articulate_mm: spec.articulate_mm,
             auto_fuse_mm: spec.auto_fuse_mm,
             all_free_directions: spec.all_free_directions,
+            layers: spec.layers.clone(),
             threads: spec.threads,
         };
         let mut warnings = Vec::new();
