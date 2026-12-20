@@ -90,6 +90,14 @@ pub struct AssemblySpec {
     /// anchored pair: they are not blockers of each other, like `fused` pairs but found from the geometry.
     #[serde(default)]
     pub soft_parts: Vec<String>,
+    /// The other way round: the rigid parts (bone), named or `prefix*`; every part not listed is soft. Easier than
+    /// naming all the soft tissue, and a soft part can't be missed. Not with `soft_parts`.
+    #[serde(default)]
+    pub rigid_parts: Vec<String>,
+    /// With `rigid_parts`: two rigid parts that touch or lie within this many mm of each other articulate (a joint, left
+    /// unbonded with a release layer between), so they do not block each other either; 0 is off.
+    #[serde(default)]
+    pub articulate_mm: f64,
     /// How close a soft part must be to another part to count as anchored to it, mm; 0 turns this off.
     #[serde(default)]
     pub auto_fuse_mm: f64,
@@ -361,7 +369,7 @@ fn slides_clear_from(p: Body, start: Vec3, other: Body, dir: Vec3, reach: f64, m
 }
 
 /// Pairs (smaller index first) with at least one part in `soft` that touch, overlap or lie within `tol` mm of each other.
-fn anchored_pairs(meshes: &[PolyMesh], preps: &[PreparedMesh], bodies: &[Body], soft: &BTreeSet<usize>, tol: f64, threads: usize) -> BTreeSet<(usize, usize)> {
+fn anchored_pairs(meshes: &[PolyMesh], preps: &[PreparedMesh], bodies: &[Body], soft: &BTreeSet<usize>, only: Option<&BTreeSet<usize>>, tol: f64, threads: usize) -> BTreeSet<(usize, usize)> {
     let cap = if threads > 0 { threads } else { 16 };
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cap).min(soft.len().max(1));
     let list: Vec<usize> = soft.iter().copied().collect();
@@ -376,7 +384,7 @@ fn anchored_pairs(meshes: &[PolyMesh], preps: &[PreparedMesh], bodies: &[Body], 
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(&i) = list.get(k) else { break };
                         for j in 0..bodies.len() {
-                            if j == i || (soft.contains(&j) && j < i) {
+                            if j == i || (soft.contains(&j) && j < i) || only.is_some_and(|o| !o.contains(&j)) {
                                 continue;
                             }
                             let (a, b) = (bodies[i].bb, bodies[j].bb);
@@ -501,14 +509,29 @@ impl crate::LoadedInput {
         };
         let idx: BTreeMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
         let mut warnings = Vec::new();
-        let anchored = if spec.auto_fuse_mm > 0.0 && !spec.soft_parts.is_empty() {
-            let soft: BTreeSet<usize> = crate::harness::expand_names(&spec.soft_parts, &names, "assembly soft_parts")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect();
-            let found = anchored_pairs(&meshes, &preps, &bodies, &soft, spec.auto_fuse_mm, spec.threads);
+        if !spec.soft_parts.is_empty() && !spec.rigid_parts.is_empty() {
+            return Err("assembly: give soft_parts or rigid_parts, not both".into());
+        }
+        let rigid: BTreeSet<usize> = crate::harness::expand_names(&spec.rigid_parts, &names, "assembly rigid_parts")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect();
+        let mut anchored = BTreeSet::new();
+        if spec.auto_fuse_mm > 0.0 && !(spec.soft_parts.is_empty() && spec.rigid_parts.is_empty()) {
+            let soft: BTreeSet<usize> = if spec.rigid_parts.is_empty() {
+                crate::harness::expand_names(&spec.soft_parts, &names, "assembly soft_parts")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect()
+            } else {
+                (0..names.len()).filter(|i| !rigid.contains(i)).collect()
+            };
+            let found = anchored_pairs(&meshes, &preps, &bodies, &soft, None, spec.auto_fuse_mm, spec.threads);
             warnings.push(format!("{} anchored pair(s) found from {} soft part(s) within {} mm; they do not block each other", found.len(), soft.len(), spec.auto_fuse_mm));
-            found
-        } else {
-            BTreeSet::new()
-        };
+            anchored = found;
+        }
+        if spec.articulate_mm > 0.0 {
+            if rigid.is_empty() {
+                return Err("assembly: articulate_mm needs rigid_parts".into());
+            }
+            let found = anchored_pairs(&meshes, &preps, &bodies, &rigid, Some(&rigid), spec.articulate_mm, spec.threads);
+            warnings.push(format!("{} articulating pair(s) of rigid parts within {} mm; they do not block each other (a release layer goes between them)", found.len(), spec.articulate_mm));
+            anchored.extend(found);
+        }
         let anchor_pair = |a: &str, b: &str| match (idx.get(a), idx.get(b)) {
             (Some(&i), Some(&j)) => anchored.contains(&(i.min(j), i.max(j))),
             _ => false,
@@ -822,6 +845,8 @@ impl crate::LoadedInput {
             overlap_ok: spec.overlap_ok,
             joint_release: spec.joint_release,
             soft_parts: spec.soft_parts.clone(),
+            rigid_parts: spec.rigid_parts.clone(),
+            articulate_mm: spec.articulate_mm,
             auto_fuse_mm: spec.auto_fuse_mm,
             threads: spec.threads,
         };

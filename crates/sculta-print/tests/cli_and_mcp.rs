@@ -2601,6 +2601,15 @@ fn test_assembly_orders_a_buried_core_checks_screw_access_and_reports_a_sealed_c
     assert_eq!(run(&sealed, r#"{"soft_parts":["core"],"auto_fuse_mm":2}"#).status.code(), Some(3));
     assert!(!run(&sealed, r#"{"soft_parts":["ghost*"],"auto_fuse_mm":8}"#).status.success());
 
+    // rigid_parts is soft_parts the other way round: everything not named is soft. articulate_mm lets two rigid parts
+    // that lie that close pass (a joint); it needs rigid_parts, and rigid_parts cannot be combined with soft_parts.
+    assert_eq!(run(&sealed, r#"{"rigid_parts":["case"],"auto_fuse_mm":8}"#).status.code(), Some(0));
+    assert_eq!(run(&sealed, r#"{"rigid_parts":["case"],"auto_fuse_mm":2}"#).status.code(), Some(3));
+    assert_eq!(run(&sealed, r#"{"rigid_parts":["case","core"],"articulate_mm":8}"#).status.code(), Some(0));
+    assert_eq!(run(&sealed, r#"{"rigid_parts":["case","core"],"articulate_mm":2}"#).status.code(), Some(3));
+    assert!(!run(&sealed, r#"{"articulate_mm":8}"#).status.success());
+    assert!(!run(&sealed, r#"{"rigid_parts":["case"],"soft_parts":["core"],"auto_fuse_mm":8}"#).status.success());
+
     // A single part, an unknown part and a bad direction are refused. MCP carries it.
     let one = scene("one.sculta", "a = box(10, 10, 10)");
     assert!(!run(&one, "{}").status.success());
