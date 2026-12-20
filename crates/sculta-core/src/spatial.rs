@@ -69,6 +69,7 @@ impl SectionReport {
     }
 }
 
+#[derive(Clone)]
 struct FastTri {
     v: [Vec3; 3],
     aabb: Aabb,
@@ -502,11 +503,6 @@ fn clearance_impl(
 ) -> ClearanceReport {
     let bba = a.aabb();
     let bbb = b.aabb();
-    let gap = [
-        (bba.min.x - bbb.max.x).max(bbb.min.x - bba.max.x),
-        (bba.min.y - bbb.max.y).max(bbb.min.y - bba.max.y),
-        (bba.min.z - bbb.max.z).max(bbb.min.z - bba.max.z),
-    ];
     let own_tris_a;
     let tris_a: &[FastTri] = match prep_a {
         Some(p) => &p.tris,
@@ -523,6 +519,26 @@ fn clearance_impl(
             &own_tris_b
         }
     };
+    clearance_core(tris_a, prep_a, tris_b, prep_b, &bba, &bbb, check_contained.then_some((a, b)))
+}
+
+/// The measurement itself, on flattened triangles. `bba`/`bbb` are the parts' full boxes (they set the scale and the
+/// flush-contact tolerance, so a moving part passes its whole box even when only some of its triangles are tested);
+/// `contain` is the two meshes when containment (one inside the other) should be checked.
+fn clearance_core(
+    tris_a: &[FastTri],
+    prep_a: Option<&PreparedMesh>,
+    tris_b: &[FastTri],
+    prep_b: Option<&PreparedMesh>,
+    bba: &Aabb,
+    bbb: &Aabb,
+    contain: Option<(&PolyMesh, &PolyMesh)>,
+) -> ClearanceReport {
+    let gap = [
+        (bba.min.x - bbb.max.x).max(bbb.min.x - bba.max.x),
+        (bba.min.y - bbb.max.y).max(bbb.min.y - bba.max.y),
+        (bba.min.z - bbb.max.z).max(bbb.min.z - bba.max.z),
+    ];
     let own_bvh_b;
     let bvh_b: Option<&SpatialBvh> = if tris_b.len() > 24 && tris_a.len() > 8 {
         Some(match prep_b {
@@ -535,7 +551,7 @@ fn clearance_impl(
     } else {
         None
     };
-    let (d2, pa, pb) = closest_surfaces_with_bvh(tris_a, tris_b, bvh_b, &bbb);
+    let (d2, pa, pb) = closest_surfaces_with_bvh(tris_a, tris_b, bvh_b, bbb);
     let scale = bba.size().len().max(bbb.size().len()).max(1e-12);
     let contact_eps = 1e-12 * scale;
     let contact_eps2 = contact_eps * contact_eps;
@@ -544,10 +560,7 @@ fn clearance_impl(
     let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
     let flush_eps = 1e-4 * scale;
     let aabb_strictly_overlaps = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
-    let contained = check_contained
-        && d2.is_finite()
-        && aabb_strictly_overlaps
-        && (has_contained_component(a, tris_b, &bbb) || has_contained_component(b, tris_a, &bba));
+    let contained = contain.is_some_and(|(a, b)| d2.is_finite() && aabb_strictly_overlaps && (has_contained_component(a, tris_b, bbb) || has_contained_component(b, tris_a, bba)));
     let touching = d2 < contact_eps2;
 
     let (intersecting, flush_contact) = if contained {
@@ -575,7 +588,7 @@ fn clearance_impl(
                 &fresh_a
             }
         };
-        if has_deep_penetration(tris_a, tris_b, bvh_a, bvh_b_ref, &bba, &bbb, scale, !check_contained) {
+        if has_deep_penetration(tris_a, tris_b, bvh_a, bvh_b_ref, bba, bbb, scale, contain.is_none()) {
             (true, false)
         } else {
             (false, true)
@@ -589,6 +602,62 @@ fn clearance_impl(
         closest_a: pa.to_array(),
         closest_b: pb.to_array(),
         aabb_gap: gap,
+    }
+}
+
+/// The part of a prepared mesh that a slide can bring near another part, kept as a small reusable triangle buffer.
+///
+/// A slide test moves a part in many steps and measures the distance to another part at each. Copying and measuring the
+/// whole part per step is what made dense scanned parts (hundreds of thousands of faces) take minutes and gigabytes;
+/// only the triangles whose swept box reaches the other part's box can ever matter, and that is usually a small
+/// patch. The buffer is made once and moved in place, so a step allocates nothing.
+pub struct Slider {
+    origin: Vec<FastTri>,
+    cur: Vec<FastTri>,
+    /// The whole part's box at the start pose (it sets the contact tolerances, as for a whole-mesh measurement).
+    bb: Aabb,
+}
+
+impl PreparedMesh {
+    /// A [`Slider`] for this mesh (box `bb`) first moved by `start` and then slid up to `sweep`, keeping the triangles
+    /// whose swept box comes within a hair of `region` (the other part's box).
+    pub fn slider(&self, bb: &Aabb, start: Vec3, sweep: Vec3, region: &Aabb) -> Slider {
+        // Wider than the contact tolerances of the exact test, so no triangle that could touch is dropped.
+        let pad = 1e-3 * (bb.size().len().max(region.size().len())).max(1e-9);
+        let zone = Aabb { min: region.min - Vec3::splat(pad), max: region.max + Vec3::splat(pad) };
+        let mut origin = Vec::new();
+        for t in &self.tris {
+            let lo = t.aabb.min + start;
+            let hi = t.aabb.max + start;
+            let (end_lo, end_hi) = (lo + sweep, hi + sweep);
+            let swept = Aabb { min: lo.min(end_lo), max: hi.max(end_hi) };
+            if swept.overlaps(&zone, 0.0) {
+                origin.push(FastTri { v: [t.v[0] + start, t.v[1] + start, t.v[2] + start], aabb: Aabb { min: lo, max: hi } });
+            }
+        }
+        let cur = origin.clone();
+        Slider { origin, cur, bb: Aabb { min: bb.min + start, max: bb.max + start } }
+    }
+}
+
+impl Slider {
+    /// Triangles kept.
+    pub fn len(&self) -> usize {
+        self.origin.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.origin.is_empty()
+    }
+
+    /// The measurement between the slider moved by `offset` (from its start pose) and `still` (whose box is `still_bb`).
+    pub fn clearance_at(&mut self, offset: Vec3, still: &PreparedMesh, still_bb: &Aabb) -> ClearanceReport {
+        for (c, o) in self.cur.iter_mut().zip(&self.origin) {
+            c.v = [o.v[0] + offset, o.v[1] + offset, o.v[2] + offset];
+            c.aabb = Aabb { min: o.aabb.min + offset, max: o.aabb.max + offset };
+        }
+        let bb = Aabb { min: self.bb.min + offset, max: self.bb.max + offset };
+        clearance_core(&self.cur, None, &still.tris, Some(still), &bb, still_bb, None)
     }
 }
 

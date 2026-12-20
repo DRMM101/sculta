@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sculta_core::kinematics::KinematicTree;
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::mesh::PolyMesh;
-use sculta_core::spatial::{clearance_prepared, clearance_prepared_surfaces, PreparedMesh};
+use sculta_core::spatial::{clearance_prepared, PreparedMesh};
 
 /// Most distance checks along one slide before the path is called blocked.
 const MAX_STEPS: usize = 6_000;
@@ -75,6 +75,12 @@ pub struct AssemblySpec {
     /// Smallest step along a slide, mm; thinner walls than this can be skipped over. 0 picks one from the scene size.
     #[serde(default = "default_step")]
     pub min_step_mm: f64,
+    /// Parts that overlap each other in the scene are meant to (a muscle anchored into bone, scanned parts whose
+    /// segmentations overlap): a slide that starts inside such an overlap is clear if the part leaves it and then meets
+    /// nothing, instead of being blocked for as long as the overlap lasts. Off by default, where any interference
+    /// after the first step blocks (a pin that must not be pressed through a plate).
+    #[serde(default)]
+    pub overlap_ok: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,6 +130,16 @@ pub struct Stuck {
     pub part: String,
     /// The fewest parts that block it in its best direction; take these out first.
     pub blocked_by: Vec<String>,
+    /// Every direction tried: how many of the remaining parts block it there, and the first few by name.
+    pub directions: Vec<StuckDirection>,
+}
+
+/// One direction a stuck part was tried in.
+#[derive(Debug, Serialize)]
+pub struct StuckDirection {
+    pub direction: String,
+    pub blockers: usize,
+    pub first: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -224,13 +240,13 @@ struct Body<'a> {
 /// Whether `p` can slide `dir` for `reach` mm without hitting `other`. Conservative advancement: the distance between
 /// the two is how far it can safely move, but never less than `min_step`. Only the smaller of the two meshes is moved
 /// (the other way round, by the opposite amount), so a big part with a prepared tree is never re-flattened per step.
-fn slides_clear(p: Body, other: Body, dir: Vec3, reach: f64, min_step: f64) -> bool {
-    slides_clear_from(p, Vec3::ZERO, other, dir, reach, min_step)
+fn slides_clear(p: Body, other: Body, dir: Vec3, reach: f64, min_step: f64, overlap_ok: bool) -> bool {
+    slides_clear_from(p, Vec3::ZERO, other, dir, reach, min_step, overlap_ok)
 }
 
 /// [`slides_clear`] for the part already moved by `start` (a two-leg path's first leg), without building the moved
 /// part again: the offset goes into whichever mesh is the one that moves.
-fn slides_clear_from(p: Body, start: Vec3, other: Body, dir: Vec3, reach: f64, min_step: f64) -> bool {
+fn slides_clear_from(p: Body, start: Vec3, other: Body, dir: Vec3, reach: f64, min_step: f64, overlap_ok: bool) -> bool {
     // The part's swept box must reach the other's box at all.
     let (a, b) = (p.bb, other.bb);
     let (mut lo, mut hi) = (a.min + start, a.max + start);
@@ -246,14 +262,23 @@ fn slides_clear_from(p: Body, start: Vec3, other: Body, dir: Vec3, reach: f64, m
     let part_moves = p.mesh.faces.len() <= other.mesh.faces.len();
     let (small, still, sign) = if part_moves { (p, other, 1.0) } else { (other, p, -1.0) };
     let dir = dir * sign;
-    let mut origin = small.mesh.clone();
-    origin.translate(start * sign);
-    let mut moving = origin.clone();
+    // Only the triangles of `small` that the slide can bring near `still` are measured, in a buffer moved in place:
+    // measuring (and copying) a whole 800 000-face part at every step is what made real scanned parts take minutes.
+    let mut slider = small.prep.slider(&small.bb, start * sign, dir * reach, &still.bb);
+    if slider.is_empty() {
+        return true;
+    }
     let mut t = 0.0;
-    for _ in 0..MAX_STEPS {
-        let r = clearance_prepared_surfaces(&moving, None, still.mesh, Some(still.prep));
-        if r.intersecting && t > 0.0 {
+    // With `overlap_ok`, an overlap the slide starts inside is the design's own: it is left behind, not a block.
+    let mut inside_at_start = false;
+    for i in 0..MAX_STEPS {
+        let r = slider.clearance_at(dir * t, still.prep, &still.bb);
+        if i == 0 {
+            inside_at_start = overlap_ok && r.intersecting;
+        } else if r.intersecting && !inside_at_start {
             return false;
+        } else if !r.intersecting {
+            inside_at_start = false;
         }
         // Interference at the start is the design's own (a press fit); it is not a slide that gets blocked.
         let d = if r.intersecting { 0.0 } else { r.min_distance };
@@ -261,11 +286,8 @@ fn slides_clear_from(p: Body, start: Vec3, other: Body, dir: Vec3, reach: f64, m
         t += step;
         if t >= reach {
             // Last look at the end of the slide.
-            let mut end_pose = origin;
-            end_pose.translate(dir * reach);
-            return !clearance_prepared_surfaces(&end_pose, None, still.mesh, Some(still.prep)).intersecting;
+            return !slider.clearance_at(dir * reach, still.prep, &still.bb).intersecting;
         }
-        moving.translate(dir * step);
     }
     false
 }
@@ -290,7 +312,7 @@ const DOGLEG_FACES_PER_TEST: usize = 2000;
 const DOGLEG_TOTAL_BUDGET: usize = 20_000;
 
 /// A way out for a part with no straight one: slide along `d1` for `len`, then free along `d2`, against `others`.
-fn dogleg_path(p: Body, others: &[Body], dirs: &[Vec3], reach: f64, min_step: f64, total: &std::cell::Cell<usize>) -> Option<(Vec3, f64, Vec3)> {
+fn dogleg_path(p: Body, others: &[Body], dirs: &[Vec3], reach: f64, min_step: f64, total: &std::cell::Cell<usize>, overlap_ok: bool) -> Option<(Vec3, f64, Vec3)> {
     // Each clearance test is a slide against every other part; a fixed budget keeps a large stuck scene from running
     // for minutes (and keeps the answer the same every run).
     let tests = std::cell::Cell::new(0usize);
@@ -298,7 +320,7 @@ fn dogleg_path(p: Body, others: &[Body], dirs: &[Vec3], reach: f64, min_step: f6
     let clear = |start: Vec3, d: Vec3, r: f64| {
         tests.set(tests.get() + cost);
         total.set(total.get().saturating_sub(cost));
-        tests.get() <= DOGLEG_BUDGET && total.get() > 0 && others.iter().all(|q| slides_clear_from(p, start, *q, d, r, min_step))
+        tests.get() <= DOGLEG_BUDGET && total.get() > 0 && others.iter().all(|q| slides_clear_from(p, start, *q, d, r, min_step, overlap_ok))
     };
     for &d1 in dirs {
         // How far it goes along d1 before something stops it.
@@ -410,7 +432,7 @@ impl crate::LoadedInput {
             all_dirs[pi]
                 .iter()
                 .map(|&d| {
-                    let set: BTreeSet<usize> = (0..bodies.len()).filter(|&qi| qi != pi && !is_fused(&names[pi], &names[qi]) && !slides_clear(bodies[pi], bodies[qi], d, reach, min_step)).collect();
+                    let set: BTreeSet<usize> = (0..bodies.len()).filter(|&qi| qi != pi && !is_fused(&names[pi], &names[qi]) && !slides_clear(bodies[pi], bodies[qi], d, reach, min_step, spec.overlap_ok)).collect();
                     (d, set)
                 })
                 .collect()
@@ -498,7 +520,7 @@ impl crate::LoadedInput {
                     for pi in cands {
                         let others: Vec<Body> = remaining.iter().filter(|&&q| q != pi && !is_fused(&names[pi], &names[q])).map(|&q| bodies[q]).collect();
                         let dirs = dirs_of(pi)?;
-                        if let Some((d1, len, d2)) = dogleg_path(bodies[pi], &others, &dirs, reach, min_step, &dogleg_left) {
+                        if let Some((d1, len, d2)) = dogleg_path(bodies[pi], &others, &dirs, reach, min_step, &dogleg_left, spec.overlap_ok) {
                             found = Some((pi, d1, len, d2));
                             break;
                         }
@@ -544,7 +566,14 @@ impl crate::LoadedInput {
             .iter()
             .map(|&pi| {
                 let best = blockers[pi].iter().map(|(_, s)| s.intersection(&remaining).copied().collect::<Vec<_>>()).min_by_key(Vec::len).unwrap_or_default();
-                Stuck { part: names[pi].clone(), blocked_by: best.into_iter().map(|q| names[q].clone()).collect() }
+                let directions = blockers[pi]
+                    .iter()
+                    .map(|(d, set)| {
+                        let live: Vec<usize> = set.intersection(&remaining).copied().collect();
+                        StuckDirection { direction: dir_label(*d), blockers: live.len(), first: live.iter().take(3).map(|&q| names[q].clone()).collect() }
+                    })
+                    .collect();
+                Stuck { part: names[pi].clone(), blocked_by: best.into_iter().map(|q| names[q].clone()).collect(), directions }
             })
             .collect();
         if !stuck.is_empty() {
@@ -644,6 +673,7 @@ impl crate::LoadedInput {
             dogleg: spec.dogleg,
             groups: BTreeMap::new(),
             min_step_mm: spec.min_step_mm,
+            overlap_ok: spec.overlap_ok,
         };
         let mut warnings = Vec::new();
         if spec.joints.is_some() {
