@@ -23,6 +23,19 @@ pub struct RouteResult {
 }
 
 impl crate::LoadedInput {
+    /// Like [`Self::pick_part`], but borrows the part when it sits untransformed in the scene instead of cloning
+    /// it. The planner holds every part at once, so on a large scene the clones would double its memory.
+    pub(crate) fn pick_part_cow(&self, part: &str) -> Result<std::borrow::Cow<'_, PolyMesh>, String> {
+        match &self.geometry {
+            crate::LoadedGeometry::Mesh(m) => Ok(std::borrow::Cow::Borrowed(m)),
+            crate::LoadedGeometry::Scene(s) => s
+                .placed_nodes()
+                .find(|n| n.name == part)
+                .map(|n| n.world_mesh())
+                .ok_or_else(|| format!("no part named '{part}' (the scene's parts: {})", s.placed_nodes().map(|n| n.name.to_string()).collect::<Vec<_>>().join(", "))),
+        }
+    }
+
     /// The one part to operate on: the single mesh, the named scene part, or a scene's only part.
     pub(crate) fn pick_part(&self, part: Option<&str>) -> Result<PolyMesh, String> {
         match (&self.geometry, part) {

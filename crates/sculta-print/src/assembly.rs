@@ -373,7 +373,7 @@ fn slides_clear_from(p: Body, start: Vec3, other: Body, dir: Vec3, reach: f64, m
 }
 
 /// Pairs (smaller index first) with at least one part in `soft` that touch, overlap or lie within `tol` mm of each other.
-fn anchored_pairs(meshes: &[PolyMesh], preps: &[PreparedMesh], bodies: &[Body], soft: &BTreeSet<usize>, only: Option<&BTreeSet<usize>>, tol: f64, threads: usize) -> BTreeSet<(usize, usize)> {
+fn anchored_pairs(meshes: &[std::borrow::Cow<'_, PolyMesh>], preps: &[PreparedMesh], bodies: &[Body], soft: &BTreeSet<usize>, only: Option<&BTreeSet<usize>>, tol: f64, threads: usize) -> BTreeSet<(usize, usize)> {
     let cap = if threads > 0 { threads } else { 16 };
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cap).min(soft.len().max(1));
     let list: Vec<usize> = soft.iter().copied().collect();
@@ -504,8 +504,8 @@ impl crate::LoadedInput {
             }
         }
         let is_fused = |a: &str, b: &str| spec.fused.iter().any(|p| (p[0] == a && p[1] == b) || (p[0] == b && p[1] == a));
-        let meshes: Vec<PolyMesh> = names.iter().map(|n| self.pick_part(Some(n))).collect::<Result<_, _>>()?;
-        let preps: Vec<PreparedMesh> = meshes.iter().map(PreparedMesh::new).collect();
+        let meshes: Vec<std::borrow::Cow<'_, PolyMesh>> = names.iter().map(|n| self.pick_part_cow(n)).collect::<Result<_, _>>()?;
+        let preps: Vec<PreparedMesh> = meshes.iter().map(|m| PreparedMesh::new(m)).collect();
         let bodies: Vec<Body> = meshes.iter().zip(&preps).map(|(m, pr)| Body { mesh: m, prep: pr, bb: m.aabb() }).collect();
         let joint_pair = |a: &str, b: &str| {
             spec.joint_release && spec.joints.as_ref().is_some_and(|t| t.joints.iter().any(|j| (j.parent == a && j.child == b) || (j.parent == b && j.child == a)))
