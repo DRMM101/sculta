@@ -69,6 +69,7 @@ fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
         ("print_assembly", "rigid_parts") => "Instead of soft_parts: name the rigid parts (bone), part names or prefix*; every other part is soft tissue. Not with soft_parts.",
         ("print_assembly", "articulate_mm") => "With rigid_parts: two rigid parts touching or within this many mm articulate (a joint with a release layer) and do not block each other. 0 is off.",
         ("print_assembly", "auto_fuse_mm") => "With soft_parts: a soft part and any part within this many mm (or overlapping) are an anchored pair and do not block each other. 0 is off.",
+        ("print_assembly", "bonded") => "Bonded bodies: an object of body name -> list of part names or `prefix*` (e.g. a rib and its costal cartilage). The members are one rigid body: they do not block each other and are taken out, and placed, together along one common direction. A part is in at most one body.",
         ("print_assembly", "layers") => "Tissue layers, innermost first: a list of lists of part names or `prefix*` (e.g. bone, then cartilage and ligament, then muscle). The innermost layer is placed first wherever the geometry allows; a part forced out of layer order is warned about.",
         ("print_assembly", "all_free_directions") => "True to list every direction each part can leave in (parts[].free_directions). Default false: only the first free direction is found, which is much faster on large scenes.",
         ("print_assembly", "threads") => "Most worker threads, 0 for up to 16.",
@@ -652,6 +653,7 @@ pub fn tools_list_json() -> Value {
                     "auto_fuse_mm": { "type": "number" },
                     "all_free_directions": { "type": "boolean" },
                     "layers": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+                    "bonded": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }
                 },
@@ -1339,7 +1341,7 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
 fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "groups", "joints", "min_step_mm", "overlap_ok", "joint_release", "threads", "soft_parts", "rigid_parts", "articulate_mm", "auto_fuse_mm", "all_free_directions", "layers"] {
+    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "groups", "joints", "min_step_mm", "overlap_ok", "joint_release", "threads", "soft_parts", "rigid_parts", "articulate_mm", "auto_fuse_mm", "all_free_directions", "layers", "bonded"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }

@@ -111,6 +111,11 @@ pub struct AssemblySpec {
     /// to go in ahead of a lower layer is warned about.
     #[serde(default)]
     pub layers: Vec<Vec<String>>,
+    /// Bonded bodies: body name -> member part names (or `prefix*`). The members are fused into one rigid body (a rib and
+    /// its costal cartilage): they do not block each other, they are taken out together along one common direction, and
+    /// they are placed one straight after the other. A part belongs to at most one body.
+    #[serde(default)]
+    pub bonded: BTreeMap<String, Vec<String>>,
     /// Most worker threads; 0 uses up to 16 (every core up to that).
     #[serde(default)]
     pub threads: usize,
@@ -541,11 +546,34 @@ impl crate::LoadedInput {
             warnings.push(format!("{} articulating pair(s) of rigid parts within {} mm; they do not block each other (a release layer goes between them)", found.len(), spec.articulate_mm));
             anchored.extend(found);
         }
+        // Bonded bodies: explicit groups of parts that move as one rigid body.
+        let mut body_of: Vec<Option<usize>> = vec![None; names.len()];
+        let mut bodies_members: Vec<Vec<usize>> = Vec::new();
+        for (bname, list) in &spec.bonded {
+            let members: Vec<usize> = crate::harness::expand_names(list, &names, "assembly bonded")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect();
+            for &m in &members {
+                if let Some(other) = body_of[m] {
+                    return Err(format!("assembly: part '{}' is in two bonded bodies ('{bname}' and another, #{other})", names[m]));
+                }
+                body_of[m] = Some(bodies_members.len());
+            }
+            if members.len() > 1 {
+                bodies_members.push(members);
+            } else {
+                for &m in &members {
+                    body_of[m] = None;
+                }
+            }
+        }
+        if !bodies_members.is_empty() {
+            warnings.push(format!("{} bonded body(ies), {} parts: each is taken out as one rigid body", bodies_members.len(), bodies_members.iter().map(Vec::len).sum::<usize>()));
+        }
+        let same_body = |i: usize, j: usize| body_of[i].is_some() && body_of[i] == body_of[j];
         let anchor_pair = |a: &str, b: &str| match (idx.get(a), idx.get(b)) {
             (Some(&i), Some(&j)) => anchored.contains(&(i.min(j), i.max(j))),
             _ => false,
         };
-        let no_block = |a: &str, b: &str| is_fused(a, b) || joint_pair(a, b) || anchor_pair(a, b);
+        let no_block = |a: &str, b: &str| is_fused(a, b) || joint_pair(a, b) || anchor_pair(a, b) || matches!((idx.get(a), idx.get(b)), (Some(&i), Some(&j)) if same_body(i, j));
 
         // Scene size sets how far a part has to slide to be clear, and the smallest step.
         let (mut lo, mut hi) = (Vec3::splat(f64::INFINITY), Vec3::splat(f64::NEG_INFINITY));
@@ -618,7 +646,7 @@ impl crate::LoadedInput {
             let mut v = vec![Scan { pos: 0, witness: None }; all_dirs[pi].len()];
             for (di, s) in v.iter_mut().enumerate() {
                 *s = advance(pi, di, *s, &everyone);
-                if is_free(pi, *s) && !spec.all_free_directions {
+                if is_free(pi, *s) && !spec.all_free_directions && body_of[pi].is_none() {
                     break;
                 }
             }
@@ -663,8 +691,13 @@ impl crate::LoadedInput {
                 .iter()
                 .copied()
                 .filter(|&pi| {
+                    // A bonded part needs every direction scanned (its body leaves along one common direction).
+                    let bonded = body_of[pi].is_some();
                     for s in &scans[pi] {
                         if is_free(pi, *s) {
+                            if bonded {
+                                continue;
+                            }
                             return false;
                         }
                         if !s.witness.is_some_and(|w| remaining.contains(&w)) {
@@ -679,7 +712,7 @@ impl crate::LoadedInput {
                 let mut v = scans[pi].clone();
                 for (di, s) in v.iter_mut().enumerate() {
                     *s = advance(pi, di, *s, &remaining);
-                    if is_free(pi, *s) {
+                    if is_free(pi, *s) && body_of[pi].is_none() {
                         break;
                     }
                 }
@@ -695,17 +728,28 @@ impl crate::LoadedInput {
             let not_partner = |pi: usize| !last.is_some_and(|l| is_fused(&names[pi], &names[l]));
             let pick = remaining
                 .iter()
-                .filter_map(|&pi| scans[pi].iter().enumerate().find(|(_, s)| is_free(pi, **s)).map(|(di, _)| (pi, all_dirs[pi][di], di)))
+                .filter_map(|&pi| {
+                    let free_at = |di: usize| match body_of[pi] {
+                        // A bonded part leaves only along a direction (one of the shared ones) every remaining member is free in.
+                        Some(b) => di < shared.len() && bodies_members[b].iter().all(|&m| !remaining.contains(&m) || scans[m].get(di).is_some_and(|s| is_free(m, *s))),
+                        None => scans[pi].get(di).is_some_and(|s| is_free(pi, *s)),
+                    };
+                    (0..scans[pi].len()).find(|&di| free_at(di)).map(|di| (pi, all_dirs[pi][di], di))
+                })
                 .min_by(|a, b| not_partner(a.0).cmp(&not_partner(b.0)).then(layer[b.0].cmp(&layer[a.0])).then(depth[b.0].cmp(&depth[a.0])).then(a.2.cmp(&b.2)).then(names[a.0].cmp(&names[b.0])))
                 .map(|(pi, d, _)| (pi, d));
             match pick {
                 Some((pi, d)) => {
-                    remaining.remove(&pi);
-                    removed.push((pi, d, None));
+                    // The whole bonded body goes with it, one straight after the other.
+                    let mates: Vec<usize> = body_of[pi].map_or_else(|| vec![pi], |b| bodies_members[b].iter().copied().filter(|m| remaining.contains(m)).collect());
+                    for m in mates {
+                        remaining.remove(&m);
+                        removed.push((m, d, None));
+                    }
                 }
                 None if spec.dogleg => {
                     // No part can leave straight: try a part with a two-leg path, in the usual order (hanging-off parts first).
-                    let mut cands: Vec<usize> = remaining.iter().copied().collect();
+                    let mut cands: Vec<usize> = remaining.iter().copied().filter(|&pi| body_of[pi].is_none()).collect();
                     cands.sort_by(|&a, &b| depth[b].cmp(&depth[a]).then(names[a].cmp(&names[b])));
                     let mut found = None;
                     for pi in cands {
@@ -897,6 +941,7 @@ impl crate::LoadedInput {
             auto_fuse_mm: spec.auto_fuse_mm,
             all_free_directions: spec.all_free_directions,
             layers: spec.layers.clone(),
+            bonded: spec.bonded.iter().map(|(k, v)| (k.clone(), v.iter().filter(|n| inside.contains(n.as_str())).cloned().collect())).filter(|(_, v): &(String, Vec<String>)| v.len() > 1).collect(),
             threads: spec.threads,
         };
         let mut warnings = Vec::new();

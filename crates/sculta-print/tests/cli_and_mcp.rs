@@ -2571,6 +2571,21 @@ fn test_assembly_orders_a_buried_core_checks_screw_access_and_reports_a_sealed_c
     assert_eq!(names_of(r#"{"layers":[["b"],["a"]]}"#), ["b", "a"]);
     assert_eq!(names_of(r#"{"layers":[["a"],["b"]]}"#), ["a", "b"]);
 
+    // Bonded bodies: two overlapping parts lock each other in whichever way either is slid, so apart they are stuck;
+    // named as one body they are free, and are placed one straight after the other.
+    let bond = scene("bonded.sculta", "a = box(10, 10, 10, at=(0, 0, 0))\nb = box(10, 10, 10, at=(6, 0, 0))\nc = box(10, 10, 10, at=(60, 0, 0))");
+    let bonded_run = |spec: &str| -> Value { serde_json::from_slice(&run(&bond, spec).stdout).unwrap() };
+    let loose = bonded_run("{}");
+    assert_eq!(loose["ok"], false, "{loose}");
+    let one = bonded_run(r#"{"bonded":{"unit":["a","b"]}}"#);
+    assert_eq!(one["ok"], true, "{one}");
+    let at = |n: &str| one["order"].as_array().unwrap().iter().position(|s| s["part"] == n).unwrap();
+    assert_eq!(at("a").abs_diff(at("b")), 1, "bonded parts go in one straight after the other: {one}");
+    assert_eq!(one["order"][at("a")]["direction"], one["order"][at("b")]["direction"], "{one}");
+    assert!(one["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("bonded body")), "{one}");
+    let twice = run(&bond, r#"{"bonded":{"x":["a","b"],"y":["b","c"]}}"#);
+    assert!(!twice.status.success() && err(&twice).contains("two bonded bodies"), "{}", err(&twice));
+
     // Screw access depends on when it is driven: a driver from above reaches the core before the lid is on, not after.
     let fasteners = r#""fasteners":[
         {"name":"side","part":"cup","head":[20,0,15],"axis":[1,0,0],"tool_radius":3,"tool_length":10},
