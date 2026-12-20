@@ -2548,6 +2548,13 @@ fn test_assembly_orders_a_buried_core_checks_screw_access_and_reports_a_sealed_c
     let part = |n: &str| v["parts"].as_array().unwrap().iter().find(|p| p["name"] == n).unwrap();
     assert!(part("core")["free_directions"].as_array().unwrap().is_empty(), "the core is buried: {v}");
     assert!(part("lid")["free_directions"].as_array().unwrap().iter().any(|d| d == "+z"));
+    // By default only the first free way out is looked for; `all_free_directions` lists every one, with the same order.
+    assert_eq!(part("lid")["free_directions"].as_array().unwrap().len(), 1, "{v}");
+    let r_all = run(&f, r#"{"all_free_directions":true}"#);
+    let v_all: Value = serde_json::from_slice(&r_all.stdout).unwrap();
+    let lid_all = v_all["parts"].as_array().unwrap().iter().find(|p| p["name"] == "lid").unwrap()["free_directions"].as_array().unwrap().len();
+    assert!(lid_all > 1, "{v_all}");
+    assert_eq!(v_all["order"], v["order"]);
 
     // Screw access depends on when it is driven: a driver from above reaches the core before the lid is on, not after.
     let fasteners = r#""fasteners":[

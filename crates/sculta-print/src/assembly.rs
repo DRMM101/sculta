@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sculta_core::kinematics::KinematicTree;
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::mesh::PolyMesh;
-use sculta_core::spatial::{clearance_prepared, PreparedMesh};
+use sculta_core::spatial::{clearance_prepared, within_distance_prepared, PreparedMesh};
 
 /// Most distance checks along one slide before the path is called blocked.
 const MAX_STEPS: usize = 6_000;
@@ -101,6 +101,10 @@ pub struct AssemblySpec {
     /// How close a soft part must be to another part to count as anchored to it, mm; 0 turns this off.
     #[serde(default)]
     pub auto_fuse_mm: f64,
+    /// Report every direction a part can leave in (`parts[].free_directions`). Off by default: each part's scan then
+    /// stops at its first free direction, which is all the order needs and far cheaper on scenes of hundreds of parts.
+    #[serde(default)]
+    pub all_free_directions: bool,
     /// Most worker threads; 0 uses up to 16 (every core up to that).
     #[serde(default)]
     pub threads: usize,
@@ -144,7 +148,7 @@ pub struct AssemblyLeg {
 #[derive(Debug, Serialize)]
 pub struct PartAccess {
     pub name: String,
-    /// Directions it can leave in with every other part in place.
+    /// Directions it can leave in with every other part in place (only the first one unless `all_free_directions`).
     pub free_directions: Vec<String>,
 }
 
@@ -392,8 +396,7 @@ fn anchored_pairs(meshes: &[PolyMesh], preps: &[PreparedMesh], bodies: &[Body], 
                             if gap > tol {
                                 continue;
                             }
-                            let r = clearance_prepared(&meshes[i], Some(&preps[i]), &meshes[j], Some(&preps[j]));
-                            if r.intersecting || r.flush_contact || r.min_distance <= tol {
+                            if within_distance_prepared(&meshes[i], Some(&preps[i]), &meshes[j], Some(&preps[j]), tol) {
                                 found.push((i.min(j), i.max(j)));
                             }
                         }
@@ -603,7 +606,18 @@ impl crate::LoadedInput {
             s
         };
         let everyone: BTreeSet<usize> = (0..bodies.len()).collect();
-        let mut scans: Vec<Vec<Scan>> = par_map(bodies.len(), spec.threads, |pi| (0..all_dirs[pi].len()).map(|di| advance(pi, di, Scan { pos: 0, witness: None }, &everyone)).collect())?;
+        let mut scans: Vec<Vec<Scan>> = par_map(bodies.len(), spec.threads, |pi| {
+            // Without `all_free_directions` the scan stops at the first free direction; the ones after it stay unscanned
+            // (not free, no witness), and the removal loop never looks past a part's first free direction.
+            let mut v = vec![Scan { pos: 0, witness: None }; all_dirs[pi].len()];
+            for (di, s) in v.iter_mut().enumerate() {
+                *s = advance(pi, di, *s, &everyone);
+                if is_free(pi, *s) && !spec.all_free_directions {
+                    break;
+                }
+            }
+            v
+        })?;
         let parts: Vec<PartAccess> = scans
             .iter()
             .enumerate()
@@ -848,6 +862,7 @@ impl crate::LoadedInput {
             rigid_parts: spec.rigid_parts.clone(),
             articulate_mm: spec.articulate_mm,
             auto_fuse_mm: spec.auto_fuse_mm,
+            all_free_directions: spec.all_free_directions,
             threads: spec.threads,
         };
         let mut warnings = Vec::new();

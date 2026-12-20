@@ -138,3 +138,28 @@ fn translated_boxes_agree_with_analytical_distance() {
         }
     }
 }
+
+#[test]
+fn within_distance_agrees_with_exact_clearance() {
+    use sculta_core::primitives::make_sphere;
+    use sculta_core::spatial::{clearance_prepared, within_distance_prepared, PreparedMesh};
+    let ball = |r: f64, at: Vec3| {
+        let mut m = make_sphere(r, 16, 12, 0);
+        m.translate(at);
+        m
+    };
+    let big = ball(10.0, Vec3::ZERO);
+    let prep_big = PreparedMesh::new(&big);
+    let tri = bar(4.0, 4.0, 4.0, Vec3::new(30.0, 0.0, 0.0));
+    // Apart, touching-ish, overlapping, and one wholly inside the other.
+    let others = [ball(3.0, Vec3::new(14.0, 0.0, 0.0)), ball(3.0, Vec3::new(12.9, 0.0, 0.0)), ball(3.0, Vec3::new(9.0, 0.0, 0.0)), ball(3.0, Vec3::new(1.0, 1.0, 0.0)), ball(3.0, Vec3::new(40.0, 0.0, 0.0)), tri];
+    for (k, o) in others.iter().enumerate() {
+        let prep_o = PreparedMesh::new(o);
+        for tol in [0.0, 0.5, 1.5, 3.0, 8.0] {
+            let r = clearance_prepared(&big, Some(&prep_big), o, Some(&prep_o));
+            let expect = r.intersecting || r.flush_contact || r.min_distance <= tol;
+            assert_eq!(within_distance_prepared(&big, Some(&prep_big), o, Some(&prep_o), tol), expect, "case {k}, tol {tol}, min_distance {}", r.min_distance);
+            assert_eq!(within_distance_prepared(o, Some(&prep_o), &big, Some(&prep_big), tol), expect, "swapped case {k}, tol {tol}");
+        }
+    }
+}

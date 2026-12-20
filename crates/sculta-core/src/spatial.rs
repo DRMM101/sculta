@@ -481,6 +481,65 @@ pub fn clearance_prepared(
     clearance_impl(a, prep_a, b, prep_b, true)
 }
 
+/// Whether the two meshes touch, overlap or lie within `tol` of each other: the same answer as
+/// `r.intersecting || r.flush_contact || r.min_distance <= tol` on [`clearance_prepared`], without measuring the exact
+/// distance. Only the triangles of `a` within `tol` of `b`'s box are looked at, and the search of `b`'s tree is cut off
+/// at `tol`, so the many pairs that are close by box but not by surface are rejected quickly.
+pub fn within_distance_prepared(a: &PolyMesh, prep_a: Option<&PreparedMesh>, b: &PolyMesh, prep_b: Option<&PreparedMesh>, tol: f64) -> bool {
+    let (bba, bbb) = (a.aabb(), b.aabb());
+    let tol2 = tol * tol;
+    if aabb_dist_sq(&bba, &bbb) > tol2 {
+        return false;
+    }
+    let own_a;
+    let tris_a: &[FastTri] = match prep_a {
+        Some(p) => &p.tris,
+        None => {
+            own_a = mesh_tris(a);
+            &own_a
+        }
+    };
+    let own_b;
+    let tris_b: &[FastTri] = match prep_b {
+        Some(p) => &p.tris,
+        None => {
+            own_b = mesh_tris(b);
+            &own_b
+        }
+    };
+    if tris_a.is_empty() || tris_b.is_empty() {
+        return false;
+    }
+    let near = if tris_b.len() > 24 && tris_a.len() > 8 {
+        let own_bvh;
+        let bvh: &SpatialBvh = match prep_b {
+            Some(p) => p.bvh(),
+            None => {
+                own_bvh = SpatialBvh::build(tris_b);
+                &own_bvh
+            }
+        };
+        // A hair over `tol` so a surface exactly `tol` away counts; any update to `best` is a hit.
+        let bound = tol2 * (1.0 + 1e-9) + f64::MIN_POSITIVE;
+        tris_a.iter().filter(|ta| aabb_dist_sq(&ta.aabb, &bbb) <= bound).any(|ta| {
+            let mut best = (bound, Vec3::ZERO, Vec3::ZERO);
+            bvh.closest_to_tri(tris_b, ta, &mut best);
+            best.0 < bound
+        })
+    } else {
+        closest_surfaces_with_bvh(tris_a, tris_b, None, &bbb).0 <= tol2
+    };
+    if near {
+        return true;
+    }
+    // Surfaces apart, but one solid can still sit wholly inside the other (the same test `clearance` makes).
+    let scale = bba.size().len().max(bbb.size().len()).max(1e-12);
+    let flush_eps = 1e-4 * scale;
+    let ov = |lo_a: f64, hi_a: f64, lo_b: f64, hi_b: f64| hi_a.min(hi_b) - lo_a.max(lo_b);
+    let strictly = ov(bba.min.x, bba.max.x, bbb.min.x, bbb.max.x) > flush_eps && ov(bba.min.y, bba.max.y, bbb.min.y, bbb.max.y) > flush_eps && ov(bba.min.z, bba.max.z, bbb.min.z, bbb.max.z) > flush_eps;
+    strictly && (has_contained_component(a, tris_b, &bbb) || has_contained_component(b, tris_a, &bba))
+}
+
 /// [`clearance_prepared`] without the check for one solid sitting wholly inside the other without their surfaces
 /// meeting. That check measures winding numbers over every triangle of the other mesh, which dominates when a part
 /// is slid in small steps past a big one; surfaces that touch or cross are still found. For callers (slide tests)
