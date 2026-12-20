@@ -81,6 +81,13 @@ pub struct AssemblySpec {
     /// after the first step blocks (a pin that must not be pressed through a plate).
     #[serde(default)]
     pub overlap_ok: bool,
+    /// With `joints`: the two parts of a joint are mated by it (a gel release layer or a clearance, and the joint's own
+    /// motion frees them), so they do not block each other's slide. Anything else that locks them in still does.
+    #[serde(default)]
+    pub joint_release: bool,
+    /// Most worker threads; 0 uses up to 16 (every core up to that).
+    #[serde(default)]
+    pub threads: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -385,6 +392,10 @@ impl crate::LoadedInput {
         let meshes: Vec<PolyMesh> = names.iter().map(|n| self.pick_part(Some(n))).collect::<Result<_, _>>()?;
         let preps: Vec<PreparedMesh> = meshes.iter().map(PreparedMesh::new).collect();
         let bodies: Vec<Body> = meshes.iter().zip(&preps).map(|(m, pr)| Body { mesh: m, prep: pr, bb: m.aabb() }).collect();
+        let joint_pair = |a: &str, b: &str| {
+            spec.joint_release && spec.joints.as_ref().is_some_and(|t| t.joints.iter().any(|j| (j.parent == a && j.child == b) || (j.parent == b && j.child == a)))
+        };
+        let no_block = |a: &str, b: &str| is_fused(a, b) || joint_pair(a, b);
         let idx: BTreeMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
         let mut warnings = Vec::new();
 
@@ -432,12 +443,13 @@ impl crate::LoadedInput {
             all_dirs[pi]
                 .iter()
                 .map(|&d| {
-                    let set: BTreeSet<usize> = (0..bodies.len()).filter(|&qi| qi != pi && !is_fused(&names[pi], &names[qi]) && !slides_clear(bodies[pi], bodies[qi], d, reach, min_step, spec.overlap_ok)).collect();
+                    let set: BTreeSet<usize> = (0..bodies.len()).filter(|&qi| qi != pi && !no_block(&names[pi], &names[qi]) && !slides_clear(bodies[pi], bodies[qi], d, reach, min_step, spec.overlap_ok)).collect();
                     (d, set)
                 })
                 .collect()
         };
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(meshes.len().max(1));
+        let cap = if spec.threads > 0 { spec.threads } else { 16 };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cap).min(meshes.len().max(1));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let mut slots: Vec<Option<Blocked>> = vec![None; meshes.len()];
         let mut worker_panicked = false;
@@ -518,7 +530,7 @@ impl crate::LoadedInput {
                     cands.sort_by(|&a, &b| depth[b].cmp(&depth[a]).then(names[a].cmp(&names[b])));
                     let mut found = None;
                     for pi in cands {
-                        let others: Vec<Body> = remaining.iter().filter(|&&q| q != pi && !is_fused(&names[pi], &names[q])).map(|&q| bodies[q]).collect();
+                        let others: Vec<Body> = remaining.iter().filter(|&&q| q != pi && !no_block(&names[pi], &names[q])).map(|&q| bodies[q]).collect();
                         let dirs = dirs_of(pi)?;
                         if let Some((d1, len, d2)) = dogleg_path(bodies[pi], &others, &dirs, reach, min_step, &dogleg_left, spec.overlap_ok) {
                             found = Some((pi, d1, len, d2));
@@ -674,6 +686,8 @@ impl crate::LoadedInput {
             groups: BTreeMap::new(),
             min_step_mm: spec.min_step_mm,
             overlap_ok: spec.overlap_ok,
+            joint_release: spec.joint_release,
+            threads: spec.threads,
         };
         let mut warnings = Vec::new();
         if spec.joints.is_some() {

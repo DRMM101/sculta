@@ -2577,6 +2577,21 @@ fn test_assembly_orders_a_buried_core_checks_screw_access_and_reports_a_sealed_c
     assert!(stuck.contains(&"core") && stuck.contains(&"case"), "{v}");
     assert_eq!(v["stuck"].as_array().unwrap().iter().find(|s| s["part"] == "core").unwrap()["blocked_by"][0], "case");
 
+    // Every direction of a stuck part is reported with its blockers.
+    let core = v["stuck"].as_array().unwrap().iter().find(|s| s["part"] == "core").unwrap();
+    assert_eq!(core["directions"].as_array().unwrap().len(), 6, "{core}");
+    assert!(core["directions"].as_array().unwrap().iter().all(|d| d["blockers"] == 1 && d["first"][0] == "case"), "{core}");
+
+    // The same pair joined by a joint, with joint_release: the joint frees them, so the core is not locked in.
+    let joined = r#"{"joint_release":true,"joints":{"joints":[{"name":"j","type":"revolute","parent":"case","child":"core","origin":[0,0,0],"axis":[0,0,1],"lower":-30,"upper":30}]}}"#;
+    let r = run(&sealed, joined);
+    assert_eq!(r.status.code(), Some(0), "{}", err(&r));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    // Without joint_release the joint changes nothing about blocking.
+    let r = run(&sealed, &joined.replace("\"joint_release\":true,", ""));
+    assert_eq!(r.status.code(), Some(3), "{}", err(&r));
+
     // A single part, an unknown part and a bad direction are refused. MCP carries it.
     let one = scene("one.sculta", "a = box(10, 10, 10)");
     assert!(!run(&one, "{}").status.success());

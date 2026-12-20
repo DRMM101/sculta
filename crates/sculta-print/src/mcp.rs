@@ -64,6 +64,8 @@ fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
         ("print_assembly", "groups") => "Sub-assemblies: {group name: [part names, or a prefix ending in *]}. Each group is ordered alone, then the groups and loose parts as rigid units. A part is in at most one group; a group name may not be a part name. Use for hundreds or thousands of parts.",
         ("print_assembly", "dogleg") => "Try a two-leg path for a part with no straight way out (default true).",
         ("print_assembly", "min_step_mm") => "Smallest step along a slide, mm; thinner walls can be skipped over. 0 picks one from the scene size.",
+        ("print_assembly", "joint_release") => "True with `joints`: the two parts of a joint do not block each other (the joint's own motion frees them); other parts still do.",
+        ("print_assembly", "threads") => "Most worker threads, 0 for up to 16.",
         ("print_assembly", "overlap_ok") => "True when parts that overlap in the scene are meant to (muscle anchored in bone, scanned parts with overlapping segmentations): a slide that starts inside an overlap is clear once the part leaves it. Default false.",
         ("print_joints", "gravity") => "Direction gravity pulls, [x, y, z] (any length; default [0, 0, -1]).",
         ("print_joints", "tolerance_mm") => "How far a joint origin may be from either part's surface before it is flagged, mm (default 2).",
@@ -636,6 +638,8 @@ pub fn tools_list_json() -> Value {
                     "joints": { "type": "object" },
                     "min_step_mm": { "type": "number" },
                     "overlap_ok": { "type": "boolean" },
+                    "joint_release": { "type": "boolean" },
+                    "threads": { "type": "integer" },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }
                 },
@@ -1323,7 +1327,7 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
 fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "groups", "joints", "min_step_mm", "overlap_ok"] {
+    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "groups", "joints", "min_step_mm", "overlap_ok", "joint_release", "threads"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }
