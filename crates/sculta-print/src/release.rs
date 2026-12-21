@@ -12,6 +12,8 @@ use crate::bvh::TriBvh;
 use serde::{Deserialize, Serialize};
 use sculta_core::kinematics::KinematicTree;
 use sculta_core::math::Vec3;
+use sculta_core::PolyMesh;
+use std::collections::{BTreeMap, HashMap};
 use sculta_core::spatial::{within_distance_prepared, PreparedMesh};
 
 fn default_layer() -> f64 {
@@ -59,6 +61,10 @@ pub struct ReleaseSpec {
     /// A scene manifest file, so `rigid_parts` can select by `#tag`.
     #[serde(default)]
     pub manifest: Option<String>,
+    /// With `out_dir`: also write each child that is too close (a shortfall) moved by its suggested shift, as `<b>_spaced.stl`. Only that part moves; a part
+    /// further down a chain is not carried along, so re-run after applying.
+    #[serde(default)]
+    pub space_child: bool,
     /// Most surface samples taken per pair (0 = 20000): a bigger surface is sampled more thinly.
     #[serde(default)]
     pub max_samples: usize,
@@ -110,8 +116,33 @@ pub struct ReleasePair {
     pub far_area_mm2: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggest_drain: Option<DrainSite>,
+    /// The gel as a printable part, when it was written (see [`ReleaseOutput::write_into`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gel_part: Option<GelPart>,
     /// The layer fits everywhere and the gel can be lost.
     pub ok: bool,
+}
+
+/// The gel of one pair written as a solid.
+#[derive(Debug, Serialize)]
+pub struct GelPart {
+    pub file: String,
+    pub faces: usize,
+    /// Separate pieces of gel (a pair that meets in several places gives several).
+    pub pieces: usize,
+    pub watertight: bool,
+    pub volume_mm3: f64,
+    /// Triangles of `a`'s surface left bare: at the film's edge where only some corners are film, where the gap is under a quarter layer, and at pinch points.
+    pub skipped_triangles: usize,
+}
+
+/// The release report and the gel solids, one per pair.
+pub struct ReleaseOutput {
+    pub report: ReleaseReport,
+    /// Pair index in `report.pairs`, and the gel solid (absent when the pair has no film).
+    pub gels: Vec<(usize, PolyMesh, usize)>,
+    /// Children moved by their suggested shift (`space_child`): part name and the moved mesh.
+    pub spaced: Vec<(String, PolyMesh)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -201,6 +232,7 @@ fn analyse(a: &str, b: &str, ma: &sculta_core::PolyMesh, mb: &sculta_core::PolyM
         max_path_to_exit_mm: None,
         far_area_mm2: None,
         suggest_drain: None,
+        gel_part: None,
         ok: false,
     };
     if samples.is_empty() {
@@ -295,6 +327,147 @@ fn analyse(a: &str, b: &str, ma: &sculta_core::PolyMesh, mb: &sculta_core::PolyM
     p
 }
 
+fn in_box(b: &sculta_core::math::Aabb, p: Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y && p.z >= b.min.z && p.z <= b.max.z
+}
+
+/// Smallest gel thickness worth printing, as a fraction of the layer.
+const MIN_GEL_FRACTION: f64 = 0.25;
+
+/// The gel between `ma` and `mb` as closed solids: the part of `a`'s surface that faces `b` within `reach`, thickened toward `b`
+/// by one layer (less where the gap is smaller, so it never reaches `b`). Each vertex is moved along the line to the nearest point
+/// of `b`, the sheet is closed by a back face and walls round its edge. Returns the solid and the film triangles left out for want of room.
+fn gel_mesh(ma: &PolyMesh, bvb: &TriBvh, layer: f64, reach: f64) -> (PolyMesh, usize) {
+    let mut zone = bvb.root_aabb();
+    zone.min += Vec3::splat(-reach);
+    zone.max += Vec3::splat(reach);
+    // Per vertex of `a`: how far to the gel's back face and in which direction, or None when it is not film.
+    let mut info: HashMap<usize, Option<(f64, Vec3)>> = HashMap::new();
+    let mut vertex = |vi: usize| -> Option<(f64, Vec3)> {
+        *info.entry(vi).or_insert_with(|| {
+            let v = ma.verts[vi];
+            if !in_box(&zone, v) {
+                return None;
+            }
+            let hit = bvb.closest_point(v)?;
+            let inside = hit.dist > 1e-9 && (v - hit.point).dot(hit.normal) < 0.0;
+            if inside || hit.dist > reach || hit.dist < MIN_GEL_FRACTION * layer {
+                return None;
+            }
+            Some((hit.dist.min(layer), (hit.point - v).normalized()))
+        })
+    };
+    let mut kept: Vec<[usize; 3]> = Vec::new();
+    let mut skipped = 0usize;
+    for fi in 0..ma.faces.len() {
+        for tri in ma.triangulate_face(fi) {
+            let [a, b, c] = tri;
+            if ![a, b, c].iter().any(|&i| in_box(&zone, ma.verts[i])) {
+                continue;
+            }
+            let (ia, ib, ic) = (vertex(a), vertex(b), vertex(c));
+            match (ia, ib, ic) {
+                (Some((_, da)), Some((_, db)), Some((_, dc))) => {
+                    let n = (ma.verts[b] - ma.verts[a]).cross(ma.verts[c] - ma.verts[a]);
+                    // Only the side of `a` that faces `b`.
+                    if n.dot(da + db + dc) > 0.0 {
+                        kept.push(tri);
+                    }
+                }
+                // Some corner is film and another is too close to hold gel: that triangle is left bare.
+                (None, None, None) => {}
+                _ => skipped += 1,
+            }
+        }
+    }
+    // Where two pieces of the patch meet at one vertex only, the walls would share an edge four ways and the solid would not be a clean
+    // manifold: keep the larger fan of triangles at such a vertex and leave the others bare.
+    loop {
+        let mut at: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (ti, t) in kept.iter().enumerate() {
+            for &v in t {
+                at.entry(v).or_default().push(ti);
+            }
+        }
+        let mut drop: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for (v, tris) in &at {
+            // Group the triangles at `v` that share an edge through `v`.
+            let mut group: Vec<usize> = (0..tris.len()).collect();
+            let others = |t: &[usize; 3]| -> [usize; 2] {
+                let mut o = [0usize; 2];
+                let mut k = 0;
+                for &x in t {
+                    if x != *v {
+                        o[k] = x;
+                        k += 1;
+                    }
+                }
+                o
+            };
+            for i in 0..tris.len() {
+                for j in i + 1..tris.len() {
+                    let (oi, oj) = (others(&kept[tris[i]]), others(&kept[tris[j]]));
+                    if oi.iter().any(|x| oj.contains(x)) {
+                        let (gi, gj) = (group[i], group[j]);
+                        for gk in group.iter_mut() {
+                            if *gk == gj {
+                                *gk = gi;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut sizes: BTreeMap<usize, usize> = BTreeMap::new();
+            for gk in &group {
+                *sizes.entry(*gk).or_default() += 1;
+            }
+            if sizes.len() > 1 {
+                let keep = sizes.iter().max_by_key(|(_, n)| **n).map(|(k, _)| *k);
+                for (i, gk) in group.iter().enumerate() {
+                    if Some(*gk) != keep {
+                        drop.insert(tris[i]);
+                    }
+                }
+            }
+        }
+        if drop.is_empty() {
+            break;
+        }
+        skipped += drop.len();
+        kept = kept.iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, t)| *t).collect();
+    }
+    let mut g = PolyMesh::new();
+    let mut ids: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut id_of = |g: &mut PolyMesh, vi: usize| -> (usize, usize) {
+        *ids.entry(vi).or_insert_with(|| {
+            let (t, d) = info.get(&vi).copied().flatten().unwrap_or((0.0, Vec3::ZERO));
+            let top = g.add_vert(ma.verts[vi]);
+            (top, g.add_vert(ma.verts[vi] + d * t))
+        })
+    };
+    let mut edge_use: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for t in &kept {
+        for k in 0..3 {
+            let (p, q) = (t[k], t[(k + 1) % 3]);
+            *edge_use.entry((p.min(q), p.max(q))).or_default() += 1;
+        }
+    }
+    for t in &kept {
+        let [(ta, ba), (tb, bb), (tc, bc)] = [id_of(&mut g, t[0]), id_of(&mut g, t[1]), id_of(&mut g, t[2])];
+        // Against a's surface (facing into a) and away from it (facing b).
+        g.add_face(vec![tc, tb, ta], 9700, None);
+        g.add_face(vec![ba, bb, bc], 9700, None);
+        for k in 0..3 {
+            let (p, q) = (t[k], t[(k + 1) % 3]);
+            if edge_use[&(p.min(q), p.max(q))] == 1 {
+                let ((tp, bp), (tq, bq)) = (id_of(&mut g, p), id_of(&mut g, q));
+                g.add_face(vec![tp, tq, bq, bp], 9700, None);
+            }
+        }
+    }
+    (g, skipped)
+}
+
 /// The thinnest wall that lets a sealed film be reached from outside: from the film out through `a` or through `b`.
 fn drain_site(a: &str, b: &str, samples: &[Sample], bva: &TriBvh, bvb: &TriBvh) -> Option<DrainSite> {
     let stride = samples.len().div_ceil(DRAIN_PROBES).max(1);
@@ -316,6 +489,15 @@ fn drain_site(a: &str, b: &str, samples: &[Sample], bva: &TriBvh, bvb: &TriBvh) 
 impl crate::LoadedInput {
     /// Checks the release layer of every articulating pair of the scene (mm input).
     pub fn release_check(&self, spec: &ReleaseSpec) -> Result<ReleaseReport, String> {
+        Ok(self.release_run(spec, false)?.report)
+    }
+
+    /// Like [`release_check`](Self::release_check), and builds the gel of every pair as a solid.
+    pub fn release_gel(&self, spec: &ReleaseSpec) -> Result<ReleaseOutput, String> {
+        self.release_run(spec, true)
+    }
+
+    fn release_run(&self, spec: &ReleaseSpec, want_gel: bool) -> Result<ReleaseOutput, String> {
         if !(spec.layer_mm.is_finite() && spec.layer_mm > 0.0) {
             return Err("release: layer_mm must be above zero".into());
         }
@@ -375,9 +557,29 @@ impl crate::LoadedInput {
         }
         let layer_of = |a: &str, b: &str| spec.overrides.iter().find(|o| (o.a == a && o.b == b) || (o.a == b && o.b == a)).map_or(spec.layer_mm, |o| o.layer_mm);
         let mut out = Vec::new();
+        let mut gels = Vec::new();
+        let mut spaced: Vec<(String, PolyMesh)> = Vec::new();
         for (a, b) in &pairs {
             let (ma, mb) = (self.pick_part_cow(a)?, self.pick_part_cow(b)?);
-            out.push(analyse(a, b, &ma, &mb, layer_of(a, b), spec));
+            let layer = layer_of(a, b);
+            let pair = analyse(a, b, &ma, &mb, layer, spec);
+            if want_gel && pair.film_area_mm2 > 0.0 {
+                let reach = if spec.reach_mm > 0.0 { spec.reach_mm.max(layer) } else { 2.0 * layer };
+                let (gel, skipped) = gel_mesh(&ma, &TriBvh::build(&mb), layer, reach);
+                if !gel.faces.is_empty() {
+                    gels.push((out.len(), gel, skipped));
+                }
+            }
+            if want_gel && spec.space_child {
+                if let Some(d) = pair.suggest_shift_mm {
+                    if !spaced.iter().any(|(n, _)| n == b) {
+                        let mut moved = mb.as_ref().clone();
+                        moved.translate(Vec3::new(d[0], d[1], d[2]));
+                        spaced.push((b.clone(), moved));
+                    }
+                }
+            }
+            out.push(pair);
         }
         for p in &out {
             if p.sealed {
@@ -394,6 +596,39 @@ impl crate::LoadedInput {
             warnings.push("no removal method given: set removal (flush, melt, dissolve or air) so it is on record; the film must be open to the outside for any of them".into());
         }
         let total = out.iter().map(|p| p.gel_volume_mm3).sum();
-        Ok(ReleaseReport { ok: out.iter().all(|p| p.ok), layer_mm: spec.layer_mm, removal: spec.removal.clone(), pairs: out, total_gel_volume_mm3: total, warnings })
+        Ok(ReleaseOutput { report: ReleaseReport { ok: out.iter().all(|p| p.ok), layer_mm: spec.layer_mm, removal: spec.removal.clone(), pairs: out, total_gel_volume_mm3: total, warnings }, gels, spaced })
+    }
+}
+
+fn file_safe(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
+}
+
+impl ReleaseOutput {
+    /// Writes each pair's gel as `gel_<a>__<b>.stl` and all of them together as `release_gel.stl` (one part to print in the gel material)
+    /// under `dir`, fills in each pair's `gel_part`, and returns the file names.
+    pub fn write_into(&mut self, dir: &std::path::Path) -> Result<Vec<String>, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create '{}': {e}", dir.display()))?;
+        let mut files = Vec::new();
+        let mut all = PolyMesh::new();
+        for (pi, gel, skipped) in &self.gels {
+            let pair = &mut self.report.pairs[*pi];
+            let inv = sculta_core::invariants::MeshInvariants::compute(gel);
+            let file = format!("gel_{}__{}.stl", file_safe(&pair.a), file_safe(&pair.b));
+            std::fs::write(dir.join(&file), sculta_core::export::write_stl_binary_bytes(gel)?).map_err(|e| format!("cannot write '{file}': {e}"))?;
+            pair.gel_part = Some(GelPart { file: file.clone(), faces: gel.faces.len(), pieces: inv.components, watertight: inv.watertight, volume_mm3: inv.signed_volume.abs(), skipped_triangles: *skipped });
+            all.append_mesh(gel);
+            files.push(file);
+        }
+        for (name, mesh) in &self.spaced {
+            let file = format!("{}_spaced.stl", file_safe(name));
+            std::fs::write(dir.join(&file), sculta_core::export::write_stl_binary_bytes(mesh)?).map_err(|e| format!("cannot write '{file}': {e}"))?;
+            files.push(file);
+        }
+        if !self.gels.is_empty() {
+            std::fs::write(dir.join("release_gel.stl"), sculta_core::export::write_stl_binary_bytes(&all)?).map_err(|e| format!("cannot write 'release_gel.stl': {e}"))?;
+            files.push("release_gel.stl".into());
+        }
+        Ok(files)
     }
 }

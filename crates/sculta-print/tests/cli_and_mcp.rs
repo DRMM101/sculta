@@ -2718,6 +2718,14 @@ fn test_scene_manifest_loads_parts_in_world_space_and_specs_select_by_tag() {
     assert_eq!(v["ok"], true, "{v}");
     let order: Vec<&str> = v["order"].as_array().unwrap().iter().map(|s| s["part"].as_str().unwrap()).collect();
     assert_eq!(order.last(), Some(&"m"), "the soft part goes in after both bones: {v}");
+    // Sub-assemblies: selectors (tags, here) that name no part of a group are not an error inside it.
+    std::fs::write(
+        &spec,
+        format!(r##"{{"manifest":"{mp}","groups":{{"G":["#bone"]}},"rigid_parts":["#bone"],"auto_fuse_mm":1,"layers":[["#bone"],["#soft"]]}}"##),
+    )
+    .unwrap();
+    let r = run_cli(&["assembly", sc, "--spec", spec.to_str().unwrap(), "--unit", "mm"], None);
+    assert!(r.status.success(), "{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
     // Each step also says where the part starts: minus its path in, clear of the whole scene's box.
     for step in v["order"].as_array().unwrap() {
         let (d, t, o) = (&step["move_in"], step["travel_mm"].as_f64().unwrap(), &step["start_offset_mm"]);
@@ -2750,6 +2758,10 @@ fn test_scene_manifest_loads_parts_in_world_space_and_specs_select_by_tag() {
     assert!(!r.status.success() && e.contains("no part has the tag 'bonee'") && e.contains("spine"), "{e}");
     let r = plan(r##"{"rigid_parts":["#bone"]}"##);
     assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("no manifest was given"), "{}", String::from_utf8_lossy(&r.stderr));
+}
+
+fn json_of_release(r: &std::process::Output) -> Value {
+    serde_json::from_slice(&r.stdout).unwrap_or_else(|e| panic!("{e}: {}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr)))
 }
 
 #[test]
@@ -2813,7 +2825,27 @@ fn test_release_layer_finds_the_film_the_shortfall_and_whether_the_gel_can_get_o
     let (r, _) = run(&gap, r#"{"pairs":[["a","ghost"]]}"#);
     assert!(!r.status.success());
 
-    // MCP carries it.
+    // The gel as a printable part: one layer thick against a's face, closed, with the volume the film promised; the files are written.
+    let out = dir.join("gel");
+    std::fs::write(&spec, pair).unwrap();
+    let r = run_cli(&["release", &gap, "--spec", spec.to_str().unwrap(), "--unit", "mm", "--out-dir", out.to_str().unwrap()], None);
+    let v = json_of_release(&r);
+    let g = &v["pairs"][0]["gel_part"];
+    assert!(g["watertight"] == true && g["pieces"] == 1, "{v}");
+    assert!((g["volume_mm3"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{v}");
+    assert!(out.join("gel_a__b.stl").is_file() && out.join("release_gel.stl").is_file());
+    let info = json_of_release(&run_cli(&["scene", out.join("gel_a__b.stl").to_str().unwrap(), "--unit", "mm"], None));
+    let (lo, hi) = (info["min"][0].as_f64().unwrap(), info["max"][0].as_f64().unwrap());
+    assert!((lo - 5.0).abs() < 1e-6 && (hi - 5.2).abs() < 1e-6, "gel sits on a's face and is one layer thick: {info}");
+    // Touching parts have no room for gel: none is written, and with space_child the child comes out moved a layer away.
+    std::fs::write(&spec, r#"{"pairs":[["a","b"]],"space_child":true,"removal":"flush"}"#).unwrap();
+    let out2 = dir.join("gel2");
+    run_cli(&["release", &touch, "--spec", spec.to_str().unwrap(), "--unit", "mm", "--out-dir", out2.to_str().unwrap()], None);
+    assert!(!out2.join("gel_a__b.stl").exists() && out2.join("b_spaced.stl").is_file());
+    let moved = json_of_release(&run_cli(&["scene", out2.join("b_spaced.stl").to_str().unwrap(), "--unit", "mm"], None));
+    assert!((moved["min"][0].as_f64().unwrap() - 5.2).abs() < 1e-6, "{moved}");
+
+    // MCP carries it, and writes only inside its roots when given out_dir.
     let m = run_mcp_calls(&[], &[("print_release", json!({"input": touch, "unit": "mm", "pairs": [["a", "b"]]}))]);
     assert!(!m[0].0, "{}", m[0].1);
     let v: Value = serde_json::from_str(&m[0].1).unwrap();

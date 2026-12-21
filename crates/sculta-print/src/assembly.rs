@@ -967,6 +967,12 @@ impl crate::LoadedInput {
         // Bonded members as plain names (a `#tag` or `prefix*` entry is resolved here against the whole scene).
         let bonded_names: BTreeMap<String, Vec<String>> =
             spec.bonded.iter().map(|(k, v)| Ok((k.clone(), crate::harness::expand_selectors(v, &names, &tags, "assembly bonded")?))).collect::<Result<_, String>>()?;
+        // Selector lists as plain part names, resolved once against the whole scene: a sub-assembly holds only some of the parts, so a list
+        // that names (or tags) none of them must not be an error there, and one that does keeps only the parts it has.
+        let resolve = |list: &[String], what: &str| crate::harness::expand_selectors(list, &names, &tags, what);
+        let (rigid_names, soft_names) = (resolve(&spec.rigid_parts, "assembly rigid_parts")?, resolve(&spec.soft_parts, "assembly soft_parts")?);
+        let layer_names: Vec<Vec<String>> = spec.layers.iter().map(|l| resolve(l, "assembly layers")).collect::<Result<_, _>>()?;
+        let only = |list: &[String], inside: &BTreeSet<&str>| -> Vec<String> { list.iter().filter(|n| inside.contains(n.as_str())).cloned().collect() };
         let mesh_of = |n: &str| self.pick_part(Some(n));
         let sub_spec = |inside: &BTreeSet<&str>| AssemblySpec {
             directions: spec.directions.clone(),
@@ -979,12 +985,13 @@ impl crate::LoadedInput {
             min_step_mm: spec.min_step_mm,
             overlap_ok: spec.overlap_ok,
             joint_release: spec.joint_release,
-            soft_parts: spec.soft_parts.clone(),
-            rigid_parts: spec.rigid_parts.clone(),
-            articulate_mm: spec.articulate_mm,
+            soft_parts: only(&soft_names, inside),
+            rigid_parts: only(&rigid_names, inside),
+            // Articulating pairs are pairs of rigid parts: a sub-assembly with none has no pairs to find.
+            articulate_mm: if only(&rigid_names, inside).is_empty() { 0.0 } else { spec.articulate_mm },
             auto_fuse_mm: spec.auto_fuse_mm,
             all_free_directions: spec.all_free_directions,
-            layers: spec.layers.clone(),
+            layers: layer_names.iter().map(|l| only(l, inside)).collect(),
             bonded: bonded_names.iter().map(|(k, v)| (k.clone(), v.iter().filter(|n| inside.contains(n.as_str())).cloned().collect())).filter(|(_, v): &(String, Vec<String>)| v.len() > 1).collect(),
             manifest: spec.manifest.clone(),
             threads: spec.threads,
