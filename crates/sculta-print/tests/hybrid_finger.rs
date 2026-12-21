@@ -354,6 +354,12 @@ fn test_assembly_finds_a_two_leg_path_for_a_pin_in_an_l_shaped_tunnel() {
     assert_eq!(cage["then"]["direction"], "+z", "{cage}");
     let dist = cage["then"]["distance_mm"].as_f64().unwrap();
     assert!((9.0..=10.6).contains(&dist), "{cage}");
+    // The start offset is minus the whole path in: the long first leg, then the seating leg.
+    let (m, t, s2, o) = (&cage["move_in"], cage["travel_mm"].as_f64().unwrap(), &cage["then"]["move_in"], &cage["start_offset_mm"]);
+    for k in 0..3 {
+        let want = -m[k].as_f64().unwrap() * t - s2[k].as_f64().unwrap() * dist;
+        assert!((o[k].as_f64().unwrap() - want).abs() < 1e-6, "axis {k}: {cage}");
+    }
     assert!(v["order"][0].get("then").is_none(), "the pin is a straight slide: {v}");
     assert!(v["warnings"].to_string().contains("two-leg"), "{v}");
 }

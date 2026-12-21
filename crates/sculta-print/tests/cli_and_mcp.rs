@@ -428,10 +428,10 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 3. tools/list (21 tools)
+    // 3. tools/list (22 tools)
     let list = send_and_read(&mut stdin, &mut reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 22);
     // What an agent is told: the server overview, a typed joint tree wherever one is taken, read-only hints, and help on
     // the shared arguments.
     let ins = init["result"]["instructions"].as_str().unwrap_or("");
@@ -451,7 +451,7 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     // Every structured argument is typed (items with properties) or described, and a described argument names its fields.
     for t in tools {
         for (k, v) in t["inputSchema"]["properties"].as_object().unwrap() {
-            let structured = v["type"] == "array" && v["items"]["type"] == "object" || v["type"] == "object" && !["before", "after", "part_density", "part_materials", "groups"].contains(&k.as_str());
+            let structured = v["type"] == "array" && v["items"]["type"] == "object" || v["type"] == "object" && !["before", "after", "part_density", "part_materials", "groups", "bonded"].contains(&k.as_str());
             if structured && k != "part_directions" && k != "clearance_exemptions" && k != "fasteners" && k != "inserts" {
                 assert!(v["description"].is_string(), "{}.{k} is structured but has no description", t["name"]);
                 assert!(v["items"]["properties"].is_object() || v["properties"].is_object() || v["items"].get("type").is_some() || v["items"]["oneOf"].is_array(), "{}.{k}", t["name"]);
@@ -463,7 +463,7 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["print_check", "print_scene", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_assembly", "print_joints", "print_diff", "print_skin", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
+        vec!["print_check", "print_scene", "print_mass", "print_sweep", "print_robot", "print_route", "print_layers", "print_interface", "print_harness", "print_stiffness", "print_plan", "print_assembly", "print_release", "print_joints", "print_diff", "print_skin", "print_split", "print_features", "print_thickness", "print_prep", "print_export", "print_profiles"]
     );
 
     // 4. malformed JSON -> -32700; unknown method -> -32601
@@ -2750,6 +2750,74 @@ fn test_scene_manifest_loads_parts_in_world_space_and_specs_select_by_tag() {
     assert!(!r.status.success() && e.contains("no part has the tag 'bonee'") && e.contains("spine"), "{e}");
     let r = plan(r##"{"rigid_parts":["#bone"]}"##);
     assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("no manifest was given"), "{}", String::from_utf8_lossy(&r.stderr));
+}
+
+#[test]
+fn test_release_layer_finds_the_film_the_shortfall_and_whether_the_gel_can_get_out() {
+    let dir = TempDirGuard::new("release");
+    let scene = |name: &str, body: &str| {
+        let f = dir.join(name);
+        std::fs::write(&f, body).unwrap();
+        f.to_str().unwrap().to_string()
+    };
+    let spec = dir.join("spec.json");
+    let run = |input: &str, body: &str| -> (std::process::Output, Value) {
+        std::fs::write(&spec, body).unwrap();
+        let r = run_cli(&["release", input, "--spec", spec.to_str().unwrap(), "--unit", "mm"], None);
+        let v = serde_json::from_slice(&r.stdout).unwrap_or(Value::Null);
+        (r, v)
+    };
+    let pair = r#"{"pairs":[["a","b"]],"removal":"flush"}"#;
+
+    // Two faces 0.3 mm apart: a film of the face's area, one 0.2 mm layer of gel, open at its edges, nothing to fix.
+    let gap = scene("gap.sculta", "a = box(10, 10, 10, at=(0, 0, 0))\nb = box(10, 10, 10, at=(10.3, 0, 0))");
+    let (r, v) = run(&gap, pair);
+    assert!(r.status.success(), "{v}");
+    let p = &v["pairs"][0];
+    assert!((p["film_area_mm2"].as_f64().unwrap() - 100.0).abs() < 1e-6 && (p["gel_volume_mm3"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{v}");
+    assert!(p["sealed"] == false && p["open_edge_samples"].as_u64().unwrap() > 0 && p["worst_shortfall_mm"] == 0.0, "{v}");
+
+    // Touching faces leave no room for a layer: a shortfall of a whole layer and the move of b that fixes it; a check that fails.
+    let touch = scene("touch.sculta", "a = box(10, 10, 10, at=(0, 0, 0))\nb = box(10, 10, 10, at=(10, 0, 0))");
+    let (r, v) = run(&touch, pair);
+    assert_eq!(r.status.code(), Some(3), "{v}");
+    let p = &v["pairs"][0];
+    assert!((p["worst_shortfall_mm"].as_f64().unwrap() - 0.2).abs() < 1e-6 && p["contact_area_mm2"].as_f64().unwrap() > 99.0, "{v}");
+    assert!((p["suggest_shift_mm"][0].as_f64().unwrap() - 0.2).abs() < 1e-6, "{v}");
+
+    // A ball shut in a socket: the film has no opening, so the gel could not be lost; a drain site through the wall is suggested.
+    let ball = scene("ball.sculta", "a = box(20, 20, 20, at=(0, 0, 0)) | cut(sphere(5.3))\nb = sphere(5)");
+    let (r, v) = run(&ball, pair);
+    assert_eq!(r.status.code(), Some(3), "{v}");
+    let p = &v["pairs"][0];
+    assert_eq!(p["sealed"], true, "{v}");
+    assert_eq!(p["suggest_drain"]["through"], "a", "{v}");
+    let wall = p["suggest_drain"]["wall_mm"].as_f64().unwrap();
+    assert!((3.0..6.0).contains(&wall), "{v}");
+    assert!(v["warnings"].to_string().contains("sealed"), "{v}");
+
+    // The same socket opened at the top is not sealed.
+    let cup = scene("cup.sculta", "a = box(20, 20, 20, at=(0, 0, 0)) | cut(sphere(5.3)) | cut(box(20, 20, 12, at=(0, 0, 6)))\nb = sphere(5)");
+    let (r, v) = run(&cup, pair);
+    assert!(r.status.success() && v["pairs"][0]["sealed"] == false, "{v}");
+
+    // Pairs come from a joint tree or from rigid parts close enough to articulate; an override changes one pair's layer.
+    let joints = r#"{"joints":{"joints":[{"name":"j","type":"revolute","parent":"a","child":"b","origin":[5,0,0],"axis":[0,0,1],"lower":-10,"upper":10}]},"reach_mm":0.5,"overrides":[{"a":"b","b":"a","layer_mm":0.1}]}"#;
+    let (_, v) = run(&gap, joints);
+    assert_eq!(v["pairs"][0]["layer_mm"], 0.1, "{v}");
+    assert!((v["pairs"][0]["gel_volume_mm3"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{v}");
+    let (_, v) = run(&gap, r#"{"rigid_parts":["a","b"],"articulate_mm":1}"#);
+    assert_eq!(v["pairs"].as_array().unwrap().len(), 1, "{v}");
+    let (r, _) = run(&gap, r#"{"rigid_parts":["a","b"]}"#);
+    assert!(!r.status.success());
+    let (r, _) = run(&gap, r#"{"pairs":[["a","ghost"]]}"#);
+    assert!(!r.status.success());
+
+    // MCP carries it.
+    let m = run_mcp_calls(&[], &[("print_release", json!({"input": touch, "unit": "mm", "pairs": [["a", "b"]]}))]);
+    assert!(!m[0].0, "{}", m[0].1);
+    let v: Value = serde_json::from_str(&m[0].1).unwrap();
+    assert_eq!(v["ok"], false);
 }
 
 #[test]

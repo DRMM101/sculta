@@ -74,6 +74,17 @@ fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
         ("print_plan", "manifest") => "A scene manifest file (JSON): material parts and unprinted may then select parts as `#tag`.",
         ("print_skin", "manifest") => "A scene manifest file (JSON): under may then select parts as `#tag`.",
         ("print_harness", "manifest") => "A scene manifest file (JSON): parts may then select parts as `#tag`.",
+        ("print_release", "joints") => "A joint tree: every parent/child pair gets a release layer.",
+        ("print_release", "pairs") => "More pairs, [[part a, part b], ...].",
+        ("print_release", "rigid_parts") => "With articulate_mm: part names, prefix* or #tag; any two of them within articulate_mm of each other are a pair.",
+        ("print_release", "articulate_mm") => "How close two rigid_parts must be to articulate (a joint), mm.",
+        ("print_release", "layer_mm") => "Thickness of the gel layer, mm: one print layer (default 0.2).",
+        ("print_release", "reach_mm") => "How close two surfaces must be for gel to be needed, mm (default twice the layer).",
+        ("print_release", "overrides") => "[{a, b, layer_mm}]: a different layer for a named pair.",
+        ("print_release", "max_drain_mm") => "Farthest the gel may have to travel through the film to an opening, mm; film farther away is reported (0 = no limit).",
+        ("print_release", "removal") => "How the gel is lost afterwards (flush, melt, dissolve or air); recorded in the report. Every method needs the film open to the outside.",
+        ("print_release", "manifest") => "A scene manifest file (JSON or .glb) so rigid_parts can select by #tag.",
+        ("print_release", "max_samples") => "Most surface samples per pair (default 20000); a bigger surface is sampled more thinly.",
         ("print_assembly", "manifest") => "A scene manifest file (JSON, e.g. saved from print_scene `manifest_out` or written by a scene exporter): its tags let soft_parts, rigid_parts, layers, bonded and groups select parts as `#tag` (every part carrying the tag) instead of listing names, e.g. rigid_parts [\"#bone\"]. An unknown tag is an error that lists the tags there are.",
         ("print_assembly", "bonded") => "Bonded bodies: an object of body name -> list of part names or `prefix*` (e.g. a rib and its costal cartilage). The members are one rigid body: they do not block each other and are taken out, and placed, together along one common direction. A part is in at most one body.",
         ("print_assembly", "layers") => "Tissue layers, innermost first: a list of lists of part names or `prefix*` (e.g. bone, then cartilage and ligament, then muscle). The innermost layer is placed first wherever the geometry allows; a part forced out of layer order is warned about.",
@@ -285,6 +296,7 @@ fn result_help(tool: &str) -> Option<&'static str> {
         "print_joints" => "{ok, joints: [{joint, kind, origin_to_parent_mm, origin_to_child_mm, carries, carried_mass_g, peak_load, peak_at, samples: [{q, load}], actuator_limit?, margin?, warnings}], warnings}",
         "print_plan" => "{layer_height_mm, layers, sliced, material_order, materials: [{name, parts, first_layer, last_layer, layers_present, sliced_volume_mm3, peak_area_mm2, deposit_mm3, extrude_time_min}], mixed_layers, hotspots, swap_count, swaps: [{layer, z_mm, from, to}], purge_volume_mm3, purge_mass_g, swap_time_min, print_time_min, pauses: [{after_layer, z_mm, note}], voids, thin_soft, what_if?, warnings}",
         "print_assembly" => "{ok, order: [{step, part, move_in, direction, then?}] (first step goes in first), parts: [{name, free_directions}], stuck: [{part, blocked_by}], fasteners: [{name, part, driven_at_step, accessible, blocked_by}], warnings}",
+        "print_release" => "{ok, layer_mm, removal?, pairs: [{a, b, layer_mm, film_area_mm2, gel_volume_mm3, min_gap_mm?, short_area_mm2, contact_area_mm2, worst_shortfall_mm, suggest_shift_mm?, edge_samples, open_edge_samples, sealed, max_path_to_exit_mm?, far_area_mm2?, suggest_drain?, ok}], total_gel_volume_mm3, warnings}",
         "print_diff" => "{ok, changed, regressions, changes: [{path, before, after, delta?, change_pct?, worse}] (worst first), added, removed}",
         "print_skin" => "{skin, under, vertices, edges, joints: [{joint, unit, lower, upper, samples, worst_stretch, worst_bunch, ok}], anchors: [{part, centroid, min, max}], blend_zone?, suggested_blends?, ok, warnings}",
         "print_interface" => "{report: {status, contact_area_mm2, anchors, blends, warnings}, out_dir, files}",
@@ -321,7 +333,7 @@ fn joint_tree_schema() -> Value {
 }
 
 /// Tools that only read and report; the rest can write the files named by out, out_dir or heatmap_out.
-const READ_ONLY_TOOLS: &[&str] = &["print_scene", "print_mass", "print_sweep", "print_stiffness", "print_plan", "print_assembly", "print_joints", "print_diff", "print_skin", "print_thickness", "print_profiles"];
+const READ_ONLY_TOOLS: &[&str] = &["print_scene", "print_mass", "print_sweep", "print_stiffness", "print_plan", "print_assembly", "print_release", "print_joints", "print_diff", "print_skin", "print_thickness", "print_profiles"];
 
 /// The tool list an agent sees: [`tools_list_json`] with the joint tree typed once, shared argument help filled in
 /// where a tool gave none, and read-only hints. (The raw list stays the one arguments are checked against.)
@@ -665,6 +677,30 @@ pub fn tools_list_json() -> Value {
                     "layers": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
                     "bonded": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
                     "manifest": { "type": "string" },
+                    "unit": { "type": "string" },
+                    "scale": { "type": "number" }
+                },
+                "required": ["input"]
+            }
+        },
+        {
+            "name": "print_release",
+            "description": "Release layer between articulating parts. Joints in a print are not bonded: between the two surfaces of every joint one print layer of viscous gel keeps the next layer from bonding to the one below, and the gel is lost after printing. The gel is an added layer: no part is trimmed or resized. Give joints (a joint tree), pairs, or rigid_parts with articulate_mm (parts within that distance of each other articulate); it applies to every pair in one call, overrides? changes one pair's layer. For each pair reports the film (the space between the surfaces within reach, film_area_mm2), the gel it takes (gel_volume_mm3), the closest the surfaces come and where the gap is under one layer (short_area_mm2, worst_shortfall_mm, with suggest_shift_mm, the move of b that opens a full layer; contact_area_mm2 is where they touch and nothing would separate them), and whether the gel can be lost: the film's edge is walked and tested for a clear way out (edge_samples, open_edge_samples); sealed is true when there is none, and suggest_drain names the thinnest wall to drill through (part, point, direction, wall_mm); max_path_to_exit_mm is the longest way the gel goes through the film to an opening (far_area_mm2 beyond max_drain_mm). ok is true when the layer fits everywhere and the gel can get out. A heuristic on sampled surfaces (edge tests follow straight headings from the rim): a film that curves round a part may be reported sealed when it is open, so check suggest_drain against the geometry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "joints": { "type": "object" },
+                    "pairs": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+                    "rigid_parts": { "type": "array", "items": { "type": "string" } },
+                    "articulate_mm": { "type": "number" },
+                    "layer_mm": { "type": "number" },
+                    "reach_mm": { "type": "number" },
+                    "overrides": { "type": "array", "items": { "type": "object" } },
+                    "max_drain_mm": { "type": "number" },
+                    "removal": { "type": "string" },
+                    "manifest": { "type": "string" },
+                    "max_samples": { "type": "integer" },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }
                 },
@@ -1365,6 +1401,19 @@ fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Res
     serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
 }
 
+fn handle_print_release(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
+    let common = resolve_common(args, opts)?;
+    let mut spec = serde_json::Map::new();
+    for k in ["joints", "pairs", "rigid_parts", "articulate_mm", "layer_mm", "reach_mm", "overrides", "max_drain_mm", "removal", "manifest", "max_samples"] {
+        if let Some(v) = args.get(k) {
+            spec.insert(k.to_string(), v.clone());
+        }
+    }
+    let spec: crate::release::ReleaseSpec = serde_json::from_value(Value::Object(spec)).map_err(|e| format!("release spec is invalid: {e}"))?;
+    let rep = common.loaded_mm.release_check(&spec)?;
+    serde_json::to_string_pretty(&rep).map_err(|e| format!("json serialization failed: {e}"))
+}
+
 fn handle_print_joints(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
@@ -1552,6 +1601,7 @@ fn handle_tool_call(
         "print_stiffness" => handle_print_stiffness(args),
         "print_plan" => handle_print_plan(args, opts),
         "print_assembly" => handle_print_assembly(args, opts),
+        "print_release" => handle_print_release(args, opts),
         "print_joints" => handle_print_joints(args, opts),
         "print_diff" => handle_print_diff(args),
         "print_skin" => handle_print_skin(args, opts),
