@@ -333,14 +333,37 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
 /// The scene's part names picked by `patterns` (exact names or `prefix*`), in the order the patterns are given (scene order within a pattern) and without repeats. A
 /// pattern that matches no part is an error that lists the names it was compared with.
 pub(crate) fn expand_names(patterns: &[String], all: &[String], what: &str) -> Result<Vec<String>, String> {
+    expand_selectors(patterns, all, &TagMap::new(), what)
+}
+
+/// Part tags by part name, from a scene manifest.
+pub(crate) type TagMap = std::collections::BTreeMap<String, Vec<String>>;
+
+/// Like [`expand_names`], and a pattern that starts with `#` picks the parts whose manifest tags include the rest (`#bone`).
+/// A tag that no part carries is an error that lists the tags there are, so a misspelt tag fails loudly instead of selecting nothing.
+pub(crate) fn expand_selectors(patterns: &[String], all: &[String], tags: &TagMap, what: &str) -> Result<Vec<String>, String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for p in patterns {
-        if !all.iter().any(|n| name_matches(p, n)) {
-            let shown: Vec<&str> = all.iter().map(String::as_str).take(12).collect();
-            return Err(format!("{what}: '{p}' matches no part of the scene (parts: {}{})", shown.join(", "), if all.len() > shown.len() { ", ..." } else { "" }));
-        }
-        for n in all.iter().filter(|n| name_matches(p, n)) {
+        let picked: Vec<&String> = if let Some(tag) = p.strip_prefix('#') {
+            if tags.is_empty() {
+                return Err(format!("{what}: '{p}' selects by tag, but no manifest was given (set \"manifest\" to a scene manifest file)"));
+            }
+            let found: Vec<&String> = all.iter().filter(|n| tags.get(n.as_str()).is_some_and(|t| t.iter().any(|x| x == tag))).collect();
+            if found.is_empty() {
+                let known: std::collections::BTreeSet<&str> = tags.values().flatten().map(String::as_str).collect();
+                let shown: Vec<&str> = known.iter().copied().take(20).collect();
+                return Err(format!("{what}: no part has the tag '{tag}' (tags in the manifest: {}{})", shown.join(", "), if known.len() > shown.len() { ", ..." } else { "" }));
+            }
+            found
+        } else {
+            if !all.iter().any(|n| name_matches(p, n)) {
+                let shown: Vec<&str> = all.iter().map(String::as_str).take(12).collect();
+                return Err(format!("{what}: '{p}' matches no part of the scene (parts: {}{})", shown.join(", "), if all.len() > shown.len() { ", ..." } else { "" }));
+            }
+            all.iter().filter(|n| name_matches(p, n)).collect()
+        };
+        for n in picked {
             if seen.insert(n.clone()) {
                 out.push(n.clone());
             }

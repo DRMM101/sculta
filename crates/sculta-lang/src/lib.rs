@@ -260,6 +260,7 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),
         "load_scene" => Some("load_scene(\"path.glb\", yup=)"),
         "load_solid" => Some("load_solid(\"path.glb\", yup=)"),
+        "load_manifest" => Some("load_manifest(\"scene.json\", tag=, yup=) (load a manifest's parts, placed by their transforms; tag= loads only parts with that tag)"),
         "load" | "import" => Some("load(\"path.glb|obj|stl\", yup=)"),
         "group" => Some("group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"])"),
         "inst" | "instance" => Some("inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)"),

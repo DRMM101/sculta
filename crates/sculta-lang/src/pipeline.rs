@@ -509,6 +509,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "text3d" | "text" => 3,
         "gear" => 5,
         "load_scene" | "load_solid" => 2,
+        "load_manifest" => 3,
         "load" | "import" => 2,
         "pivot" => 2,
         "smooth" => 3,
@@ -578,7 +579,7 @@ fn check_positional_slots(n: usize, slots: &[&str], kw: &HashMap<String, Val>, c
 
 const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
-    "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "load_scene", "load_solid", "bezier", "ring", "nurbs",
+    "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "load_scene", "load_solid", "load_manifest", "bezier", "ring", "nurbs",
     "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
     "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad", "floor", "ceil", "round", "min", "max", "clamp", "pow", "rand",
 ];
@@ -690,6 +691,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" | "load_solid" => &["path", "yup"],
+        "load_manifest" => &["path", "tag", "yup"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
         "pivot" => &["mode", "at"],
         "smooth" => &["angle", "weighted"],
@@ -2413,13 +2415,20 @@ impl<'a> Parser<'a> {
                 sculta_core::primitives::make_gear(teeth, module, h, pa, bore, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
-            "load_scene" | "load_solid" => {
+            "load_scene" | "load_solid" | "load_manifest" => {
                 let path = kw.get("path").or_else(|| pos.first())
-                    .ok_or_else(|| format!("{ctx}: missing GLB path or asset"))?.as_str(&ctx)?;
-                let yup = kw.get("yup").or_else(|| pos.get(1))
-                    .map(|value| value.as_bool(&ctx)).transpose()?;
-                let parts = self.scene.load_glb_parts(path, yup)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
+                    .ok_or_else(|| format!("{ctx}: missing {} path or asset", if name == "load_manifest" { "manifest" } else { "GLB" }))?.as_str(&ctx)?;
+                let (tag, yup) = if name == "load_manifest" {
+                    (kw.get("tag").or_else(|| pos.get(1)).map(|value| value.as_str(&ctx)).transpose()?,
+                     kw.get("yup").or_else(|| pos.get(2)).map(|value| value.as_bool(&ctx)).transpose()?)
+                } else {
+                    (None, kw.get("yup").or_else(|| pos.get(1)).map(|value| value.as_bool(&ctx)).transpose()?)
+                };
+                let parts = if name == "load_manifest" {
+                    self.scene.load_manifest_parts(path, tag, yup)
+                } else {
+                    self.scene.load_glb_parts(path, yup)
+                }.map_err(|e| format!("{ctx}: {e}"))?;
                 if name == "load_solid" {
                     sculta_core::import::union_glb_parts(parts).map_err(|e| format!("{ctx}: {e}"))?
                 } else {

@@ -69,6 +69,9 @@ fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
         ("print_assembly", "rigid_parts") => "Instead of soft_parts: name the rigid parts (bone), part names or prefix*; every other part is soft tissue. Not with soft_parts.",
         ("print_assembly", "articulate_mm") => "With rigid_parts: two rigid parts touching or within this many mm articulate (a joint with a release layer) and do not block each other. 0 is off.",
         ("print_assembly", "auto_fuse_mm") => "With soft_parts: a soft part and any part within this many mm (or overlapping) are an anchored pair and do not block each other. 0 is off.",
+        ("print_scene", "manifest") => "A scene manifest file (JSON): its tags are listed per part (and counted in tag_counts), and `filter` may then select parts as `#tag`.",
+        ("print_scene", "manifest_out") => "True to include the scene as a manifest in the result (every part's name and tags, no files), to save as the scene's sidecar.",
+        ("print_assembly", "manifest") => "A scene manifest file (JSON, e.g. saved from print_scene `manifest_out` or written by a scene exporter): its tags let soft_parts, rigid_parts, layers, bonded and groups select parts as `#tag` (every part carrying the tag) instead of listing names, e.g. rigid_parts [\"#bone\"]. An unknown tag is an error that lists the tags there are.",
         ("print_assembly", "bonded") => "Bonded bodies: an object of body name -> list of part names or `prefix*` (e.g. a rib and its costal cartilage). The members are one rigid body: they do not block each other and are taken out, and placed, together along one common direction. A part is in at most one body.",
         ("print_assembly", "layers") => "Tissue layers, innermost first: a list of lists of part names or `prefix*` (e.g. bone, then cartilage and ligament, then muscle). The innermost layer is placed first wherever the geometry allows; a part forced out of layer order is warned about.",
         ("print_assembly", "all_free_directions") => "True to list every direction each part can leave in (parts[].free_directions). Default false: only the first free direction is found, which is much faster on large scenes.",
@@ -434,6 +437,8 @@ pub fn tools_list_json() -> Value {
                     "filter": { "type": "array", "items": { "type": "string" } },
                     "names_only": { "type": "boolean" },
                     "limit": { "type": "integer" },
+                    "manifest": { "type": "string" },
+                    "manifest_out": { "type": "boolean" },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }
                 },
@@ -654,6 +659,7 @@ pub fn tools_list_json() -> Value {
                     "all_free_directions": { "type": "boolean" },
                     "layers": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
                     "bonded": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
+                    "manifest": { "type": "string" },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }
                 },
@@ -1200,6 +1206,8 @@ fn handle_print_scene(args: &Value, opts: McpOptions<'_>) -> std::result::Result
         filter,
         names_only: opt_bool_arg(args, "names_only", false)?,
         limit: args.get("limit").and_then(Value::as_u64).map_or(0, |n| n as usize),
+        manifest: args.get("manifest").and_then(Value::as_str).map(str::to_string),
+        manifest_out: opt_bool_arg(args, "manifest_out", false)?,
     };
     let info = common.loaded_mm.scene_info(&q)?;
     serde_json::to_string_pretty(&info).map_err(|e| format!("json serialization failed: {e}"))
@@ -1341,7 +1349,7 @@ fn handle_print_split(args: &Value, opts: McpOptions<'_>) -> std::result::Result
 fn handle_print_assembly(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "groups", "joints", "min_step_mm", "overlap_ok", "joint_release", "threads", "soft_parts", "rigid_parts", "articulate_mm", "auto_fuse_mm", "all_free_directions", "layers", "bonded"] {
+    for k in ["directions", "part_directions", "fasteners", "fused", "dogleg", "groups", "joints", "min_step_mm", "overlap_ok", "joint_release", "threads", "soft_parts", "rigid_parts", "articulate_mm", "auto_fuse_mm", "all_free_directions", "layers", "bonded", "manifest"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }

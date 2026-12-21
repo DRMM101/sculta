@@ -2658,6 +2658,74 @@ fn test_assembly_orders_a_buried_core_checks_screw_access_and_reports_a_sealed_c
 }
 
 #[test]
+fn test_scene_manifest_loads_parts_in_world_space_and_specs_select_by_tag() {
+    let dir = TempDirGuard::new("manifest");
+    std::fs::create_dir_all(&dir.path).unwrap();
+    // Three parts, each file modelled about its own origin; the manifest places two of them and tags all three.
+    let box_stl = |name: &str, size: f64| {
+        std::fs::write(dir.join(name), export_mesh_bytes(&make_box(size, size, size, 1), "stl").unwrap()).unwrap();
+    };
+    box_stl("a.stl", 10.0);
+    box_stl("b.stl", 12.0);
+    box_stl("m.stl", 14.0);
+    let manifest = dir.join("scene.json");
+    std::fs::write(
+        &manifest,
+        r#"{"version":1,"units":"mm","parts":[
+            {"name":"a","file":"a.stl","tags":["bone"]},
+            {"name":"b","file":"b.stl","tags":["bone","spine"],"transform":[1,0,0,40, 0,1,0,0, 0,0,1,0, 0,0,0,1]},
+            {"name":"m","file":"m.stl","tags":["soft"],"transform":[1,0,0,20, 0,1,0,0, 0,0,1,0, 0,0,0,1]}]}"#,
+    )
+    .unwrap();
+    let mp = manifest.to_str().unwrap();
+    let script = dir.join("scene.sculta");
+    std::fs::write(&script, format!("load_manifest(\"{mp}\")")).unwrap();
+    let sc = script.to_str().unwrap();
+    let json_of = |r: &std::process::Output| -> Value { serde_json::from_slice(&r.stdout).unwrap_or_else(|e| panic!("{e}: {}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr))) };
+
+    // Import: the transforms placed b and m; print_scene reads the tags and can write the scene back out as a manifest.
+    let r = run_cli(&["scene", sc, "--unit", "mm", "--manifest", mp, "--manifest-out"], None);
+    let v = json_of(&r);
+    let part = |n: &str| v["parts"].as_array().unwrap().iter().find(|p| p["name"] == n).unwrap().clone();
+    assert!((part("b")["min"][0].as_f64().unwrap() - 34.0).abs() < 1e-6, "{v}");
+    assert!((part("m")["min"][0].as_f64().unwrap() - 13.0).abs() < 1e-6, "{v}");
+    assert_eq!(v["tag_counts"], json!({"bone": 2, "soft": 1, "spine": 1}));
+    assert_eq!(part("b")["tags"], json!(["bone", "spine"]));
+    assert_eq!(v["manifest"]["parts"].as_array().unwrap().len(), 3);
+    // A tag filter loads only those parts.
+    std::fs::write(&script, format!("load_manifest(\"{mp}\", tag=\"bone\")")).unwrap();
+    let only = json_of(&run_cli(&["scene", sc, "--unit", "mm", "--names-only"], None));
+    assert_eq!(only["total_parts"], 2, "{only}");
+    let missing = std::fs::write(&script, format!("load_manifest(\"{mp}\", tag=\"nope\")")).map(|()| run_cli(&["scene", sc, "--unit", "mm"], None)).unwrap();
+    assert!(!missing.status.success() && String::from_utf8_lossy(&missing.stderr).contains("no part has the tag 'nope'"), "{}", String::from_utf8_lossy(&missing.stderr));
+    std::fs::write(&script, format!("load_manifest(\"{mp}\")")).unwrap();
+
+    // Parts all lying with a corner at the origin look like print-layout positions, and two the same size look like one part loaded twice.
+    let layout = dir.join("layout.sculta");
+    std::fs::write(&layout, "a = box(10, 10, 10, at=(5, 5, 5))\nb = box(12, 12, 12, at=(6, 6, 6))\nc = box(14, 14, 14, at=(7, 7, 7))\nd = box(16, 16, 16, at=(8, 8, 8))\ne = box(16, 16, 16, at=(60, 8, 8))").unwrap();
+    let w = json_of(&run_cli(&["scene", layout.to_str().unwrap(), "--unit", "mm", "--names-only"], None))["warnings"].to_string();
+    assert!(w.contains("print-layout") && w.contains("loaded twice") && w.contains("d = e"), "{w}");
+    assert!(json_of(&run_cli(&["scene", sc, "--unit", "mm", "--names-only"], None)).get("warnings").is_none());
+
+    // Specs select by tag: layers put the bone in before the soft part; an unknown tag, or a tag with no manifest, is refused.
+    let spec = dir.join("spec.json");
+    let plan = |body: &str| {
+        std::fs::write(&spec, body).unwrap();
+        run_cli(&["assembly", sc, "--spec", spec.to_str().unwrap(), "--unit", "mm"], None)
+    };
+    let r = plan(&format!(r##"{{"manifest":"{mp}","layers":[["#bone"],["#soft"]]}}"##));
+    let v = json_of(&r);
+    assert_eq!(v["ok"], true, "{v}");
+    let order: Vec<&str> = v["order"].as_array().unwrap().iter().map(|s| s["part"].as_str().unwrap()).collect();
+    assert_eq!(order.last(), Some(&"m"), "the soft part goes in after both bones: {v}");
+    let r = plan(&format!(r##"{{"manifest":"{mp}","rigid_parts":["#bonee"]}}"##));
+    let e = String::from_utf8_lossy(&r.stderr).to_string();
+    assert!(!r.status.success() && e.contains("no part has the tag 'bonee'") && e.contains("spine"), "{e}");
+    let r = plan(r##"{"rigid_parts":["#bone"]}"##);
+    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("no manifest was given"), "{}", String::from_utf8_lossy(&r.stderr));
+}
+
+#[test]
 fn test_skin_stretch_grows_with_the_bend_and_a_clear_skin_passes() {
     let dir = TempDirGuard::new("skin");
     let spec = dir.join("spec.json");

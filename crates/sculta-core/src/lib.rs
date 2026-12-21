@@ -26,6 +26,7 @@ pub mod features;
 pub mod fs_roots;
 pub mod import;
 pub mod instancing;
+pub mod manifest;
 pub mod mass;
 pub mod invariants;
 pub mod kinematics;

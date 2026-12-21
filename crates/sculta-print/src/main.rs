@@ -1000,6 +1000,15 @@ fn run_scene(args: &[String]) -> Result<ExitCode, CliErr> {
                 i += 1;
                 continue;
             }
+            "--manifest" => {
+                q.manifest = Some(next_value(args, &mut i, inline, flag)?.to_string());
+                continue;
+            }
+            "--manifest-out" => {
+                q.manifest_out = true;
+                i += 1;
+                continue;
+            }
             _ => {}
         }
         if raw != "-" && raw.starts_with('-') {

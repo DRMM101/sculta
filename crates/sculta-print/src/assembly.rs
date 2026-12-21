@@ -116,6 +116,10 @@ pub struct AssemblySpec {
     /// they are placed one straight after the other. A part belongs to at most one body.
     #[serde(default)]
     pub bonded: BTreeMap<String, Vec<String>>,
+    /// A scene manifest file (JSON): its tags let `soft_parts`, `rigid_parts`, `layers`, `bonded` and `groups` select parts as
+    /// `#tag` (all parts carrying that tag) instead of listing names or prefixes.
+    #[serde(default)]
+    pub manifest: Option<String>,
     /// Most worker threads; 0 uses up to 16 (every core up to that).
     #[serde(default)]
     pub threads: usize,
@@ -490,6 +494,14 @@ fn dogleg_path(p: Body, others: &[Body], dirs: &[Vec3], reach: f64, min_step: f6
     None
 }
 
+/// The part tags of the spec's manifest (none when it has no manifest).
+fn spec_tags(spec: &AssemblySpec) -> Result<crate::harness::TagMap, String> {
+    match &spec.manifest {
+        Some(path) => Ok(sculta_core::manifest::SceneManifest::read_file(std::path::Path::new(path))?.tag_map()),
+        None => Ok(crate::harness::TagMap::new()),
+    }
+}
+
 impl crate::LoadedInput {
     /// Finds an assembly order for the scene (mm input) and checks fastener access.
     pub fn assembly_plan(&self, spec: &AssemblySpec) -> Result<AssemblyReport, String> {
@@ -497,6 +509,7 @@ impl crate::LoadedInput {
             return self.assembly_plan_grouped(spec);
         }
         let names = crate::harness::part_names(self);
+        let tags = spec_tags(spec)?;
         if names.len() < 2 {
             return Err("assembly: needs a scene of at least two parts".into());
         }
@@ -522,15 +535,17 @@ impl crate::LoadedInput {
             spec.joint_release && spec.joints.as_ref().is_some_and(|t| t.joints.iter().any(|j| (j.parent == a && j.child == b) || (j.parent == b && j.child == a)))
         };
         let idx: BTreeMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-        let mut warnings = Vec::new();
+        // Placement mistakes that make the whole plan meaningless without an error: print-layout positions, parts loaded twice.
+        let shapes: Vec<sculta_core::manifest::PartShape> = names.iter().zip(&bodies).zip(&meshes).map(|((n, b), m)| sculta_core::manifest::PartShape { name: n, faces: m.faces.len(), min: [b.bb.min.x, b.bb.min.y, b.bb.min.z], max: [b.bb.max.x, b.bb.max.y, b.bb.max.z] }).collect();
+        let mut warnings = sculta_core::manifest::placement_warnings(&shapes);
         if !spec.soft_parts.is_empty() && !spec.rigid_parts.is_empty() {
             return Err("assembly: give soft_parts or rigid_parts, not both".into());
         }
-        let rigid: BTreeSet<usize> = crate::harness::expand_names(&spec.rigid_parts, &names, "assembly rigid_parts")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect();
+        let rigid: BTreeSet<usize> = crate::harness::expand_selectors(&spec.rigid_parts, &names, &tags, "assembly rigid_parts")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect();
         let mut anchored = BTreeSet::new();
         if spec.auto_fuse_mm > 0.0 && !(spec.soft_parts.is_empty() && spec.rigid_parts.is_empty()) {
             let soft: BTreeSet<usize> = if spec.rigid_parts.is_empty() {
-                crate::harness::expand_names(&spec.soft_parts, &names, "assembly soft_parts")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect()
+                crate::harness::expand_selectors(&spec.soft_parts, &names, &tags, "assembly soft_parts")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect()
             } else {
                 (0..names.len()).filter(|i| !rigid.contains(i)).collect()
             };
@@ -550,7 +565,7 @@ impl crate::LoadedInput {
         let mut body_of: Vec<Option<usize>> = vec![None; names.len()];
         let mut bodies_members: Vec<Vec<usize>> = Vec::new();
         for (bname, list) in &spec.bonded {
-            let members: Vec<usize> = crate::harness::expand_names(list, &names, "assembly bonded")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect();
+            let members: Vec<usize> = crate::harness::expand_selectors(list, &names, &tags, "assembly bonded")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect();
             for &m in &members {
                 if let Some(other) = body_of[m] {
                     return Err(format!("assembly: part '{}' is in two bonded bodies ('{bname}' and another, #{other})", names[m]));
@@ -674,7 +689,7 @@ impl crate::LoadedInput {
         // Layer rank per part (innermost 1); unlisted parts are 0 and carry no preference.
         let mut layer = vec![0usize; names.len()];
         for (k, list) in spec.layers.iter().enumerate() {
-            for n in crate::harness::expand_names(list, &names, "assembly layers")? {
+            for n in crate::harness::expand_selectors(list, &names, &tags, "assembly layers")? {
                 if let Some(&i) = idx.get(n.as_str()) {
                     layer[i] = k + 1;
                 }
@@ -895,6 +910,7 @@ impl crate::LoadedInput {
     /// Plans a scene of many parts as sub-assemblies: each group on its own, then the groups and loose parts as units.
     fn assembly_plan_grouped(&self, spec: &AssemblySpec) -> Result<AssemblyReport, String> {
         let names = crate::harness::part_names(self);
+        let tags = spec_tags(spec)?;
         let name_set: BTreeSet<&str> = names.iter().map(String::as_str).collect();
         let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
         let mut members: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -904,13 +920,9 @@ impl crate::LoadedInput {
             }
             let mine = members.entry(g.as_str()).or_default();
             for pat in list {
-                let hits: Vec<&String> = match pat.strip_suffix('*') {
-                    Some(prefix) => names.iter().filter(|n| n.starts_with(prefix)).collect(),
-                    None => names.iter().filter(|n| *n == pat).collect(),
-                };
-                if hits.is_empty() {
-                    return Err(format!("assembly: group '{g}' names '{pat}', which matches no part"));
-                }
+                let picked: BTreeSet<String> = crate::harness::expand_selectors(std::slice::from_ref(pat), &names, &tags, &format!("assembly group '{g}'"))?.into_iter().collect();
+                // Borrow the names from the scene's own list, which outlives the group map.
+                let hits: Vec<&String> = names.iter().filter(|n| picked.contains(*n)).collect();
                 for h in hits {
                     if let Some(other) = owner.insert(h.as_str(), g.as_str()) {
                         if other != g.as_str() {
@@ -923,6 +935,9 @@ impl crate::LoadedInput {
                 }
             }
         }
+        // Bonded members as plain names (a `#tag` or `prefix*` entry is resolved here against the whole scene).
+        let bonded_names: BTreeMap<String, Vec<String>> =
+            spec.bonded.iter().map(|(k, v)| Ok((k.clone(), crate::harness::expand_selectors(v, &names, &tags, "assembly bonded")?))).collect::<Result<_, String>>()?;
         let mesh_of = |n: &str| self.pick_part(Some(n));
         let sub_spec = |inside: &BTreeSet<&str>| AssemblySpec {
             directions: spec.directions.clone(),
@@ -941,7 +956,8 @@ impl crate::LoadedInput {
             auto_fuse_mm: spec.auto_fuse_mm,
             all_free_directions: spec.all_free_directions,
             layers: spec.layers.clone(),
-            bonded: spec.bonded.iter().map(|(k, v)| (k.clone(), v.iter().filter(|n| inside.contains(n.as_str())).cloned().collect())).filter(|(_, v): &(String, Vec<String>)| v.len() > 1).collect(),
+            bonded: bonded_names.iter().map(|(k, v)| (k.clone(), v.iter().filter(|n| inside.contains(n.as_str())).cloned().collect())).filter(|(_, v): &(String, Vec<String>)| v.len() > 1).collect(),
+            manifest: spec.manifest.clone(),
             threads: spec.threads,
         };
         let mut warnings = Vec::new();

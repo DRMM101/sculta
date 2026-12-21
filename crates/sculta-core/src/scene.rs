@@ -511,6 +511,59 @@ impl Scene {
         Ok(parts)
     }
 
+    /// Load the parts a scene manifest lists (only those carrying `tag`, when given), each placed by its transform. File paths
+    /// in the manifest are relative to the manifest's own folder. Files are imported on several threads, through the same
+    /// sandbox check as `load`. Warns when the placed parts look like print-layout positions or like one part loaded twice.
+    pub fn load_manifest_parts(&mut self, path_or_key: &str, tag: Option<&str>, yup: Option<bool>) -> Result<Vec<(String, PolyMesh)>, String> {
+        use crate::manifest::{apply_transform, placement_warnings, PartShape, SceneManifest};
+        let (manifest, dir) = if let Some(bytes) = self.assets.get(path_or_key) {
+            let text = std::str::from_utf8(bytes).map_err(|e| format!("manifest '{path_or_key}': {e}"))?;
+            (SceneManifest::from_json(text)?, None)
+        } else {
+            let path = self.resolve_import_path(path_or_key)?;
+            (SceneManifest::read_file(&path)?, path.parent().map(Path::to_path_buf))
+        };
+        let chosen = manifest.select(tag);
+        if chosen.is_empty() {
+            return Err(match tag {
+                Some(t) => format!("manifest '{path_or_key}': no part has the tag '{t}'"),
+                None => format!("manifest '{path_or_key}': lists no parts"),
+            });
+        }
+        let key_of = |file: &str| -> String {
+            match (&dir, Path::new(file).is_absolute()) {
+                (Some(d), false) => d.join(file).to_string_lossy().into_owned(),
+                _ => file.to_string(),
+            }
+        };
+        for p in &chosen {
+            if p.file.is_empty() {
+                return Err(format!("manifest '{path_or_key}': part '{}' has no file", p.name));
+            }
+        }
+        let specs: Vec<(String, Option<bool>)> = chosen.iter().map(|p| (key_of(&p.file), yup)).collect();
+        self.prefetch_imports(&specs);
+        let mut parts = Vec::with_capacity(chosen.len());
+        for p in chosen {
+            let mut mesh = self.load_asset_mesh_with_opts(&key_of(&p.file), yup).map_err(|e| format!("manifest part '{}': {e}", p.name))?;
+            if let Some(t) = &p.transform {
+                apply_transform(&mut mesh, t);
+            }
+            parts.push((p.name.clone(), mesh));
+        }
+        let boxes: Vec<(Aabb, usize)> = parts.iter().map(|(_, m)| (m.aabb(), m.faces.len())).collect();
+        let shapes: Vec<PartShape> = parts
+            .iter()
+            .zip(&boxes)
+            .map(|((name, _), (bb, faces))| PartShape { name, faces: *faces, min: [bb.min.x, bb.min.y, bb.min.z], max: [bb.max.x, bb.max.y, bb.max.z] })
+            .collect();
+        let warnings = placement_warnings(&shapes);
+        for w in warnings {
+            self.push_warning(w);
+        }
+        Ok(parts)
+    }
+
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
     pub fn load_asset_mesh(&self, path_or_key: &str) -> Result<PolyMesh, String> {
         self.load_asset_mesh_with_opts(path_or_key, None)
