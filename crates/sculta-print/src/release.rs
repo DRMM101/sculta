@@ -106,6 +106,8 @@ pub struct ReleasePair {
     /// Places along the film's edge tested, and how many of them open to the outside.
     pub edge_samples: usize,
     pub open_edge_samples: usize,
+    /// Walks along the surface that did not reach the film's edge in the steps allowed (a very big film): when there is no opening and some of these, the film is not called sealed, but `ok` is false.
+    pub unwalked_samples: usize,
     /// The film has no opening: gel in it cannot get out.
     pub sealed: bool,
     /// The longest way gel has to go through the film to an opening, mm (absent when sealed).
@@ -171,35 +173,114 @@ const EDGE_PROBES: usize = 300;
 const MAX_WALK: usize = 600;
 const DRAIN_PROBES: usize = 400;
 
-fn tri_area(t: &crate::bvh::BvhTri) -> f64 {
-    0.5 * (t.v1 - t.v0).cross(t.v2 - t.v0).len()
+/// `a`'s surface as triangles, the ones near `b` cut finer: a big flat face has one centroid far from a small part touching its corner, so
+/// the film is judged from triangles no longer than `s` there. Edges are split together with their neighbours, so the result stays one surface.
+struct Surf {
+    verts: Vec<Vec3>,
+    tris: Vec<[usize; 3]>,
 }
 
-/// The film samples of `a` facing `b` within `reach`.
-fn film_samples(bva: &TriBvh, bvb: &TriBvh, reach: f64, cap: usize) -> Vec<Sample> {
-    let mut zone = bvb.root_aabb();
-    zone.min += Vec3::splat(-reach);
-    zone.max += Vec3::splat(reach);
-    let cand: Vec<&crate::bvh::BvhTri> = bva.tris().iter().filter(|t| t.aabb.overlaps(&zone, 0.0)).collect();
-    // A sparser pass over a big surface; each sample then stands for `stride` triangles' area.
+/// Most triangles a refined surface may have; refining stops there and the film is judged from what exists.
+const MAX_SURF_TRIS: usize = 3_000_000;
+
+fn refine(ma: &PolyMesh, zone: &sculta_core::math::Aabb, s: f64) -> Surf {
+    let mut verts = ma.verts.clone();
+    let mut tris: Vec<[usize; 3]> = (0..ma.faces.len()).flat_map(|fi| ma.triangulate_face(fi)).collect();
+    let near = |v: &[Vec3], t: &[usize; 3]| t.iter().any(|&i| in_box(zone, v[i]));
+    for _ in 0..14 {
+        if tris.len() > MAX_SURF_TRIS {
+            break;
+        }
+        let mut marks: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+        for t in tris.iter().filter(|t| near(&verts, t)) {
+            for k in 0..3 {
+                let (p, q) = (t[k], t[(k + 1) % 3]);
+                if (verts[p] - verts[q]).len() > s {
+                    marks.insert((p.min(q), p.max(q)));
+                }
+            }
+        }
+        if marks.is_empty() {
+            break;
+        }
+        let mut mid: HashMap<(usize, usize), usize> = HashMap::new();
+        for &(p, q) in &marks {
+            let m = (verts[p] + verts[q]) * 0.5;
+            mid.insert((p, q), verts.len());
+            verts.push(m);
+        }
+        let key = |p: usize, q: usize| (p.min(q), p.max(q));
+        let mut next = Vec::with_capacity(tris.len() + marks.len() * 2);
+        for t in &tris {
+            let mut v = *t;
+            let mut m = [mid.get(&key(v[0], v[1])).copied(), mid.get(&key(v[1], v[2])).copied(), mid.get(&key(v[2], v[0])).copied()];
+            let n = m.iter().flatten().count();
+            // Turn the triangle so that the cases below always have the split edges first.
+            let rot = match n {
+                1 => m.iter().position(Option::is_some).unwrap_or(0),
+                2 => m.iter().position(Option::is_none).map_or(0, |k| (k + 1) % 3),
+                _ => 0,
+            };
+            if n == 1 || n == 2 {
+                v.rotate_left(rot);
+                m.rotate_left(rot);
+            }
+            match n {
+                0 => next.push(v),
+                1 => {
+                    let m0 = m[0].unwrap_or(v[0]);
+                    next.push([v[0], m0, v[2]]);
+                    next.push([m0, v[1], v[2]]);
+                }
+                2 => {
+                    let (m0, m1) = (m[0].unwrap_or(v[0]), m[1].unwrap_or(v[1]));
+                    next.push([m0, v[1], m1]);
+                    next.push([v[0], m0, m1]);
+                    next.push([v[0], m1, v[2]]);
+                }
+                _ => {
+                    let (m0, m1, m2) = (m[0].unwrap_or(v[0]), m[1].unwrap_or(v[1]), m[2].unwrap_or(v[2]));
+                    next.push([v[0], m0, m2]);
+                    next.push([m0, v[1], m1]);
+                    next.push([m2, m1, v[2]]);
+                    next.push([m0, m1, m2]);
+                }
+            }
+        }
+        tris = next;
+    }
+    Surf { verts, tris }
+}
+
+/// The film samples of `a` facing `b` within `reach`: one per (refined) triangle. A sample inside `b` has a negative gap, minus how deep.
+fn film_samples(sa: &Surf, bvb: &TriBvh, zone: &sculta_core::math::Aabb, reach: f64, cap: usize) -> Vec<Sample> {
+    let cand: Vec<&[usize; 3]> = sa.tris.iter().filter(|t| t.iter().any(|&i| in_box(zone, sa.verts[i]))).collect();
+    // A sparser pass over a very big surface; each sample then stands for `stride` triangles' area.
     let stride = cand.len().div_ceil(cap.max(1)).max(1);
     let mut out = Vec::new();
     for t in cand.iter().step_by(stride) {
-        let Some(hit) = bvb.closest_point(t.centroid) else { continue };
-        let to_b = hit.point - t.centroid;
-        // Inside `b` (an overlap): the gap is nothing and b lies on the outward side of a's surface.
-        let inside = hit.dist > 1e-9 && (t.centroid - hit.point).dot(hit.normal) < 0.0;
-        let gap = if inside { 0.0 } else { hit.dist };
+        let (v0, v1, v2) = (sa.verts[t[0]], sa.verts[t[1]], sa.verts[t[2]]);
+        let cr = (v1 - v0).cross(v2 - v0);
+        let area = 0.5 * cr.len();
+        if area < 1e-12 {
+            continue;
+        }
+        let (centroid, normal) = ((v0 + v1 + v2) * (1.0 / 3.0), cr.normalized());
+        let Some(hit) = bvb.closest_point(centroid) else { continue };
+        let to_b = hit.point - centroid;
+        // Inside `b` (an overlap): b lies on the outward side of a's surface, and the gap is minus the depth.
+        let inside = hit.dist > 1e-9 && (centroid - hit.point).dot(hit.normal) < 0.0;
+        let gap = if inside { -hit.dist } else { hit.dist };
         if gap > reach {
             continue;
         }
-        let toward_b = if gap > 1e-9 { to_b.normalized() } else { t.normal };
+        let toward_b = if gap > 1e-9 { to_b.normalized() } else { normal };
         // Only the side of `a` that faces `b` is film.
-        if gap > 1e-9 && t.normal.dot(toward_b) < -1e-6 {
+        if gap > 1e-9 && normal.dot(toward_b) < -1e-6 {
             continue;
         }
-        let mid = if gap > 1e-9 { t.centroid + to_b * 0.5 } else { t.centroid };
-        out.push(Sample { mid, area: tri_area(t) * stride as f64, gap, toward_b, normal: t.normal });
+        let mid = if gap > 1e-9 { centroid + to_b * 0.5 } else { centroid };
+        out.push(Sample { mid, area: area * stride as f64, gap, toward_b, normal });
     }
     out
 }
@@ -211,16 +292,32 @@ fn tangents(n: Vec3) -> [Vec3; 2] {
     [t1, n.cross(t1).normalized()]
 }
 
+/// How fine to cut `a`'s surface near `b`: no finer than twice the reach, and coarser for a very big contact so that about `cap` triangles are used.
+fn refine_for(ma: &PolyMesh, zone: &sculta_core::math::Aabb, reach: f64, cap: usize) -> Surf {
+    let near_area: f64 = (0..ma.faces.len())
+        .flat_map(|fi| ma.triangulate_face(fi))
+        .filter(|t| t.iter().any(|&i| in_box(zone, ma.verts[i])))
+        .map(|t| 0.5 * (ma.verts[t[1]] - ma.verts[t[0]]).cross(ma.verts[t[2]] - ma.verts[t[0]]).len())
+        .sum();
+    let s = (2.0 * reach).max((near_area / (cap as f64 / 2.0)).sqrt());
+    refine(ma, zone, s)
+}
+
 fn analyse(a: &str, b: &str, ma: &sculta_core::PolyMesh, mb: &sculta_core::PolyMesh, layer: f64, spec: &ReleaseSpec) -> ReleasePair {
     let reach = if spec.reach_mm > 0.0 { spec.reach_mm.max(layer) } else { 2.0 * layer };
     let (bva, bvb) = (TriBvh::build(ma), TriBvh::build(mb));
-    let samples = film_samples(&bva, &bvb, reach, if spec.max_samples == 0 { 20_000 } else { spec.max_samples });
+    let cap = if spec.max_samples == 0 { 20_000 } else { spec.max_samples };
+    let mut zone = bvb.root_aabb();
+    zone.min += Vec3::splat(-reach);
+    zone.max += Vec3::splat(reach);
+    let surf = refine_for(ma, &zone, reach, cap);
+    let samples = film_samples(&surf, &bvb, &zone, reach, cap);
     let mut p = ReleasePair {
         a: a.into(),
         b: b.into(),
         layer_mm: layer,
         film_area_mm2: samples.iter().map(|s| s.area).sum::<f64>().max(0.0),
-        gel_volume_mm3: samples.iter().map(|s| s.area * s.gap.min(layer)).sum::<f64>().max(0.0),
+        gel_volume_mm3: samples.iter().map(|s| s.area * s.gap.clamp(0.0, layer)).sum::<f64>().max(0.0),
         min_gap_mm: Some(samples.iter().map(|s| s.gap).fold(f64::INFINITY, f64::min)),
         short_area_mm2: samples.iter().filter(|s| s.gap < layer * 0.999).map(|s| s.area).sum::<f64>().max(0.0),
         contact_area_mm2: samples.iter().filter(|s| s.gap < layer * 0.25).map(|s| s.area).sum::<f64>().max(0.0),
@@ -228,6 +325,7 @@ fn analyse(a: &str, b: &str, ma: &sculta_core::PolyMesh, mb: &sculta_core::PolyM
         suggest_shift_mm: None,
         edge_samples: 0,
         open_edge_samples: 0,
+        unwalked_samples: 0,
         sealed: false,
         max_path_to_exit_mm: None,
         far_area_mm2: None,
@@ -267,11 +365,15 @@ fn analyse(a: &str, b: &str, ma: &sculta_core::PolyMesh, mb: &sculta_core::PolyM
     };
     let probe_stride = samples.len().div_ceil(EDGE_PROBES).max(1);
     let mut open_pts: Vec<Vec3> = Vec::new();
+    let mut walks = 0usize;
     for s in samples.iter().step_by(probe_stride) {
         for t in tangents(s.normal) {
             for sign in [1.0, -1.0] {
                 let (mut pos, mut dir) = (bva.closest_point(s.mid).map_or(s.mid, |c| c.point), t * sign);
-                for _ in 0..MAX_WALK {
+                walks += 1;
+                let mut ended = false;
+                let start = pos;
+                for step in 0..MAX_WALK {
                     match in_film(pos + dir * h) {
                         Some((onto, n)) => {
                             // Keep walking along the surface: drop the part of the heading that points off it.
@@ -280,6 +382,11 @@ fn analyse(a: &str, b: &str, ma: &sculta_core::PolyMesh, mb: &sculta_core::PolyM
                                 dir = flat.normalized();
                             }
                             pos = onto;
+                            // Round to where it began: a closed film (a ball in its socket) has no edge to find in this direction.
+                            if step > 8 && (pos - start).len() < 1.5 * h {
+                                ended = true;
+                                break;
+                            }
                         }
                         None => {
                             // Left the film: `pos` is the rim and `dir` the way out.
@@ -295,14 +402,21 @@ fn analyse(a: &str, b: &str, ma: &sculta_core::PolyMesh, mb: &sculta_core::PolyM
                                 p.open_edge_samples += 1;
                                 open_pts.push(pos);
                             }
+                            ended = true;
                             break;
                         }
                     }
                 }
+                if !ended {
+                    p.unwalked_samples += 1;
+                }
             }
         }
     }
-    p.sealed = p.open_edge_samples == 0;
+    // No opening found: sealed when the walks that ended (at an edge that is blocked, or round a closed film) are nearly all of them; when most
+    // ran out of steps, the film is too big to know.
+    let mostly_walked = p.unwalked_samples * 10 <= walks;
+    p.sealed = p.open_edge_samples == 0 && mostly_walked;
     if p.sealed {
         p.suggest_drain = drain_site(a, b, &samples, &bva, &bvb);
     } else {
@@ -323,7 +437,7 @@ fn analyse(a: &str, b: &str, ma: &sculta_core::PolyMesh, mb: &sculta_core::PolyM
             p.far_area_mm2 = Some(far);
         }
     }
-    p.ok = !p.sealed && p.far_area_mm2.is_none_or(|f| f <= 0.0) && p.worst_shortfall_mm <= 0.0;
+    p.ok = !p.sealed && (p.open_edge_samples > 0 || mostly_walked) && p.far_area_mm2.is_none_or(|f| f <= 0.0) && p.worst_shortfall_mm <= 0.0;
     p
 }
 
@@ -335,9 +449,9 @@ fn in_box(b: &sculta_core::math::Aabb, p: Vec3) -> bool {
 const MIN_GEL_FRACTION: f64 = 0.25;
 
 /// The gel between `ma` and `mb` as closed solids: the part of `a`'s surface that faces `b` within `reach`, thickened toward `b`
-/// by one layer (less where the gap is smaller, so it never reaches `b`). Each vertex is moved along the line to the nearest point
+/// by one layer (less where the gap is smaller, so it never goes into `b`). Each vertex is moved along the line to the nearest point
 /// of `b`, the sheet is closed by a back face and walls round its edge. Returns the solid and the film triangles left out for want of room.
-fn gel_mesh(ma: &PolyMesh, bvb: &TriBvh, layer: f64, reach: f64) -> (PolyMesh, usize) {
+fn gel_mesh(sa: &Surf, bvb: &TriBvh, layer: f64, reach: f64) -> (PolyMesh, usize) {
     let mut zone = bvb.root_aabb();
     zone.min += Vec3::splat(-reach);
     zone.max += Vec3::splat(reach);
@@ -345,7 +459,7 @@ fn gel_mesh(ma: &PolyMesh, bvb: &TriBvh, layer: f64, reach: f64) -> (PolyMesh, u
     let mut info: HashMap<usize, Option<(f64, Vec3)>> = HashMap::new();
     let mut vertex = |vi: usize| -> Option<(f64, Vec3)> {
         *info.entry(vi).or_insert_with(|| {
-            let v = ma.verts[vi];
+            let v = sa.verts[vi];
             if !in_box(&zone, v) {
                 return None;
             }
@@ -359,16 +473,16 @@ fn gel_mesh(ma: &PolyMesh, bvb: &TriBvh, layer: f64, reach: f64) -> (PolyMesh, u
     };
     let mut kept: Vec<[usize; 3]> = Vec::new();
     let mut skipped = 0usize;
-    for fi in 0..ma.faces.len() {
-        for tri in ma.triangulate_face(fi) {
+    {
+        for tri in sa.tris.iter().copied() {
             let [a, b, c] = tri;
-            if ![a, b, c].iter().any(|&i| in_box(&zone, ma.verts[i])) {
+            if ![a, b, c].iter().any(|&i| in_box(&zone, sa.verts[i])) {
                 continue;
             }
             let (ia, ib, ic) = (vertex(a), vertex(b), vertex(c));
             match (ia, ib, ic) {
                 (Some((_, da)), Some((_, db)), Some((_, dc))) => {
-                    let n = (ma.verts[b] - ma.verts[a]).cross(ma.verts[c] - ma.verts[a]);
+                    let n = (sa.verts[b] - sa.verts[a]).cross(sa.verts[c] - sa.verts[a]);
                     // Only the side of `a` that faces `b`.
                     if n.dot(da + db + dc) > 0.0 {
                         kept.push(tri);
@@ -441,8 +555,8 @@ fn gel_mesh(ma: &PolyMesh, bvb: &TriBvh, layer: f64, reach: f64) -> (PolyMesh, u
     let mut id_of = |g: &mut PolyMesh, vi: usize| -> (usize, usize) {
         *ids.entry(vi).or_insert_with(|| {
             let (t, d) = info.get(&vi).copied().flatten().unwrap_or((0.0, Vec3::ZERO));
-            let top = g.add_vert(ma.verts[vi]);
-            (top, g.add_vert(ma.verts[vi] + d * t))
+            let top = g.add_vert(sa.verts[vi]);
+            (top, g.add_vert(sa.verts[vi] + d * t))
         })
     };
     let mut edge_use: BTreeMap<(usize, usize), usize> = BTreeMap::new();
@@ -508,10 +622,10 @@ impl crate::LoadedInput {
         let tags = crate::harness::manifest_tags(spec.manifest.as_deref())?;
         let known = |n: &str| names.iter().any(|x| x == n);
         let mut pairs: Vec<(String, String)> = Vec::new();
+        // A pair keeps the order it was given in (a joint's parent first, its child second); a repeat in either order is the same pair.
         let mut add = |a: &str, b: &str| {
-            let key = if a <= b { (a.to_string(), b.to_string()) } else { (b.to_string(), a.to_string()) };
-            if a != b && !pairs.contains(&key) {
-                pairs.push(key);
+            if a != b && !pairs.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a)) {
+                pairs.push((a.to_string(), b.to_string()));
             }
         };
         if let Some(t) = &spec.joints {
@@ -565,7 +679,12 @@ impl crate::LoadedInput {
             let pair = analyse(a, b, &ma, &mb, layer, spec);
             if want_gel && pair.film_area_mm2 > 0.0 {
                 let reach = if spec.reach_mm > 0.0 { spec.reach_mm.max(layer) } else { 2.0 * layer };
-                let (gel, skipped) = gel_mesh(&ma, &TriBvh::build(&mb), layer, reach);
+                let bvb = TriBvh::build(&mb);
+                let mut zone = bvb.root_aabb();
+                zone.min += Vec3::splat(-reach);
+                zone.max += Vec3::splat(reach);
+                let surf = refine_for(&ma, &zone, reach, if spec.max_samples == 0 { 20_000 } else { spec.max_samples });
+                let (gel, skipped) = gel_mesh(&surf, &bvb, layer, reach);
                 if !gel.faces.is_empty() {
                     gels.push((out.len(), gel, skipped));
                 }
@@ -588,6 +707,9 @@ impl crate::LoadedInput {
             if p.worst_shortfall_mm > 0.0 {
                 warnings.push(format!("'{}' / '{}': the parts are {:.3} mm from a full {} mm layer{}", p.a, p.b, p.worst_shortfall_mm, p.layer_mm, p.suggest_shift_mm.map_or(String::new(), |s| format!(" (move '{}' by [{:.3}, {:.3}, {:.3}] mm)", p.b, s[0], s[1], s[2]))));
             }
+            if p.open_edge_samples == 0 && !p.sealed && p.unwalked_samples > 0 {
+                warnings.push(format!("'{}' / '{}': the film is too big to walk to its edge, so whether the gel can be lost is not known", p.a, p.b));
+            }
             if p.far_area_mm2.is_some_and(|f| f > 0.0) {
                 warnings.push(format!("'{}' / '{}': {:.0} mm^2 of the film is farther than {} mm from an opening", p.a, p.b, p.far_area_mm2.unwrap_or(0.0), spec.max_drain_mm));
             }
@@ -609,19 +731,29 @@ impl ReleaseOutput {
     /// under `dir`, fills in each pair's `gel_part`, and returns the file names.
     pub fn write_into(&mut self, dir: &std::path::Path) -> Result<Vec<String>, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create '{}': {e}", dir.display()))?;
-        let mut files = Vec::new();
+        let mut files: Vec<String> = Vec::new();
         let mut all = PolyMesh::new();
+        // Two names that differ only in characters a file name cannot hold (`Rib.001`, `Rib_001`) must not overwrite each other.
+        let unique = |taken: &[String], stem: &str| -> String {
+            let mut n = 1;
+            let mut name = format!("{stem}.stl");
+            while taken.contains(&name) {
+                n += 1;
+                name = format!("{stem}_{n}.stl");
+            }
+            name
+        };
         for (pi, gel, skipped) in &self.gels {
             let pair = &mut self.report.pairs[*pi];
             let inv = sculta_core::invariants::MeshInvariants::compute(gel);
-            let file = format!("gel_{}__{}.stl", file_safe(&pair.a), file_safe(&pair.b));
+            let file = unique(&files, &format!("gel_{}__{}", file_safe(&pair.a), file_safe(&pair.b)));
             std::fs::write(dir.join(&file), sculta_core::export::write_stl_binary_bytes(gel)?).map_err(|e| format!("cannot write '{file}': {e}"))?;
             pair.gel_part = Some(GelPart { file: file.clone(), faces: gel.faces.len(), pieces: inv.components, watertight: inv.watertight, volume_mm3: inv.signed_volume.abs(), skipped_triangles: *skipped });
             all.append_mesh(gel);
             files.push(file);
         }
         for (name, mesh) in &self.spaced {
-            let file = format!("{}_spaced.stl", file_safe(name));
+            let file = unique(&files, &format!("{}_spaced", file_safe(name)));
             std::fs::write(dir.join(&file), sculta_core::export::write_stl_binary_bytes(mesh)?).map_err(|e| format!("cannot write '{file}': {e}"))?;
             files.push(file);
         }

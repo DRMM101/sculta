@@ -542,6 +542,9 @@ impl Scene {
         for p in &chosen {
             self.part_tags.insert(p.name.clone(), p.tags.clone());
             if p.file.is_empty() {
+                if path_or_key.to_ascii_lowercase().ends_with(".glb") {
+                    return Err(format!("manifest '{path_or_key}' is a .glb: it carries tags only, so load its parts with load_scene and give it as the spec's manifest"));
+                }
                 return Err(format!("manifest '{path_or_key}': part '{}' has no file", p.name));
             }
         }

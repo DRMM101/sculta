@@ -10,6 +10,9 @@ use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Largest manifest (or `.glb` JSON chunk) that is read, bytes.
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+
 /// The manifest format version this build reads and writes.
 pub const MANIFEST_VERSION: u32 = 1;
 
@@ -71,7 +74,11 @@ impl SceneManifest {
             }
             off = end;
         }
-        let root: serde_json::Value = serde_json::from_slice(json.ok_or("manifest: GLB has no JSON chunk")?).map_err(|e| format!("manifest: {e}"))?;
+        Self::from_gltf_json(json.ok_or("manifest: GLB has no JSON chunk")?)
+    }
+
+    fn from_gltf_json(json: &[u8]) -> Result<Self, String> {
+        let root: serde_json::Value = serde_json::from_slice(json).map_err(|e| format!("manifest: {e}"))?;
         let mut parts: Vec<ManifestPart> = Vec::new();
         for n in root["nodes"].as_array().into_iter().flatten().filter(|n| n.get("mesh").is_some()) {
             let Some(name) = n["name"].as_str().filter(|s| !s.is_empty()) else { continue };
@@ -92,11 +99,30 @@ impl SceneManifest {
 
     /// Reads and checks a manifest file; a `.glb` gives the tags it carries (see [`from_glb`](Self::from_glb)).
     pub fn read_file(path: &std::path::Path) -> Result<Self, String> {
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb")) {
-            let bytes = std::fs::read(path).map_err(|e| format!("manifest '{}': {e}", path.display()))?;
-            return Self::from_glb(&bytes);
+        use std::io::Read;
+        let bad = |e: &dyn std::fmt::Display| format!("manifest '{}': {e}", path.display());
+        let file = std::fs::File::open(path).map_err(|e| bad(&e))?;
+        if !file.metadata().map_err(|e| bad(&e))?.is_file() {
+            return Err(bad(&"not a regular file"));
         }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("manifest '{}': {e}", path.display()))?;
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb")) {
+            // Only the JSON chunk (the first one) is read, not the geometry after it.
+            let mut head = [0u8; 20];
+            (&file).read_exact(&mut head).map_err(|e| bad(&e))?;
+            let len = u32::from_le_bytes([head[12], head[13], head[14], head[15]]) as u64;
+            if head[0..4] != *b"glTF" || head[16..20] != *b"JSON" || len > MAX_MANIFEST_BYTES {
+                return Err(bad(&"not a GLB with a JSON chunk first, or its JSON is too large"));
+            }
+            let mut json = Vec::new();
+            (&file).take(len).read_to_end(&mut json).map_err(|e| bad(&e))?;
+            return Self::from_gltf_json(&json);
+        }
+        // Capped: a path like /dev/zero must not be read to the end.
+        let mut text = String::new();
+        (&file).take(MAX_MANIFEST_BYTES + 1).read_to_string(&mut text).map_err(|e| bad(&e))?;
+        if text.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(bad(&"is too large"));
+        }
         Self::from_json(&text)
     }
 

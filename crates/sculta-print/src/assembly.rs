@@ -141,7 +141,7 @@ pub struct AssemblyStep {
     /// The bonded body this part belongs to (its members are consecutive steps).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    /// How far, mm along `move_in`, the part starts from its final place: far enough to be clear of the whole assembly's box.
+    /// How far, mm along `move_in`, the part starts from its final place: far enough that its box is entirely behind the whole assembly's box (so it starts clear of every other part).
     pub travel_mm: f64,
     /// Where the part starts, relative to its final place, world mm: minus the whole path in (`move_in` * `travel_mm`, then any `then` leg). Give a part this offset at the first frame and none at the last to animate it going in.
     pub start_offset_mm: [f64; 3],
@@ -578,7 +578,7 @@ impl crate::LoadedInput {
             let members: Vec<usize> = crate::harness::expand_selectors(list, &names, &tags, "assembly bonded")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect();
             for &m in &members {
                 if let Some(other) = body_of[m] {
-                    return Err(format!("assembly: part '{}' is in two bonded bodies ('{bname}' and another, #{other})", names[m]));
+                    return Err(format!("assembly: part '{}' is in two bonded bodies ('{bname}' and '{}')", names[m], body_names.get(other).map_or("another", String::as_str)));
                 }
                 body_of[m] = Some(bodies_members.len());
             }
@@ -770,7 +770,7 @@ impl crate::LoadedInput {
                     };
                     (0..scans[pi].len()).find(|&di| free_at(di)).map(|di| (pi, all_dirs[pi][di], di))
                 })
-                .min_by(|a, b| not_partner(a.0).cmp(&not_partner(b.0)).then(layer[b.0].cmp(&layer[a.0])).then(depth[b.0].cmp(&depth[a.0])).then(a.2.cmp(&b.2)).then(names[a.0].cmp(&names[b.0])))
+                .min_by(|a, b| not_partner(a.0).cmp(&not_partner(b.0)).then(if layer[a.0] > 0 && layer[b.0] > 0 { layer[b.0].cmp(&layer[a.0]) } else { std::cmp::Ordering::Equal }).then(depth[b.0].cmp(&depth[a.0])).then(a.2.cmp(&b.2)).then(names[a.0].cmp(&names[b.0])))
                 .map(|(pi, d, _)| (pi, d));
             match pick {
                 Some((pi, d)) => {
@@ -806,7 +806,12 @@ impl crate::LoadedInput {
                 None => break,
             }
         }
-        let scene_far: Vec<Vec3> = bodies.iter().flat_map(|b| box_corners(b.bb)).collect();
+        let mut scene_box = Aabb::empty();
+        for b in &bodies {
+            scene_box.include(b.bb.min);
+            scene_box.include(b.bb.max);
+        }
+        let scene_corners = box_corners(scene_box);
         let order: Vec<AssemblyStep> = removed
             .iter()
             .rev()
@@ -819,13 +824,13 @@ impl crate::LoadedInput {
                     AssemblyLeg { move_in: [s.x, s.y, s.z], direction: dir_label(s), distance_mm: len }
                 });
                 // Distance along `m` to leave the whole assembly's box behind: the box's far side minus the part's near side.
-                let far = scene_far.iter().map(|c| c.dot(m)).fold(f64::NEG_INFINITY, f64::max);
-                let near = box_corners(bodies[*pi].bb).iter().map(|c| c.dot(m)).fold(f64::INFINITY, f64::min);
-                let travel = (far - near).max(0.0);
-                let mut start = m * (-travel);
-                if let Some((d1, len)) = leg {
-                    start += *d1 * *len;
-                }
+                // The part starts on the far side of the assembly from where it goes in: back along `m` until its box is entirely behind the
+                // scene's box (the part's highest point along `m` below the scene's lowest), after the seating leg of a two-leg path is undone.
+                let lead = leg.map_or(Vec3::ZERO, |(d1, len)| d1 * len);
+                let low = scene_corners.iter().map(|c| c.dot(m)).fold(f64::INFINITY, f64::min);
+                let high = box_corners(bodies[*pi].bb).iter().map(|c| (*c + lead).dot(m)).fold(f64::NEG_INFINITY, f64::max);
+                let travel = (high - low).max(0.0);
+                let start = m * (-travel) + lead;
                 let body = body_of[*pi].map(|b| body_names.get(b).cloned().unwrap_or_default());
                 AssemblyStep { step: k + 1, part: names[*pi].clone(), move_in: [m.x, m.y, m.z], direction: dir_label(m), then, members: None, body, travel_mm: travel, start_offset_mm: [start.x, start.y, start.z] }
             })
@@ -973,6 +978,16 @@ impl crate::LoadedInput {
         let (rigid_names, soft_names) = (resolve(&spec.rigid_parts, "assembly rigid_parts")?, resolve(&spec.soft_parts, "assembly soft_parts")?);
         let layer_names: Vec<Vec<String>> = spec.layers.iter().map(|l| resolve(l, "assembly layers")).collect::<Result<_, _>>()?;
         let only = |list: &[String], inside: &BTreeSet<&str>| -> Vec<String> { list.iter().filter(|n| inside.contains(n.as_str())).cloned().collect() };
+        let mut warnings = Vec::new();
+        for (bname, members) in &bonded_names {
+            let owners: BTreeSet<Option<&str>> = members.iter().map(|m| owner.get(m.as_str()).copied()).collect();
+            if members.len() > 1 && owners.len() > 1 {
+                warnings.push(format!("bonded body '{bname}' has parts in different groups (or loose): it is ignored; put its parts in one group"));
+            }
+        }
+        if !spec.layers.is_empty() {
+            warnings.push("layers order the parts inside each group and the loose parts; a group as a whole has no layer".to_string());
+        }
         let mesh_of = |n: &str| self.pick_part(Some(n));
         let sub_spec = |inside: &BTreeSet<&str>| AssemblySpec {
             directions: spec.directions.clone(),
@@ -985,7 +1000,8 @@ impl crate::LoadedInput {
             min_step_mm: spec.min_step_mm,
             overlap_ok: spec.overlap_ok,
             joint_release: spec.joint_release,
-            soft_parts: only(&soft_names, inside),
+            // A group with no rigid part has only soft ones: they still anchor to each other as they would in the whole scene.
+            soft_parts: if !rigid_names.is_empty() && only(&rigid_names, inside).is_empty() { inside.iter().map(|n| n.to_string()).collect() } else { only(&soft_names, inside) },
             rigid_parts: only(&rigid_names, inside),
             // Articulating pairs are pairs of rigid parts: a sub-assembly with none has no pairs to find.
             articulate_mm: if only(&rigid_names, inside).is_empty() { 0.0 } else { spec.articulate_mm },
@@ -996,7 +1012,6 @@ impl crate::LoadedInput {
             manifest: spec.manifest.clone(),
             threads: spec.threads,
         };
-        let mut warnings = Vec::new();
         if spec.joints.is_some() {
             warnings.push("the joint tree is not used to order a grouped plan".to_string());
         }

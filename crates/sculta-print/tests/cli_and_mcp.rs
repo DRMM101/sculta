@@ -2853,6 +2853,118 @@ fn test_release_layer_finds_the_film_the_shortfall_and_whether_the_gel_can_get_o
 }
 
 #[test]
+fn test_qa_regressions_for_release_start_offsets_layers_groups_and_manifest_roots() {
+    let dir = TempDirGuard::new("qa_regress");
+    std::fs::create_dir_all(&dir.path).unwrap();
+    let scene = |name: &str, body: &str| {
+        let f = dir.join(name);
+        std::fs::write(&f, body).unwrap();
+        f.to_str().unwrap().to_string()
+    };
+    let spec = dir.join("spec.json");
+    let cli = |cmd: &str, input: &str, body: &str, extra: &[&str]| -> (std::process::Output, Value) {
+        std::fs::write(&spec, body).unwrap();
+        let mut args = vec![cmd, input, "--spec", spec.to_str().unwrap(), "--unit", "mm"];
+        args.extend_from_slice(extra);
+        let r = run_cli(&args, None);
+        let v = serde_json::from_slice(&r.stdout).unwrap_or(Value::Null);
+        (r, v)
+    };
+    let pair = r#"{"pairs":[["a","b"]],"removal":"flush"}"#;
+
+    // The film is found whichever of the two parts is the big one (a big face has one centroid, far from a block touching its corner).
+    let plate_first = scene("p1.sculta", "a = box(100, 100, 10, at=(0, 0, 0))\nb = box(10, 10, 10, at=(45, 45, 10))");
+    let plate_second = scene("p2.sculta", "b = box(100, 100, 10, at=(0, 0, 0))\na = box(10, 10, 10, at=(45, 45, 10))");
+    for f in [&plate_first, &plate_second] {
+        let (_, v) = cli("release", f, pair, &[]);
+        let p = &v["pairs"][0];
+        assert!(p["film_area_mm2"].as_f64().unwrap() >= 99.0 && p["worst_shortfall_mm"].as_f64().unwrap() > 0.19, "{v}");
+    }
+    // An overlap is reported with its depth, and the suggested shift clears it and leaves a layer.
+    let over = scene("over.sculta", "a = box(10, 10, 10, at=(0, 0, 0))\nb = box(10, 10, 10, at=(8, 0, 0))");
+    let (_, v) = cli("release", &over, pair, &[]);
+    assert!((v["pairs"][0]["min_gap_mm"].as_f64().unwrap() + 2.0).abs() < 1e-6, "{v}");
+    assert!((v["pairs"][0]["suggest_shift_mm"][0].as_f64().unwrap() - 2.2).abs() < 1e-6, "{v}");
+
+    // A joint pair keeps its order: the child is the part that moves, whatever the names sort to.
+    let jt = scene("jt.sculta", "zbase = box(10, 10, 10, at=(0, 0, 0))\nachild = box(10, 10, 10, at=(10, 0, 0))");
+    let joints = r#"{"joints":{"joints":[{"name":"j","type":"revolute","parent":"zbase","child":"achild","origin":[5,0,0],"axis":[0,0,1],"lower":-10,"upper":10}]},"space_child":true,"removal":"flush"}"#;
+    let out = dir.join("jt_out");
+    let (_, v) = cli("release", &jt, joints, &["--out-dir", out.to_str().unwrap()]);
+    assert_eq!(v["pairs"][0]["b"], "achild", "{v}");
+    assert!(out.join("achild_spaced.stl").is_file() && !out.join("zbase_spaced.stl").exists());
+
+    // Names that differ only in characters a file name cannot hold do not overwrite each other's gel.
+    let twins = scene("twins.sculta", "c = box(10, 10, 10, at=(0, 0, 0))\nRib_001 = box(10, 10, 10, at=(10.3, 0, 0))\nRib_001_x = box(10, 10, 10, at=(-10.3, 0, 0))");
+    let out = dir.join("twins_out");
+    let (_, v) = cli("release", &twins, r#"{"pairs":[["Rib_001","c"],["Rib_001","c"]],"removal":"flush"}"#, &["--out-dir", out.to_str().unwrap()]);
+    assert_eq!(v["pairs"].as_array().unwrap().len(), 1, "a repeated pair is one pair: {v}");
+    let names = std::fs::read_dir(&out).unwrap().count();
+    assert_eq!(names, 2, "one gel file and the combined one");
+
+    // The same with names a script cannot hold: `Rib.001` and `Rib_001` give the same safe file name, so the second is numbered.
+    for (f, x) in [("c.stl", 0.0), ("r1.stl", 10.3), ("r2.stl", -10.3)] {
+        let mut m = make_box(10.0, 10.0, 10.0, 1);
+        m.translate(Vec3::new(x, 0.0, 0.0));
+        std::fs::write(dir.join(f), export_mesh_bytes(&m, "stl").unwrap()).unwrap();
+    }
+    let mf = scene("dots.json", r#"{"parts":[{"name":"c","file":"c.stl"},{"name":"Rib.001","file":"r1.stl"},{"name":"Rib_001","file":"r2.stl"}]}"#);
+    let dots = scene("dots.sculta", &format!("load_manifest(\"{mf}\")"));
+    let out = dir.join("dots_out");
+    let (_, v) = cli("release", &dots, r#"{"pairs":[["Rib.001","c"],["Rib_001","c"]],"removal":"flush"}"#, &["--out-dir", out.to_str().unwrap()]);
+    let files: Vec<String> = v["pairs"].as_array().unwrap().iter().map(|p| p["gel_part"]["file"].as_str().unwrap().to_string()).collect();
+    assert_ne!(files[0], files[1], "{v}");
+    assert!(out.join(&files[0]).is_file() && out.join(&files[1]).is_file());
+
+    // A plan's start offsets clear the whole scene's box, not just the part's own height.
+    let tall = scene("tall.sculta", "tall = box(10, 10, 10, at=(5, 5, 5))\nplate = box(10, 10, 2, at=(30, 5, 1))");
+    let (_, v) = cli("assembly", &tall, "{}", &[]);
+    for st in v["order"].as_array().unwrap() {
+        let m = &st["move_in"];
+        let z = if m[2].as_f64().unwrap() < -0.5 { st["start_offset_mm"][2].as_f64().unwrap() } else { 0.0 };
+        if z != 0.0 {
+            assert!(z >= 10.0 - 1e-9, "a part going in along -z starts above the scene's top (z=10): {st}");
+        }
+    }
+
+    // Parts not listed in `layers` carry no preference: they do not jump ahead of a listed layer.
+    let three = scene("three.sculta", "aa = box(10, 10, 10, at=(0, 0, 0))\nbb = box(10, 10, 10, at=(40, 0, 0))\ncc = box(10, 10, 10, at=(80, 0, 0))");
+    let order = |body: &str| -> Vec<String> {
+        let (_, v) = cli("assembly", &three, body, &[]);
+        v["order"].as_array().unwrap().iter().map(|s| s["part"].as_str().unwrap().to_string()).collect()
+    };
+    let (listed, unlisted_first) = (order(r#"{"layers":[["aa"],["bb"]]}"#), order("{}"));
+    let (ia, ib) = (listed.iter().position(|n| n == "aa").unwrap(), listed.iter().position(|n| n == "bb").unwrap());
+    assert!(ia < ib, "the inner layer goes in first: {listed:?}");
+    assert_eq!(unlisted_first.len(), 3);
+
+    // Soft parts that touch still anchor to each other inside a group, as they do in the whole scene.
+    let soft = scene("soft.sculta", "s1 = box(10, 10, 10, at=(5, 5, 5))\ns2 = box(10, 10, 10, at=(15.5, 5, 5))\nr = box(10, 10, 10, at=(60, 5, 5))");
+    let anchored = |body: &str| -> bool {
+        let (_, v) = cli("assembly", &soft, body, &[]);
+        v["warnings"].to_string().contains("anchored pair")
+    };
+    assert!(anchored(r#"{"rigid_parts":["r"],"auto_fuse_mm":1}"#));
+    assert!(anchored(r#"{"rigid_parts":["r"],"auto_fuse_mm":1,"groups":{"G":["s1","s2"]}}"#), "groups keep the anchoring");
+
+    // Manifests are read only from inside the server's roots, and in the same way the other paths are.
+    let root = dir.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let outside = scene("outside_manifest.json", r#"{"parts":[{"name":"a","tags":["t"]}]}"#);
+    std::fs::write(root.join("in.sculta"), "a = box(10, 10, 10, at=(0, 0, 0))").unwrap();
+    let inside_manifest = root.join("m.json");
+    std::fs::write(&inside_manifest, r#"{"parts":[{"name":"a","tags":["t"]}]}"#).unwrap();
+    let input = root.join("in.sculta").to_str().unwrap().to_string();
+    let calls = [
+        ("print_scene", json!({"input": input, "unit": "mm", "manifest": outside})),
+        ("print_scene", json!({"input": input, "unit": "mm", "manifest": inside_manifest.to_str().unwrap()})),
+    ];
+    let res = run_mcp_calls(&["--root", root.to_str().unwrap()], &calls);
+    assert!(res[0].0 && res[0].1.contains("manifest path"), "{}", res[0].1);
+    assert!(!res[1].0, "{}", res[1].1);
+}
+
+#[test]
 fn test_skin_stretch_grows_with_the_bend_and_a_clear_skin_passes() {
     let dir = TempDirGuard::new("skin");
     let spec = dir.join("spec.json");
