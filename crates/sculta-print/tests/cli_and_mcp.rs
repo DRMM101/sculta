@@ -2702,7 +2702,7 @@ fn test_scene_manifest_loads_parts_in_world_space_and_specs_select_by_tag() {
 
     // Parts all lying with a corner at the origin look like print-layout positions, and two the same size look like one part loaded twice.
     let layout = dir.join("layout.sculta");
-    std::fs::write(&layout, "a = box(10, 10, 10, at=(5, 5, 5))\nb = box(12, 12, 12, at=(6, 6, 6))\nc = box(14, 14, 14, at=(7, 7, 7))\nd = box(16, 16, 16, at=(8, 8, 8))\ne = box(16, 16, 16, at=(60, 8, 8))").unwrap();
+    std::fs::write(&layout, "a = box(10, 10, 10, at=(5, 5, 5))\nb = box(12, 12, 12, at=(6, 6, 6))\nc = box(14, 14, 14, at=(7, 7, 7))\nd = box(16, 16, 16, at=(8, 8, 8))\ne = box(16, 16, 16, at=(8, 8, 8))").unwrap();
     let w = json_of(&run_cli(&["scene", layout.to_str().unwrap(), "--unit", "mm", "--names-only"], None))["warnings"].to_string();
     assert!(w.contains("print-layout") && w.contains("loaded twice") && w.contains("d = e"), "{w}");
     assert!(json_of(&run_cli(&["scene", sc, "--unit", "mm", "--names-only"], None)).get("warnings").is_none());
@@ -2718,6 +2718,33 @@ fn test_scene_manifest_loads_parts_in_world_space_and_specs_select_by_tag() {
     assert_eq!(v["ok"], true, "{v}");
     let order: Vec<&str> = v["order"].as_array().unwrap().iter().map(|s| s["part"].as_str().unwrap()).collect();
     assert_eq!(order.last(), Some(&"m"), "the soft part goes in after both bones: {v}");
+    // Each step also says where the part starts: minus its path in, clear of the whole scene's box.
+    for step in v["order"].as_array().unwrap() {
+        let (d, t, o) = (&step["move_in"], step["travel_mm"].as_f64().unwrap(), &step["start_offset_mm"]);
+        assert!(t > 0.0, "{step}");
+        for k in 0..3 {
+            assert!((o[k].as_f64().unwrap() + d[k].as_f64().unwrap() * t).abs() < 1e-6, "{step}");
+        }
+    }
+    // The tags can ride in a .glb instead of a sidecar file: node extras, written from the scene and read back.
+    let mut sc3 = sculta_core::Scene::new();
+    for (n, x, tag) in [("a", 0.0, "bone"), ("m", 30.0, "soft")] {
+        let mut m = make_box(10.0, 10.0, 10.0, 1);
+        m.translate(Vec3::new(x, 0.0, 0.0));
+        sc3.set_part(n, m).unwrap();
+        sc3.part_tags.insert(n.into(), vec![tag.into()]);
+    }
+    let glb = dir.join("tagged.glb");
+    std::fs::write(&glb, sc3.export_scene_glb_bytes(true).unwrap()).unwrap();
+    let r = plan(&format!(r##"{{"manifest":"{}","layers":[["#bone"],["#soft"]]}}"##, glb.to_str().unwrap()));
+    assert!(r.status.success() || json_of(&r)["ok"] == true, "{}", String::from_utf8_lossy(&r.stderr));
+    // A bonded body has one layer rank (its innermost member's), so a bone bonded to its soft part is not a layer inversion.
+    let bonded_layers = dir.join("bl.sculta");
+    std::fs::write(&bonded_layers, "a = box(10, 10, 10, at=(0, 0, 0))\nb = box(10, 10, 10, at=(6, 0, 0))\nc = box(10, 10, 10, at=(60, 0, 0))").unwrap();
+    std::fs::write(&spec, r#"{"bonded":{"u":["a","b"]},"layers":[["a","c"],["b"]]}"#).unwrap();
+    let v = json_of(&run_cli(&["assembly", bonded_layers.to_str().unwrap(), "--spec", spec.to_str().unwrap(), "--unit", "mm"], None));
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(!v["warnings"].to_string().contains("layers below"), "{v}");
     let r = plan(&format!(r##"{{"manifest":"{mp}","rigid_parts":["#bonee"]}}"##));
     let e = String::from_utf8_lossy(&r.stderr).to_string();
     assert!(!r.status.success() && e.contains("no part has the tag 'bonee'") && e.contains("spine"), "{e}");

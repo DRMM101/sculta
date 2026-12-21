@@ -138,6 +138,13 @@ pub struct AssemblyStep {
     /// For a group of parts fitted as one unit: how many parts it has (its own order is under `groups`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub members: Option<usize>,
+    /// The bonded body this part belongs to (its members are consecutive steps).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// How far, mm along `move_in`, the part starts from its final place: far enough to be clear of the whole assembly's box.
+    pub travel_mm: f64,
+    /// Where the part starts, relative to its final place, world mm: minus the whole path in (`move_in` * `travel_mm`, then any `then` leg). Give a part this offset at the first frame and none at the last to animate it going in.
+    pub start_offset_mm: [f64; 3],
 }
 
 /// The plan for one sub-assembly: built on its own before it goes in as a unit.
@@ -429,6 +436,11 @@ fn anchored_pairs(meshes: &[std::borrow::Cow<'_, PolyMesh>], preps: &[PreparedMe
     out
 }
 
+/// The eight corners of a box.
+fn box_corners(b: Aabb) -> [Vec3; 8] {
+    [0, 1, 2, 3, 4, 5, 6, 7].map(|i| Vec3::new(if i & 1 == 0 { b.min.x } else { b.max.x }, if i & 2 == 0 { b.min.y } else { b.max.y }, if i & 4 == 0 { b.min.z } else { b.max.z }))
+}
+
 /// A part taken out: its index, the direction it finally leaves in, and for a two-leg path the first leg and how far.
 type Removal = (usize, Vec3, Option<(Vec3, f64)>);
 
@@ -496,10 +508,7 @@ fn dogleg_path(p: Body, others: &[Body], dirs: &[Vec3], reach: f64, min_step: f6
 
 /// The part tags of the spec's manifest (none when it has no manifest).
 fn spec_tags(spec: &AssemblySpec) -> Result<crate::harness::TagMap, String> {
-    match &spec.manifest {
-        Some(path) => Ok(sculta_core::manifest::SceneManifest::read_file(std::path::Path::new(path))?.tag_map()),
-        None => Ok(crate::harness::TagMap::new()),
-    }
+    crate::harness::manifest_tags(spec.manifest.as_deref())
 }
 
 impl crate::LoadedInput {
@@ -564,6 +573,7 @@ impl crate::LoadedInput {
         // Bonded bodies: explicit groups of parts that move as one rigid body.
         let mut body_of: Vec<Option<usize>> = vec![None; names.len()];
         let mut bodies_members: Vec<Vec<usize>> = Vec::new();
+        let mut body_names: Vec<String> = Vec::new();
         for (bname, list) in &spec.bonded {
             let members: Vec<usize> = crate::harness::expand_selectors(list, &names, &tags, "assembly bonded")?.iter().filter_map(|n| idx.get(n.as_str()).copied()).collect();
             for &m in &members {
@@ -573,6 +583,7 @@ impl crate::LoadedInput {
                 body_of[m] = Some(bodies_members.len());
             }
             if members.len() > 1 {
+                body_names.push(bname.clone());
                 bodies_members.push(members);
             } else {
                 for &m in &members {
@@ -695,6 +706,14 @@ impl crate::LoadedInput {
                 }
             }
         }
+        // A bonded body moves as one, so it has one rank: its innermost listed member's (a rib with its cartilage goes in with the bone).
+        for members in &bodies_members {
+            if let Some(rank) = members.iter().map(|&m| layer[m]).filter(|&l| l > 0).min() {
+                for &m in members {
+                    layer[m] = rank;
+                }
+            }
+        }
         let mut remaining: BTreeSet<usize> = (0..names.len()).collect();
         let mut dogleg_parts: Vec<String> = Vec::new();
         let dogleg_left = std::cell::Cell::new(DOGLEG_TOTAL_BUDGET);
@@ -787,6 +806,7 @@ impl crate::LoadedInput {
                 None => break,
             }
         }
+        let scene_far: Vec<Vec3> = bodies.iter().flat_map(|b| box_corners(b.bb)).collect();
         let order: Vec<AssemblyStep> = removed
             .iter()
             .rev()
@@ -798,7 +818,16 @@ impl crate::LoadedInput {
                     let s = d1 * -1.0;
                     AssemblyLeg { move_in: [s.x, s.y, s.z], direction: dir_label(s), distance_mm: len }
                 });
-                AssemblyStep { step: k + 1, part: names[*pi].clone(), move_in: [m.x, m.y, m.z], direction: dir_label(m), then, members: None }
+                // Distance along `m` to leave the whole assembly's box behind: the box's far side minus the part's near side.
+                let far = scene_far.iter().map(|c| c.dot(m)).fold(f64::NEG_INFINITY, f64::max);
+                let near = box_corners(bodies[*pi].bb).iter().map(|c| c.dot(m)).fold(f64::INFINITY, f64::min);
+                let travel = (far - near).max(0.0);
+                let mut start = m * (-travel);
+                if let Some((d1, len)) = leg {
+                    start += *d1 * *len;
+                }
+                let body = body_of[*pi].map(|b| body_names.get(b).cloned().unwrap_or_default());
+                AssemblyStep { step: k + 1, part: names[*pi].clone(), move_in: [m.x, m.y, m.z], direction: dir_label(m), then, members: None, body, travel_mm: travel, start_offset_mm: [start.x, start.y, start.z] }
             })
             .collect();
         for pair in &spec.fused {

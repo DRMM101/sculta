@@ -71,6 +71,9 @@ fn tool_property_help(tool: &str, prop: &str) -> Option<&'static str> {
         ("print_assembly", "auto_fuse_mm") => "With soft_parts: a soft part and any part within this many mm (or overlapping) are an anchored pair and do not block each other. 0 is off.",
         ("print_scene", "manifest") => "A scene manifest file (JSON): its tags are listed per part (and counted in tag_counts), and `filter` may then select parts as `#tag`.",
         ("print_scene", "manifest_out") => "True to include the scene as a manifest in the result (every part's name and tags, no files), to save as the scene's sidecar.",
+        ("print_plan", "manifest") => "A scene manifest file (JSON): material parts and unprinted may then select parts as `#tag`.",
+        ("print_skin", "manifest") => "A scene manifest file (JSON): under may then select parts as `#tag`.",
+        ("print_harness", "manifest") => "A scene manifest file (JSON): parts may then select parts as `#tag`.",
         ("print_assembly", "manifest") => "A scene manifest file (JSON, e.g. saved from print_scene `manifest_out` or written by a scene exporter): its tags let soft_parts, rigid_parts, layers, bonded and groups select parts as `#tag` (every part carrying the tag) instead of listing names, e.g. rigid_parts [\"#bone\"]. An unknown tag is an error that lists the tags there are.",
         ("print_assembly", "bonded") => "Bonded bodies: an object of body name -> list of part names or `prefix*` (e.g. a rib and its costal cartilage). The members are one rigid body: they do not block each other and are taken out, and placed, together along one common direction. A part is in at most one body.",
         ("print_assembly", "layers") => "Tissue layers, innermost first: a list of lists of part names or `prefix*` (e.g. bone, then cartilage and ligament, then muscle). The innermost layer is placed first wherever the geometry allows; a part forced out of layer order is warned about.",
@@ -586,6 +589,7 @@ pub fn tools_list_json() -> Value {
                     "sweep_steps": { "type": "integer" },
                     "widen_for_motion": { "type": "boolean" },
                     "widen_steps": { "type": "integer" },
+                    "manifest": { "type": "string" },
                     "parts": { "type": "array", "items": { "type": "string" } },
                     "out_dir": { "type": "string", "description": "Directory to write into (must be inside the server's roots)." },
                     "unit": { "type": "string" },
@@ -626,6 +630,7 @@ pub fn tools_list_json() -> Value {
                     "purge_mm3_per_swap": { "type": "number" },
                     "swap_time_s": { "type": "number" },
                     "thickness_voxel": { "type": "number" },
+                    "manifest": { "type": "string" },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" },
                     "printer": { "type": "string" },
@@ -723,6 +728,7 @@ pub fn tools_list_json() -> Value {
                     "min_ratio": { "type": "number" },
                     "max_samples": { "type": "integer" },
                     "suggest_cell": { "type": "number" },
+                    "manifest": { "type": "string" },
                     "unit": { "type": "string" },
                     "scale": { "type": "number" }
                 },
@@ -1383,7 +1389,7 @@ fn handle_print_diff(args: &Value) -> std::result::Result<String, String> {
 fn handle_print_skin(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["skin", "joints", "under", "joint", "steps", "sample_mm", "blend_power", "blend_floor_mm", "max_stretch", "min_ratio", "max_samples", "suggest_cell"] {
+    for k in ["skin", "joints", "under", "joint", "steps", "sample_mm", "blend_power", "blend_floor_mm", "max_stretch", "min_ratio", "max_samples", "suggest_cell", "manifest"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }
@@ -1396,7 +1402,7 @@ fn handle_print_skin(args: &Value, opts: McpOptions<'_>) -> std::result::Result<
 fn handle_print_plan(args: &Value, opts: McpOptions<'_>) -> std::result::Result<String, String> {
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["materials", "layer_height", "layer_zones", "slice", "what_if_layer_heights", "walls", "infill_fraction", "speed_mm_s", "layer_overhead_s", "pauses", "unprinted", "purge_mm3_per_swap", "swap_time_s", "thickness_voxel"] {
+    for k in ["materials", "layer_height", "layer_zones", "slice", "what_if_layer_heights", "walls", "infill_fraction", "speed_mm_s", "layer_overhead_s", "pauses", "unprinted", "purge_mm3_per_swap", "swap_time_s", "thickness_voxel", "manifest"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }
@@ -1423,7 +1429,7 @@ fn handle_print_harness(args: &Value, opts: McpOptions<'_>) -> std::result::Resu
     sculta_core::fs_roots::check_inside_roots(opts.roots, out_dir, "output path")?;
     let common = resolve_common(args, opts)?;
     let mut spec = serde_json::Map::new();
-    for k in ["wires", "segments", "keep_outs", "clamps", "joints", "max_fill", "clearance", "sweep_steps", "parts", "widen_for_motion", "widen_steps"] {
+    for k in ["wires", "segments", "keep_outs", "clamps", "joints", "max_fill", "clearance", "sweep_steps", "parts", "widen_for_motion", "widen_steps", "manifest"] {
         if let Some(v) = args.get(k) {
             spec.insert(k.to_string(), v.clone());
         }

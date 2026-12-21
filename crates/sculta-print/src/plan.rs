@@ -89,6 +89,9 @@ pub struct LayerZone {
 #[serde(deny_unknown_fields)]
 pub struct PlanSpec {
     pub materials: Vec<PlanMaterial>,
+    /// A scene manifest file: material `parts` and `unprinted` may then select by `#tag`.
+    #[serde(default)]
+    pub manifest: Option<String>,
     /// Layer height, mm; the printer's default when left out.
     #[serde(default)]
     pub layer_height: Option<f64>,
@@ -393,13 +396,14 @@ impl crate::LoadedInput {
             return Err("plan: layer height must be above zero".into());
         }
         let all_parts = crate::harness::part_names(self);
-        let unprinted = crate::harness::expand_names(&spec.unprinted, &all_parts, "plan unprinted")?;
+        let tags = crate::harness::manifest_tags(spec.manifest.as_deref())?;
+        let unprinted = crate::harness::expand_selectors(&spec.unprinted, &all_parts, &tags, "plan unprinted")?;
         let scene_parts: Vec<String> = all_parts.iter().filter(|p| !unprinted.contains(p)).cloned().collect();
         if scene_parts.is_empty() {
             return Err("plan: every part is marked unprinted".into());
         }
         let mut mat_of: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-        let expanded: Vec<Vec<String>> = spec.materials.iter().map(|m| crate::harness::expand_names(&m.parts, &all_parts, &format!("plan material '{}'", m.name))).collect::<Result<_, _>>()?;
+        let expanded: Vec<Vec<String>> = spec.materials.iter().map(|m| crate::harness::expand_selectors(&m.parts, &all_parts, &tags, &format!("plan material '{}'", m.name))).collect::<Result<_, _>>()?;
         for (mi, (m, parts)) in spec.materials.iter().zip(&expanded).enumerate() {
             for p in parts {
                 if unprinted.contains(p) {

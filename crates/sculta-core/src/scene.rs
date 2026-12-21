@@ -198,6 +198,8 @@ pub struct Scene {
     /// warnings (default `true`). They cost seconds on large imported parts, so loads that never
     /// read the observation (such as the print checker's) switch them off.
     pub observe_intersection_checks: bool,
+    /// Labels per part name (from a manifest); written as `tags` in each node's glTF `extras`, so a `.glb` carries them.
+    pub part_tags: BTreeMap<String, Vec<String>>,
     /// Meshes imported ahead of the script by [`Scene::prefetch_imports`], keyed by the path as
     /// written and the `yup` override. `load(...)` takes its mesh from here when present. Shared
     /// and boxed so `Scene` stays cheap to clone and compact.
@@ -247,6 +249,7 @@ impl Scene {
             max_faces_per_part: 200_000,
             import_limits: crate::import::ImportLimits::default(),
             observe_intersection_checks: true,
+            part_tags: BTreeMap::new(),
             prefetched: None,
             max_statements: 4_096,
             assets: BTreeMap::new(),
@@ -537,6 +540,7 @@ impl Scene {
             }
         };
         for p in &chosen {
+            self.part_tags.insert(p.name.clone(), p.tags.clone());
             if p.file.is_empty() {
                 return Err(format!("manifest '{path_or_key}': part '{}' has no file", p.name));
             }
@@ -691,8 +695,8 @@ impl Scene {
 
     /// Per-node glTF `extras`: the part's validity and size (in model units) and its export pivot, so a
     /// downstream importer or QA step can trust the asset without re-checking it.
-    fn node_extras(&self, mesh: &PolyMesh, inv: &MeshInvariants) -> serde_json::Value {
-        serde_json::json!({
+    fn node_extras(&self, name: &str, mesh: &PolyMesh, inv: &MeshInvariants) -> serde_json::Value {
+        let mut extras = serde_json::json!({
             "sculta": {
                 "watertight": inv.watertight,
                 "non_manifold_edges": inv.non_manifold_edges,
@@ -701,7 +705,11 @@ impl Scene {
                 "size": inv.size,
                 "pivot": mesh.pivot.unwrap_or(self.export_settings.pivot).label(),
             }
-        })
+        });
+        if let Some(tags) = self.part_tags.get(name).filter(|t| !t.is_empty()) {
+            extras["tags"] = serde_json::json!(tags);
+        }
+        extras
     }
 
     /// glTF writer options for this scene: model unit plus the scene's export settings.
@@ -772,7 +780,7 @@ impl Scene {
         let extras: Vec<(&str, serde_json::Value)> = self
             .parts
             .iter()
-            .map(|(name, entry)| (name.as_str(), self.node_extras(&entry.mesh, &entry.inv)))
+            .map(|(name, entry)| (name.as_str(), self.node_extras(name, &entry.mesh, &entry.inv)))
             .collect();
         crate::export_opts::add_glb_provenance(&glb, self.unit, &extras).map_err(SceneError::OpFailed)
     }

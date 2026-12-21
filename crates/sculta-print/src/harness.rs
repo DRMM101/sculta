@@ -122,6 +122,9 @@ pub struct KeepOut {
 pub struct HarnessSpec {
     pub wires: Vec<WireType>,
     pub segments: Vec<Segment>,
+    /// A scene manifest file: `parts` may then select by `#tag`.
+    #[serde(default)]
+    pub manifest: Option<String>,
     #[serde(default)]
     pub keep_outs: Vec<KeepOut>,
     #[serde(default)]
@@ -330,16 +333,19 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
     pattern.strip_suffix('*').map_or(pattern == name, |prefix| name.starts_with(prefix))
 }
 
-/// The scene's part names picked by `patterns` (exact names or `prefix*`), in the order the patterns are given (scene order within a pattern) and without repeats. A
-/// pattern that matches no part is an error that lists the names it was compared with.
-pub(crate) fn expand_names(patterns: &[String], all: &[String], what: &str) -> Result<Vec<String>, String> {
-    expand_selectors(patterns, all, &TagMap::new(), what)
-}
-
 /// Part tags by part name, from a scene manifest.
 pub(crate) type TagMap = std::collections::BTreeMap<String, Vec<String>>;
 
-/// Like [`expand_names`], and a pattern that starts with `#` picks the parts whose manifest tags include the rest (`#bone`).
+/// The tags of the manifest file at `path` (none when no manifest is given).
+pub(crate) fn manifest_tags(path: Option<&str>) -> Result<TagMap, String> {
+    match path {
+        Some(p) => Ok(sculta_core::manifest::SceneManifest::read_file(std::path::Path::new(p))?.tag_map()),
+        None => Ok(TagMap::new()),
+    }
+}
+
+/// The scene's part names picked by `patterns` (exact names or `prefix*`), in the order the patterns are given (scene order within a pattern) and without repeats. A
+/// pattern that picks no part is an error that lists what it was compared with. A pattern that starts with `#` picks the parts whose manifest tags include the rest (`#bone`).
 /// A tag that no part carries is an error that lists the tags there are, so a misspelt tag fails loudly instead of selecting nothing.
 pub(crate) fn expand_selectors(patterns: &[String], all: &[String], tags: &TagMap, what: &str) -> Result<Vec<String>, String> {
     let mut seen = std::collections::BTreeSet::new();
@@ -399,7 +405,7 @@ impl crate::LoadedInput {
         }
         let names = part_names(self);
         let name_set: BTreeSet<String> = names.iter().cloned().collect();
-        let cut_parts: Vec<String> = if spec.parts.is_empty() { names } else { expand_names(&spec.parts, &names, "harness")? };
+        let cut_parts: Vec<String> = if spec.parts.is_empty() { names } else { expand_selectors(&spec.parts, &names, &manifest_tags(spec.manifest.as_deref())?, "harness")? };
         for p in &cut_parts {
             if !name_set.contains(p) {
                 return Err(format!("harness: no part named '{p}'"));

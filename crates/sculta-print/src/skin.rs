@@ -54,6 +54,9 @@ fn default_max_samples() -> usize {
 pub struct SkinSpec {
     /// The skin part. It deforms with the parts under it, so it must not be a link of the joint tree.
     pub skin: String,
+    /// A scene manifest file: `under` may then select by `#tag`.
+    #[serde(default)]
+    pub manifest: Option<String>,
     pub joints: KinematicTree,
     /// Parts the skin rides on. Default: every part except the skin.
     #[serde(default)]
@@ -250,7 +253,7 @@ impl crate::LoadedInput {
         if spec.joints.joints.iter().any(|j| j.child == spec.skin || j.parent == spec.skin) {
             return Err("skin: the skin part must not be in the joint tree; it follows the parts under it".into());
         }
-        let under: Vec<String> = if spec.under.is_empty() { names.iter().filter(|n| **n != spec.skin).cloned().collect() } else { crate::harness::expand_names(&spec.under, &names, "skin")?.into_iter().filter(|n| *n != spec.skin).collect() };
+        let under: Vec<String> = if spec.under.is_empty() { names.iter().filter(|n| **n != spec.skin).cloned().collect() } else { crate::harness::expand_selectors(&spec.under, &names, &crate::harness::manifest_tags(spec.manifest.as_deref())?, "skin")?.into_iter().filter(|n| *n != spec.skin).collect() };
         if under.is_empty() {
             return Err("skin: nothing under the skin".into());
         }

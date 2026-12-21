@@ -52,8 +52,50 @@ impl SceneManifest {
         Ok(m)
     }
 
-    /// Reads and checks a manifest file.
+    /// Reads the part tags a `.glb` carries: each mesh node's `extras.tags` (a list, or one comma-separated string, which is how a
+    /// Blender custom property exports) and `extras.collection` (as the tag `collection:<name>`). Parts have no files: the glb is the scene.
+    pub fn from_glb(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 20 || bytes[0..4] != *b"glTF" {
+            return Err("manifest: not a GLB file".into());
+        }
+        let mut off = 12usize;
+        let mut json: Option<&[u8]> = None;
+        while bytes.len().saturating_sub(off) >= 8 {
+            let clen = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
+            let ctype = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
+            off += 8;
+            let end = off.checked_add(clen).filter(|&e| e <= bytes.len()).ok_or("manifest: GLB chunk out of bounds")?;
+            if ctype == 0x4E4F_534A {
+                json = Some(&bytes[off..end]);
+                break;
+            }
+            off = end;
+        }
+        let root: serde_json::Value = serde_json::from_slice(json.ok_or("manifest: GLB has no JSON chunk")?).map_err(|e| format!("manifest: {e}"))?;
+        let mut parts: Vec<ManifestPart> = Vec::new();
+        for n in root["nodes"].as_array().into_iter().flatten().filter(|n| n.get("mesh").is_some()) {
+            let Some(name) = n["name"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let mut tags: Vec<String> = match &n["extras"]["tags"] {
+                serde_json::Value::Array(a) => a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
+                serde_json::Value::String(s) => s.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
+                _ => Vec::new(),
+            };
+            if let Some(c) = n["extras"]["collection"].as_str().filter(|c| !c.is_empty()) {
+                tags.push(format!("collection:{c}"));
+            }
+            if !parts.iter().any(|p| p.name == name) {
+                parts.push(ManifestPart { name: name.to_string(), tags, ..Default::default() });
+            }
+        }
+        Ok(SceneManifest { version: MANIFEST_VERSION, units: None, parts })
+    }
+
+    /// Reads and checks a manifest file; a `.glb` gives the tags it carries (see [`from_glb`](Self::from_glb)).
     pub fn read_file(path: &std::path::Path) -> Result<Self, String> {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb")) {
+            let bytes = std::fs::read(path).map_err(|e| format!("manifest '{}': {e}", path.display()))?;
+            return Self::from_glb(&bytes);
+        }
         let text = std::fs::read_to_string(path).map_err(|e| format!("manifest '{}': {e}", path.display()))?;
         Self::from_json(&text)
     }
@@ -166,17 +208,19 @@ pub fn placement_warnings(parts: &[PartShape]) -> Vec<String> {
             list(&at_origin)
         ));
     }
-    // Same face count and same box size (to 0.01) under different names.
-    let mut by_shape: BTreeMap<(usize, [i64; 3]), Vec<&str>> = BTreeMap::new();
+    // Same face count and the same box in the same place (to 0.01) under different names: one part loaded twice. Parts that merely
+    // have the same shape somewhere else (left and right, repeated ligaments) are legitimate and are not flagged.
+    type Shape = (usize, [i64; 3], [i64; 3]);
+    let mut by_shape: BTreeMap<Shape, Vec<&str>> = BTreeMap::new();
     for p in parts {
-        let key = (p.faces, [0, 1, 2].map(|k| ((p.max[k] - p.min[k]) * 100.0).round() as i64));
+        let key = (p.faces, [0, 1, 2].map(|k| (p.min[k] * 100.0).round() as i64), [0, 1, 2].map(|k| (p.max[k] * 100.0).round() as i64));
         by_shape.entry(key).or_default().push(p.name);
     }
     let repeats: Vec<&Vec<&str>> = by_shape.iter().filter(|(k, v)| v.len() > 1 && k.0 > 0).map(|(_, v)| v).collect();
     if !repeats.is_empty() {
         let groups: Vec<String> = repeats.iter().take(WARN_NAMES).map(|v| v.join(" = ")).collect();
         out.push(format!(
-            "{} group(s) of parts have the same face count and size, so they may be one part loaded twice: {}{}",
+            "{} group(s) of parts sit in the same place with the same face count and size, so each may be one part loaded twice: {}{}",
             repeats.len(),
             groups.join("; "),
             if repeats.len() > WARN_NAMES { "; ..." } else { "" }
@@ -215,6 +259,19 @@ mod tests {
     }
 
     #[test]
+    fn tags_round_trip_through_a_glb() {
+        let mut sc = crate::scene::Scene::new();
+        sc.set_part("rib", crate::primitives::make_box(2.0, 2.0, 2.0, 1)).expect("rib");
+        sc.set_part("bare", crate::primitives::make_box(1.0, 1.0, 1.0, 2)).expect("bare");
+        sc.part_tags.insert("rib".into(), vec!["bone".into(), "collection:Thorax".into()]);
+        let glb = sc.export_scene_glb_bytes(true).expect("export");
+        let m = SceneManifest::from_glb(&glb).expect("read tags");
+        assert_eq!(m.tag_map()["rib"], ["bone", "collection:Thorax"]);
+        assert!(m.tag_map()["bare"].is_empty());
+        assert!(SceneManifest::from_glb(b"not a glb at all, nope").is_err());
+    }
+
+    #[test]
     fn transform_moves_vertices() {
         let mut m = crate::primitives::make_box(2.0, 2.0, 2.0, 1);
         // Quarter turn about z, then move 10 along x.
@@ -230,7 +287,10 @@ mod tests {
         assert!(placement_warnings(&layout).iter().any(|w| w.contains("print-layout")));
         let world = [shape("a", 10, [50.0, 3.0, 9.0], 5.0), shape("b", 11, [-20.0, 4.0, 30.0], 6.0), shape("c", 12, [7.0, 7.0, 7.0], 7.0), shape("d", 13, [70.0, 1.0, 5.0], 8.0)];
         assert!(placement_warnings(&world).is_empty());
-        let twice = [shape("rib", 100, [50.0, 3.0, 9.0], 5.0), shape("rib_v2", 100, [0.0, 0.0, 0.0], 5.0), shape("x", 7, [10.0, 10.0, 10.0], 3.0)];
+        let twice = [shape("rib", 100, [50.0, 3.0, 9.0], 5.0), shape("rib_v2", 100, [50.0, 3.0, 9.0], 5.0), shape("x", 7, [10.0, 10.0, 10.0], 3.0)];
+        // The same shape in another place is a legitimate repeat (left and right, repeated ligaments).
+        let elsewhere = [shape("a", 100, [50.0, 3.0, 9.0], 5.0), shape("b", 100, [80.0, 3.0, 9.0], 5.0)];
+        assert!(placement_warnings(&elsewhere).is_empty());
         let w = placement_warnings(&twice);
         assert!(w.iter().any(|w| w.contains("rib = rib_v2")), "{w:?}");
     }
